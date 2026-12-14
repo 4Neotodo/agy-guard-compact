@@ -579,6 +579,8 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         os.makedirs(self.plugin_dir, exist_ok=True)
         with open(os.path.join(self.plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
             json.dump({"name": "agy-guard-compact"}, f)
+        with open(os.path.join(self.gemini_dir, "config", "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"plugins": {"agy-guard-compact": {"enabled": True}}}, f)
 
     def _run_admin(self, argv: list[str], env: dict[str, str]) -> tuple[int, dict, str]:
         buf = io.StringIO()
@@ -622,10 +624,10 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         db_path = os.path.join(store_root, "conversation_summaries.db")
         ws_uri = Path(cwd or self.workspace_dir).as_uri()
         with contextlib.closing(sqlite3.connect(db_path)) as conn:
-            conn.execute(_CREATE_TABLE_SQL)
+            conn.execute(_CREATE_TABLE_SQL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
             conn.execute(
                 """
-                INSERT INTO conversation_summaries (
+                INSERT OR REPLACE INTO conversation_summaries (
                     conversation_id, title, preview, step_count, last_modified_time,
                     workspace_uris, status, source, project_id, agent_name,
                     parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
@@ -872,7 +874,10 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             base_size = os.path.getsize(tx_path)
             st = state_mod.default_state()
             ch = self._make_enabled_channels("antigravity-cli", agy_ver="1.5.30")
+            state_mod.save_channels(ch, self.test_env)
+            self._create_sqlite_row("antigravity-cli", cid, modified_ts=time.time() - 1200.0)
             env = self.make_env(
+                PLUGIN_ROOT=self.plugin_dir,
                 STUB_MODE=mode,
                 STUB_TX_PATH=tx_path,
                 STUB_BASE_STEP="1",
@@ -1049,6 +1054,8 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         st = state_mod.default_state()
         ok_key = state_mod.make_compacted_key("antigravity-cli", "cid-ok-keep")
         st["compacted"][ok_key] = {
+            "cid": "cid-ok-keep",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 5,
             "attemptedAt": 1000.0,
             "tokensBefore": 200000,
@@ -1057,8 +1064,11 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             "detail": "checkpoint_verified",
         }
         for i in range(200):
-            pm_key = state_mod.make_compacted_key("antigravity-cli", f"cid-pm-{i:03d}")
+            pm_cid = f"cid-pm-{i:03d}"
+            pm_key = state_mod.make_compacted_key("antigravity-cli", pm_cid)
             st["compacted"][pm_key] = {
+                "cid": pm_cid,
+                "appDir": "antigravity-cli",
                 "lastStepIndex": 1,
                 "attemptedAt": 2000.0 + i,
                 "tokensBefore": 200000,
@@ -1086,6 +1096,8 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         st2 = state_mod.default_state()
         res_key = state_mod.make_compacted_key("antigravity-cli", "cid-resolved-check")
         st2["compacted"][res_key] = {
+            "cid": "cid-resolved-check",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 7,
             "attemptedAt": now - 10.0,
             "tokensBefore": 300000,
@@ -1151,7 +1163,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         )
         with mock.patch.object(client_exp, "_send_json") as m_send:
             with self.assertRaises(channels.AcpTimeoutError):
-                client_exp.request("initialize", {}, deadline=time.monotonic() - 1.0)
+                client_exp.initialize(deadline=time.monotonic() - 1.0)
             self.assertEqual(
                 m_send.call_count,
                 0,
@@ -1175,6 +1187,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         )
         prompt_log = os.path.join(self.temp_dir, "deadline_prompt.log")
         env = self.make_env(
+            PLUGIN_ROOT=self.plugin_dir,
             STUB_MODE="ok",
             STUB_TX_PATH=tx_path,
             STUB_BASE_STEP="1",
@@ -1185,6 +1198,8 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         )
         st = state_mod.default_state()
         ch = self._make_enabled_channels("antigravity-cli", agy_ver="1.5.30")
+        state_mod.save_channels(ch, self.test_env)
+        self._create_sqlite_row("antigravity-cli", "cid-deadline-pre", modified_ts=time.time() - 1200.0)
         orig_session_load = channels.AcpClient.session_load
 
         def slow_after_load(self_client, cid_arg, cwd_arg, deadline_arg):
@@ -1256,7 +1271,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         t0 = time.monotonic()
         try:
             with self.assertRaises(channels.AcpTimeoutError):
-                client_blk.request("initialize", {}, deadline=t0 + 0.2)
+                client_blk.initialize(deadline=t0 + 0.2)
             elapsed = time.monotonic() - t0
             self.assertLess(
                 elapsed,
@@ -1283,8 +1298,10 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
 
         # Case A: pre_prompt error during session/load with FAKE_SENTINEL_BETA (-32088)
         tx_load = self._write_transcript("antigravity-cli", "cid-err-load", base_steps)
+        self._create_sqlite_row("antigravity-cli", "cid-err-load", modified_ts=time.time() - 1200.0)
         st = state_mod.default_state()
         env_load = self.make_env(
+            PLUGIN_ROOT=self.plugin_dir,
             STUB_MODE="load_error_sentinel",
             STUB_TX_PATH=tx_load,
             STUB_BASE_STEP="1",
@@ -1310,7 +1327,9 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
 
         # Case B: prompt_sent error during session/prompt with FAKE_SENTINEL_ALPHA (-32099)
         tx_prompt = self._write_transcript("antigravity-cli", "cid-err-prompt", base_steps)
+        self._create_sqlite_row("antigravity-cli", "cid-err-prompt", modified_ts=time.time() - 1200.0)
         env_prompt = self.make_env(
+            PLUGIN_ROOT=self.plugin_dir,
             STUB_MODE="prompt_error_sentinel",
             STUB_TX_PATH=tx_prompt,
             STUB_BASE_STEP="1",

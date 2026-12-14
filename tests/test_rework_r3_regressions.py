@@ -708,6 +708,8 @@ class TestReworkR3CompactRegressions(IsolatedTestCase):
         os.makedirs(self.plugin_dir, exist_ok=True)
         with open(os.path.join(self.plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
             json.dump({"name": "agy-guard-compact"}, f)
+        with open(os.path.join(self.gemini_dir, "config", "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"plugins": {"agy-guard-compact": {"enabled": True}}}, f)
 
     def _run_admin(self, argv: list[str], env: dict[str, str]) -> tuple[int, dict, str]:
         buf = io.StringIO()
@@ -1504,12 +1506,14 @@ class TestReworkR3CompactRegressions(IsolatedTestCase):
                 {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 210000},
             ],
         )
+        self._upsert_sqlite_row("antigravity-cli", cid, modified_ts=now - 1200.0, step_count=4)
         base_size = os.path.getsize(tx_path)
         base_sha = store.compute_file_prefix_sha256(tx_path, base_size)
         self.assertIsNotNone(base_sha)
 
         prompt_log = os.path.join(self.temp_dir, "n10_prompts.jsonl")
         env = self.make_env(
+            PLUGIN_ROOT=self.plugin_dir,
             STUB_AGY_VER="1.5.30",
             STUB_TX_PATH=tx_path,
             STUB_PROMPT_LOG=prompt_log,

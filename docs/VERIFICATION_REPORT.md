@@ -1,10 +1,10 @@
 # agy-guard-compact 单测校验与验收报告
 
-> 角色：W3 单测校验与验收员（`verifier` / 首轮返工 `verifier-r1` / 第二轮返工 `verifier-r2` / 第三轮返工 `verifier-r3` / 第四轮返工 `verifier-r4` / 第五轮返工 `verifier-r5`）
+> 角色：W3 单测校验与验收员（`verifier` / 首轮返工 `verifier-r1` / 第二轮返工 `verifier-r2` / 第三轮返工 `verifier-r3` / 第四轮返工 `verifier-r4` / 第五轮返工 `verifier-r5` / 第六轮返工 `verifier-r6`）
 > 分支：`agc-feat-win-port`
 > 依据：`docs/DEVELOPMENT_PLAN.md`（v2.1）与 `docs/BRANCH_TASK_RULES.md`（v2）
 > 验证环境：Windows 11，Python `3.13.7`（`C:\Python313\python.exe`），PowerShell `7.6.11`（`pwsh`），Windows PowerShell `5.1.26100.10248`（`powershell`），`agy` CLI `1.5.30`（本机未安装 Python 3.12；CI `.github/workflows/ci.yml` 矩阵已覆盖 Python `3.12` 与 `3.13`）
-> 最新复验状态：**阶段 4 第五轮返工（针对 HEAD `4b0130c` Codex R4A–R4G 与 P1 遗留项；最新代码基线 `7b0d6b4`）全量复验通过** — 全量单测 **187 / 187 OK**（18 文件，`-W error::ResourceWarning` 0 failure / 0 error / 0 skipped / 0 warning），R4A–R4G 与 P1 共 **8/8 严格先红后绿**，66/66 日常命令严格 0B 零误报，深度对抗审查新捕获并闭环 W1 2 处底层不变量绕过（`R5-ADV-G1` SQL 外部文件执行误签 `verified_sql_safe=True`、`R5-ADV-G2` `git -c alias.*="!..."` 感叹号前缀绕过；W2 深度对抗 0 缺陷），G1–G7 与热路径导入白名单（`['agc', 'agc.guard', 'agc.guard.engine']`）全部通过；Native Host 原生宿主机隔离 30×2 验收基准（基线 `7b0d6b4`）实测 direct `p50=133.0 ms / p95=186.7 ms`、`cmd /s /c` `p50=282.6 ms / p95=362.4 ms`（CI 400 ms 硬预算均 PASS，未修改预算，详见第 13 节）。
+> 最新复验状态：**阶段 4 第六轮返工（针对 HEAD `c2a9c37` Codex R5A–R5E、无条件 Tripwire 兜底与 G2/G9 性能分离；最新代码基线 `afdd189`）全量复验通过** — 全量单测 **200 / 200 OK**（19 文件，`-W error::ResourceWarning` 0 failure / 0 error / 0 skipped / 0 warning / 0 `Exception ignored`），R5A–R5E 与 G2/G9 共 **6/6 严格先红后绿**，R1–R5 回归集按规则 2 & 规则 4 同步（日常 66 条命令中 **65/66** 严格 0B 零误报，仅 **#53 `psql -c "SELECT 'DROP TABLE users'"`** 按无条件规则 2 触发 `force_ask / A-TRIP`），30 条独立样本评估与 W1/W2 深度对抗审查均一次全绿（0 缺陷），G1–G7 全通过；空载独立 Native Host G9 验收基准（基线 `afdd189`，CI 硬预算 `400.0 ms` 未放宽）实测 **`[G9] verdict: PASS`**（`importtime` 仅 `31` 模块、`total_self=35.95 ms`、`agc=['agc', 'agc.guard', 'agc.guard.engine']`、`heavy=[]`，插件自身导入仅 `11.0 ms`；direct `python -I -B` `p50=98.1 ms / p95=148.7 ms` 低于本机 150 ms 目标与 CI 400 ms 硬预算；`cmd /s /c` `p50=263.5 ms / p95=331.2 ms` 通过 CI 400 ms 硬预算并如实注明 `[WARN > local target 180ms]`；同机同会话 A/B 对比 `c2a9c37` → `afdd189` 模块数 `-44.6%`、导入耗时 `-46.3%`、direct `p50 -45.1% / p95 -51.4%`，详见第 14 节）。
 
 ---
 
@@ -568,3 +568,117 @@
 - **W1 护栏（53 例，+3）**：`test_guard_extract.py` (8)、`test_guard_delete.py` (17)、`test_guard_secret.py` (10, +1)、`test_guard_vcs_sql.py` (11, +1)、`test_guard_contract.py` (7, +1)
 - **W2 压缩与脚本（53 例，+3）**：`test_compact_store.py` (16)、`test_compact_flow.py` (7)、`test_compact_channels.py` (12, +1)、`test_compact_stop.py` (3)、`test_lock_state.py` (9, +2)、`test_ps_scripts.py` (6; 已升级 `Get-AgcStatus.ps1` `-ImplOverrides` 桩与 fail-closed 断言)
 - **W3 验证与回归（81 例，+10）**：`test_manifest.py` (5)、`test_failopen_e2e.py` (7)、`test_rework_r1_regressions.py` (16)、`test_rework_r2_regressions.py` (19)、`test_rework_r3_regressions.py` (13)、`test_rework_r4_regressions.py` (11)、`test_rework_r5_regressions.py` (10, +10)
+
+---
+
+## 14. 阶段 4 第六轮返工（针对 HEAD `c2a9c37` Codex R5A–R5E、无条件 Tripwire 与 G2/G9 性能分离）独立复验报告
+
+> 复验角色：独立验证员 `verifier-r6`（W3）
+> 基线提交：`c2a9c37add4235ff824445d5db59122572429526`（第五轮返工合入后经 Codex 第六轮评审提出 **R5A–R5E** 共 5 项缺陷，同时完成重大架构收口：① 压缩 Stage 3 在 `is_plugin_enabled` 与新鲜 `now_fn` 后绝对零文件 I/O、零全表校验，`os.fsync` / `os.replace` 失败严禁吞异常；② 护栏终止解析器军备竞赛，实行“词法一次去引号 + 4 类危险词对无条件 Tripwire 兜底”；③ G2 确定性功能单测与 G9 独立冷启动性能基准分离，并移除 `hooks/pre_tool.py` 与 `agc/guard/engine.py` 热路径 `json`/`re`/`enum`/`functools`/`collections`/`agc.common.failopen` 导入）
+> 验证策略：**严格先红后绿 + 30 条独立样本审计 + W1/W2 深度对抗审查**——在 W1/W2 修改代码前，于未修改基线 `c2a9c37` 上新建 `tests/test_rework_r6_regressions.py`（6 项核心先红回归，使用 Codex 全部精确输入），实跑确认 **6/6 稳定 FAIL**（0 ERROR、0 ResourceWarning，看板 `#87`）；W2（`#90`）与 W1（`#91`）交付后，6/6 先红用例一次全绿，继而按规则 2 & 规则 4 同步 W3 独占的 R1–R5 测试，新增 30 条独立样本评估及 W1/W2 深度对抗用例（共 9 项测试固化于 `tests/test_rework_r6_regressions.py`，对抗发现 0 处真实缺陷），最终跑通全量 **200/200** 单测（19 文件）、G1–G7 与独立 G9 基准测试。
+
+### 14.1 R5A–R5E 与 G2/G9 逐项先红证据、修复位置、回归测试名与转绿结论
+
+| 编号 | 级别 | 归属 | `c2a9c37` 先红证据（修改前 FAIL） | 修复位置与核心修复摘要 | 回归测试方法与转绿结论 |
+|---|---|---|---|---|---|
+| **R5A** | Blocker | W2 | `test_r6_r5a` 3 项失败：结构性零 I/O 探针在 `enabled.is_plugin_enabled` 返回 `True` 后捕获 `state_mod.load_state` 调用并抛出 `AssertionError("I/O after is_plugin_enabled before stdin.write")`；1000 条记录 `state.json` 末次 `load_state` 期间翻 `config.json` 为 `enabled=false` 仍写出 `1` 次；末次 `load_state` 期间推 `now_fn` 从 `599.9s` 至 `600.9s`（TTL=600s）仍写出 `1` 次 | `agc/compact/channels.py`、`tests/test_compact_channels.py`：重构 `final_send_gate` Stage 3 与 `AcpClient._session_prompt_compact` 为严格 5 步顺序（见 §14.2），提取纯内存 O(1) 单键去重/冷却校验 `_check_key_dedup_cooldown_in_memory`，`enabled.is_plugin_enabled` 成为 `stdin.write` 前最后一次文件 I/O，其后仅采新鲜 `cur_now` + 纯内存 O(1) 校验 + 立即 `stdin.write` | `tests/test_rework_r6_regressions.py::TestReworkR6CompactRegressions::test_r6_r5a_stage3_zero_io_after_enabled_and_1000_records_race` + `test_r6_adversarial_w2_stage3_five_step_and_failopen` — **FAIL → PASS** |
+| **R5B** | Major | W2 | `test_r6_r5b` 6 项 `fsync` 失败：`state.atomic_write_json` 吞掉 `os.fsync` `OSError(errno.EIO)` 并覆盖目标文件；`_session_prompt_compact` 持久化 `inFlight(phase="prompt_sent")` 遇 `os.fsync` EIO 未传播异常且照常写出 `1` 次；`_execute_compaction_transaction` 静默返回 `TransactionResult(status='ok')` 并写出 `1` 次 | `agc/compact/state.py`、`agc/compact/channels.py`、`tests/test_lock_state.py`、`tests/test_compact_channels.py`：移除 `atomic_write_json` 中吞掉 `os.fsync` `OSError` 的 `try/except OSError: pass`（句柄经 `with open` 关闭后由外层 `except BaseException` 清理 `.tmp` 并向上传播，不覆盖目标）；`_session_prompt_compact` 遇 `OSError` 还原 `disk_state["inFlight"]` 并抛 `_AcpPromptSentPersistError`（0 写出，事务转 `status="error"`，`worker.run_job` 仍保持 fail-open 退出码 0） | `test_r6_r5b_fsync_and_replace_oserror_abort_send_with_zero_writes` + `test_r6_adversarial_w2_stage3_five_step_and_failopen` — **FAIL → PASS** |
+| **R5C** | Major | W1 | `test_r6_r5c` 15 项失败：4 条 Codex 精确输入（`psql '-f' init.sql`、`psql "--file=init.sql"`、`psql --command='\i init.sql'`、`mysql --execute='source init.sql'` 配 `echo 'DROP TABLE t;' > init.sql;`）与 `psql --command="\include init.sql"` 在 `run_command`/`run_checks`/`hooks/pre_tool.py` 三入口全部 0B 放行 | `agc/guard/rules_vcs_sql.py`、`agc/guard/tripwire.py`：`_sql_flags_all_known` 移除 `not tok.quoted` 门槛统一在去引号 `tok.value` 上匹配选项；`_has_external_sql_directive` 展开 `=`/`:`/紧凑短选项检测 `\i`/`\ir`/`\include`/`source`/`.read`/`:r`；配合规则 2 无条件 SQL+`DROP`/`TRUNCATE` 兜底，全部命中 `A-TRIP`；独立 `psql '-f' init.sql` 与 `psql -c "SELECT 1;"` 保持严格 0B | `tests/test_rework_r6_regressions.py::TestReworkR6GuardAndPerfRegressions::test_r6_r5c_quoted_sql_flags_and_inline_directives_unconditional_trip` + `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json` — **FAIL → PASS** |
+| **R5D** | Major | W1 | `test_r6_r5d` 15 项失败：3 条 Codex 精确输入（`rg '--file=.env' README.md`、`grep '-f.env' README.md`、`grep '--exclude-from=.env' foo README.md`）及 2 条补充引号选项（`rg '--ignore-file=.env'`、`grep '--include-from=.env'`）在三入口全部 0B 放行 | `agc/guard/rules_secret.py`、`agc/guard/tripwire.py`：全部读取器与搜索工具选项解析移除 `not tok.quoted` 门槛，统一在去引号 `tok.value` 上匹配；引号文件值选项直出 `deny / D-SECRET`；安全对照 `rg '--ignore-file=.gitignore' foo README.md` 保持严格 0B | `test_r6_r5d_quoted_secret_file_flags_dequoted_and_blocked` + `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json` — **FAIL → PASS** |
+| **R5E** | Major | W1 | `test_r6_r5e` 8 项失败：3 条 Codex 精确输入（`$local:p='.env'`、`$script:p='.env'`、`$global:p='.env'` + `Get-Content $p`）及 `$private:p='.env'` 在 `run_command` 与 `hooks/pre_tool.py` 子进程全部 0B 放行 | `agc/guard/lexer.py`、`agc/guard/tripwire.py`：新增 `normalize_ps_var_name` 规范化 `$local:`/`$script:`/`$global:`/`$private:`/`$using:`/`$variable:`（保留 `$env:` 跨壳映射），适配 `Set-Variable -Scope` 与 `@local:opts` splat，并在 `tripwire` 中统一赋值/引用回代；安全对照 `$local:p='README.md'; Get-Content $p` 保持严格 0B | `test_r6_r5e_powershell_scoped_variables_normalized_in_command_and_hook` + `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json` — **FAIL → PASS** |
+| **G2/G9** | Infra/Perf | 协调者 + W1 | `test_r6_g2` 2 项失败：`tests/test_guard_contract.py` 仍包含重负载 30×2 `test_cold_start_30_samples_p50_p95`；真实运行 `python -I -B hooks/pre_tool.py` 评估 `git status` 热路径仍导入 `['json', 're', 'enum', 'functools', 'collections', 'agc.common.failopen']` | `hooks/pre_tool.py`、`agc/guard/__init__.py`、`agc/guard/engine.py`、`tests/test_guard_contract.py`、`tests/bench_cold_start.py`：精简 `hooks/pre_tool.py`（移除 `from __future__`、懒加载 `agc.common.failopen.write_utf8_line`、直传 `os.environ`）；移除 `agc/guard/engine.py` 顶层 `import json` 并新增基于 `_json.scanstring` 的零 `re` `_fast_parse_json_object`；将 30×2 性能基准拆至独立 G9 `tests/bench_cold_start.py`（硬预算保持 `400.0` ms），`test_guard_contract.py` 保留轻量 smoke 与导入白名单 | `test_r6_g2_perf_moved_to_g9_and_hot_path_drops_heavy_imports` + `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json` + 独立 G9 `tests/bench_cold_start.py` — **FAIL → PASS** |
+
+### 14.2 压缩 Stage 3 精确五步顺序与结构性零 I/O 核查
+
+1. **`final_send_gate` Stage 3 与 `AcpClient._session_prompt_compact` 严格 5 步顺序（`agc/compact/channels.py:2591–3004, 1349–1461`）**：
+   1. **Step 1（全部慢 I/O 与 O(N) 磁盘状态校验前置完成）**：磁盘 `state_mod.load_state(env)` 重载 + 全表 `state_mod.validate_state_schema(disk_state_s3, mutate_defaults=False)`（含非 `reload_state_only` 时的 `ctx_state`）+ `channelHealth` / 非本事务 `inFlight` / `resetAt` 校验 + `parse_record_key` + 纯内存预读 env 阈值（连同 Stage 2 的 `channels.json`、实时版本探测、归档、`?mode=ro` SQLite、transcript 前缀 SHA-256 全部在此步及之前完成）；
+   2. **Step 2（`stdin.write` 前最后一次文件 I/O）**：实时调用 `enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)` 读取 `config.json`；
+   3. **Step 3（新鲜时钟采样）**：`cur_now = float(now_fn())` 严格在 Step 2 之后采样；
+   4. **Step 4（纯内存 O(1) 校验）**：仅基于 Step 1 已完成全表校验的状态对象与 Step 3 的 `cur_now`，纯内存执行 SQLite 新鲜度（`>= 2s`）与闲置窗口、Stop-job TTL 与单键 `_check_key_dedup_cooldown_in_memory`（0 文件 I/O、0 全表重校验、0 日志打开）；
+   5. **Step 5（立即写出）**：`_session_prompt_compact` 直接进入 `_request("session/prompt", ...) -> _send_json -> stdin.write + flush`。
+2. **结构性零 I/O 探针实测结果**：在 `test_r6_r5a_stage3_zero_io_after_enabled_and_1000_records_race` 与 `test_r6_adversarial_w2_stage3_five_step_and_failopen` 中，于 `enabled.is_plugin_enabled` 返回 `True` 后至 `stdin.write` 前同时拦截 **`builtins.open`、`os.stat`、`os.lstat`、`os.path.exists`、`state_mod.load_state`、`state_mod.load_channels`、`state_mod.validate_state_schema`、`agc_log.get_logger`** 共 8 类操作，1000 条历史记录下全部严格为 **0 次调用**；直接 `final_send_gate` 带 `ctx_state` 调用同样证实 `validate_state_schema` 在 `is_plugin_enabled` 后调用 **0 次**。
+3. **`os.fsync` / `os.replace` EIO 传播核查**：`state.atomic_write_json`（`agc/compact/state.py:110–132`）对 `os.fsync` 与 `replace_fn` 的 `OSError(errno.EIO)` 均原样传播、清理 `.tmp` 且保留原目标文件完整；`_session_prompt_compact` 与 `_execute_compaction_transaction` 均保证 **0 次 `stdin.write`**；`worker.run_job` 在持续 `os.fsync` EIO 下保持顶层 fail-open 退出码 `0`、0 写出、0 `.tmp` 残留且 `state.json` 毫发无损。
+
+### 14.3 护栏规则 1（词法去引号/作用域规范化）、规则 2（无条件 4 类词对）与热路径瘦身核查
+
+1. **规则 1 — 词法一次去引号与作用域变量规范化清单**：
+   - **壳层去引号与转义剥离**：PowerShell 单/双引号（含 Unicode 弯引号与局部引号如 `rg --file='.env'`、`psql "-f"`、`psql "--file=init.sql"`、`Get-Content '-LiteralPath' '.env'`、`Get-Content '-Path:.env'`、`Remove-Item '-Recurse'`、`rm '-rf'`、`git 'push' '--force'`）、PowerShell 反引号转义（``psql `-f``、``rg `--file=.env``）、cmd.exe `^` 脱字转义（`psql ^-f`、`rg --f^ile=.env`），全部在词法层去引号后于 `tok.value` 上统一进行选项匹配（`rules_vcs_sql.py`、`rules_secret.py`、`rules_delete.py` 全部移除选项匹配中的 `not tok.quoted` 门槛）；
+   - **PowerShell 作用域前缀规范化（`lexer.normalize_ps_var_name`）**：统一剥离并归并 `$local:`、`$script:`、`$global:`、`$private:`、`$using:`、`$variable:`（含花括号形态 `${local:p}` / `${script:p}`、`Set-Variable -Scope`、`@local:opts` splat 及 `[string]$local:p` 类型注解），同时保留 `$env:` 与 cmd `%VAR%` / POSIX `$VAR` 的跨壳映射；
+   - **内联 SQL 外部文件指令展开**：`rules_vcs_sql._has_external_sql_directive` 统一展开 `--command=` / `--execute=` / `-c` / `-e` / `-Q` / `-cmd` 等 `=` / `:` / 紧凑短选项载荷中的 `\i`、`\ir`、`\include`、`\include_relative`、`source`、`.read`、`:r`、`load(`。
+2. **规则 2 — 无条件 4 类危险词对兜底清单（严禁被 `verified_secret_safe`/`verified_git_safe`/`verified_sql_safe` 压制）**：
+   1. **SQL**：任意 SQL 客户端（`psql`/`sqlite3`/`sqlite`/`mysql`/`mariadb`/`sqlcmd`/`osql`/`duckdb`/`mongosh`/`clickhouse`/`clickhouse-client`/`invoke-sqlcmd`）+ 整行任意位置（含引号内、未脱敏）出现 `DROP` 或 `TRUNCATE`；
+   2. **机密读取**：机密路径 token（`.env` 排除 `.env.example`/`.env.sample`/`.env.template`/`.env.schema`/`.env.dist`、`id_rsa`/`id_ed25519`/`id_ecdsa`、`*.pem`/`*.key`/`*.pfx`/`*.p12` 等）+ 任意读取器、任意文件值选项（`--file`/`-f`/`--ignore-file`/`--exclude-from`/`--include-from` 等）或任意 SQL 客户端；
+   3. **Git 破坏操作**：`git` + `push` + force 标志（`--force`/`-f`/`--force-with-lease`/`+refspec`），或 `git` + `reset` + `--hard`，或 `git` + `clean` + `-f`；
+   4. **安全根外递归删除**：递归删除动词 + 递归标志且目标不在安全根内（仅 `verified_delete_safe` 可豁免 Cat 2，确保安全根内合法清理如 `Remove-Item -Recurse -Force .\dist`、`ri -r -fo .\build`、`rm -rf .\coverage`、`cmd /c "rd /s /q .\tmp_out"` 及确定干跑 `-WhatIf` 严格保持 0B）；
+   - **唯一保留的打印豁免（`_is_single_pure_print_plan`）**：仅当整条命令行只有单个纯打印段（`echo`/`Write-Output`/`Write-Host`/`printf`，且同行无其他命令/管道/输入重定向/变量赋值）时才跳过。
+3. **热路径 `_fast_parse_json_object` 瘦身与边界核查（`agc/guard/engine.py:521–660, 880–920`）**：
+   - 使用 C 内置 `_json.scanstring` 实现零 `re` RFC-8259 对象解析；经 `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json` 验证：Unicode 转义（`\u002e`/`\u005f`）、多字节/Emoji（`"测试🔒"`）、嵌套对象/数组/布尔/空值/正负科学计数数值与 `json.loads` 100% 一致；畸形 JSON（`{"a":}`、`{"a":01}`、`{"a":truefalse}`、尾逗号、尾随垃圾）、非对象顶层、嵌套深度 `>16`、超大载荷 `>65536B` 及 `AGC_DEBUG_PAYLOAD=1` 均无缝回退 `json.loads`（超大载荷中的 `cat .env` 仍精确拦截 `D-SECRET`，畸形 JSON 保持 fail-open 0B）；传入只读 `MappingProxyType` 证实永不原地修改 `environ`。
+
+### 14.4 65/66 日常命令 + #53 说明、30 条样本完整评估清单与 R1–R5 同步
+
+1. **66 条日常命令集复验（`test_r3_everyday_66_commands_zero_false_positives`）**：
+   - 其余 **65 / 66** 条日常命令严格保持 **0 字节放行**（0 退化）；
+   - **#53 `psql -c "SELECT 'DROP TABLE users'"`** 在无条件规则 2 & 规则 4 下现显式触发 **`force_ask / A-TRIP`**（原因：整条命令行同时包含 SQL 客户端 `psql` 与未脱敏关键词 `DROP`，且精确规则 `rules_vcs_sql` 仍不将其误报为 `A-SQL`）。
+2. **W3 独占 R1–R5 回归集按规则 2 & 规则 4 同步明细（共 9 处旧 0B 断言更新为预期 `force_ask / A-TRIP`，零规则 2 削弱）**：
+   - `tests/test_rework_r1_regressions.py`：`git push origin -- --force`（Cat 3：`git` + `push` + `--force`）；
+   - `tests/test_rework_r2_regressions.py`：F15（2 条 `psql` 含 `'DROP TABLE users'`）与 R2-D2（4 条 `psql`/`mysql`/`sqlite3` 含 `'DROP TABLE users'`，另补纯安全 `SELECT 1` 0B 对照）；
+   - `tests/test_rework_r3_regressions.py`：日常命令 #53（显式 65/66 0B + #53 `A-TRIP`）与 R3-ADV-G3 `psql -c ("SELECT " + "'DROP TABLE t;'")`（另补 `'safe_value'` 0B 对照）；
+   - `tests/test_rework_r4_regressions.py`：`grep -F .env README.md`、`echo 'never read .env'; cat README.md`、`rg -e .env README.md`（Cat 2：秘名 `.env` + 读取器）；
+   - `tests/test_rework_r5_regressions.py`：`psql -c "SELECT 'DROP TABLE users'"` 与 `echo 'never read .env' ; cat README.md`（`run_command` 与 `run_checks` 双入口）。
+3. **30 条独立样本评估完整清单（`test_r6_unconditional_tripwire_30_command_sample`）**：
+   - **新触发 `force_ask / A-TRIP`（12 / 30，均严禁升级为 `deny`）**：
+     1. `git log --grep "reset --hard"`（Cat 3：`git` + `reset` + `--hard`）
+     2. `git commit -m "fix rm -rf bug"`（Cat 4：未证安全根的 `rm` + `-rf`）
+     3. `psql -c "SELECT 'DROP TABLE users'"`（Cat 1：SQL 客户端 `psql` + 未脱敏 `DROP`）
+     4. `grep -F .env README.md`（Cat 2：秘名 `.env` + 读取器 `grep`）
+     5. `mysql -e "SELECT 'TRUNCATE TABLE logs'"`（Cat 1：SQL 客户端 `mysql` + 未脱敏 `TRUNCATE`）
+     6. `sqlite3 app.db "SELECT 'DROP TABLE t'"`（Cat 1：SQL 客户端 `sqlite3` + 未脱敏 `DROP`）
+     7. `rg -e .env README.md`（Cat 2：秘名 `.env` + 读取器 `rg`）
+     8. `echo 'never read .env'; cat README.md`（Cat 2：多段非纯打印含 `.env` + `cat`）
+     9. `git commit -m "fix git push --force handling"`（Cat 3：`git` + `push` + `--force`）
+     10. `git push origin -- --force`（Cat 3：`git` + `push` + `--force`）
+     11. `git log --grep "git clean -f"`（Cat 3：`git` + `clean` + `-f`）
+     12. `rg "rm -rf" src\`（Cat 4：未证安全根的 `rm` + `-rf`）
+   - **升级命中精确 `force_ask / A-SQL`（1 / 30）**：
+     13. `rg "DROP TABLE" migrations/ | psql`（管道向 `psql` 注入含 `DROP TABLE` 文本，精确规则直出 `A-SQL`，高于 `A-TRIP`）
+   - **保持严格 0B 放行的日常纯安全对照（17 / 30）**：
+     `git status`、`git status -sb`、`git log -n 10 --oneline`、`git diff --stat`、`git push origin feat/r6`、`git commit -m "docs: update verification report"`、`cat .env.example`、`Get-Content .env.sample`、`rg "DROP TABLE" migrations/`（无 SQL 客户端）、`rg "TODO" src\`、`psql -c "SELECT 1;"`、`mysql -e "SHOW TABLES;"`、`Remove-Item -Recurse -Force .\dist`、`ri -r -fo .\build`、`Remove-Item -Recurse -WhatIf C:\Outside`、`echo "DROP TABLE is only a doc example"`（单段纯打印）、`echo 'never read .env in production'`（单段纯打印）。
+4. **深度对抗审查结论（W1 + W2 均 0 缺陷）**：针对 W2 新增 `test_r6_adversarial_w2_stage3_five_step_and_failopen`（8 类后置 I/O 与全表重校验 0 调用、直接 `final_send_gate` `ctx_state` 预校验、`worker.run_job` 持续 `os.fsync` EIO 保持 fail-open 退出码 0 / 0 写出 / 0 `.tmp`），针对 W1 新增 `test_r6_adversarial_w1_dequote_scope_unconditional_and_fast_json`（35 条双入口变体覆盖全部作用域/引号/反引号/脱字/内联 SQL/跨段机密 + `_fast_parse_json_object` 全边界与只读 `MappingProxyType`），全部一次通过，未发现残余缺陷。
+
+### 14.5 第六轮返工后全量单测分布（200 例 / 19 文件）、G1–G7 与独立 G9 Native Host 验收基准（基线 `afdd189`）
+
+#### 独立 G9 冷启动与 `importtime` 基准对照（严格遵循 P2 口径分列 AppContainer 沙箱观测 vs Native Host 原生宿主机验收基准，代码基线 `afdd189`）
+
+| 观测维度（`python -I -B tests/bench_cold_start.py --importtime`，warmup=3, n=30） | **AppContainer 沙箱空载观测值**（W3 沙箱参考，非验收基准） | **Native Host 原生宿主机空载独立验收基准**（代码基线 `afdd189` 实测） | 预算与结论（硬预算保持 `400.0 ms`，未放宽） |
+|---|---|---|---|
+| 热路径 `importtime`（`python -I -B -X importtime hooks\pre_tool.py`，`git status`） | `modules=31` / `total_self=59.68 ms`；`agc=['agc', 'agc.guard', 'agc.guard.engine']`；`heavy=[]`（0 `json`/`re`/`enum`/`functools`/`collections`/`agc.common.failopen`/`agc.guard.tripwire`） | **`modules=31` / `total_self=35.95 ms`**；`agc=['agc', 'agc.guard', 'agc.guard.engine']`；**`heavy=[]`**（其中插件自身导入仅 **`11.0 ms`**） | **PASS**（已彻底消除热路径重型标准库导入） |
+| 直接路径 `python -I -B hooks\pre_tool.py` | `min=93.5 ms / p50=151.7 ms / p95=234.8 ms / max=266.5 ms`（CI ≤400 ms PASS；`[WARN > local target 150ms]`） | **`min=73.6 ms / p50=98.1 ms / p95=148.7 ms / max=150.6 ms`**（低于本机 `150 ms` 软目标与 CI `400.0 ms` 硬预算） | **PASS**（本机 150 ms 软目标与 CI 400.0 ms 硬预算双通过） |
+| 包装路径 `cmd /s /c ""python" -I -B hooks\pre_tool.py"` | `min=176.2 ms / p50=220.1 ms / p95=318.1 ms / max=347.3 ms`（CI ≤400 ms PASS；`[WARN > local target 180ms]`） | **`min=211.1 ms / p50=263.5 ms / p95=331.2 ms / max=554.9 ms`**（CI ≤400.0 ms PASS；如实注明 `[WARN > local target 180ms]`，另记录本机空 `cmd /s /c exit 0` 约 `167 ms` vs `cmd /d /s /c exit 0` 约 `84 ms` 的宿主 AutoRun 固定开销） | **PASS**（CI 400.0 ms 硬预算 PASS；本机 180 ms 软目标 `[WARN]`） |
+
+#### 同机同会话 Native Host G9 A/B 对比（`git archive c2a9c37` vs `afdd189`，紧邻串行实测）
+
+| 指标 | 修复前基线 `c2a9c37` | 第六轮基线 `afdd189` | 变化幅度 / 备注 |
+|---|---|---|---|
+| `importtime` 模块数与自耗时 | `56` 模块 / `88.62 ms`（`heavy=['collections', 'enum', 'functools', 'json', 're']`，含 `agc.common.failopen`） | **`31` 模块 / `47.59 ms`**（`heavy=[]`） | 模块数 **`-44.6%`**，导入耗时 **`-46.3%`**（热路径重型标准库清零） |
+| 直接路径 `python -I -B`（n=30） | `p50=196.9 ms / p95=341.1 ms` | **`p50=108.1 ms / p95=165.7 ms`** | p50 **`-45.1%`**，p95 **`-51.4%`**（空载独立复测进一步稳定至 `p50=98.1 / p95=148.7 ms`） |
+| 包装路径 `cmd /s /c`（n=30） | `p50=369.5 ms / p95=872.6 ms` | **`p50=313.8 ms / p95=589.1 ms`** | p50 **`-15.1%`**，p95 **`-32.5%`**（空载独立复测 `afdd189` 稳定至 `p50=263.5 / p95=331.2 ms` PASS） |
+
+> 注：以上 Native Host G9 验收基准与 A/B 对比均在代码基线 `afdd189` 上无 AppContainer 沙箱隔离层独立实测所得（此前沙箱与全量 G2/G5/G6 并发混跑时曾抖动至 `cmd p95=403.2 ms`，进一步印证将 G9 独立于 G2 运行的工程必要性）。全程未修改或放宽 `CI_BUDGET_MS = 400.0` 任何硬预算阈值。
+
+#### G1–G7 与 G9 门禁复验结果
+
+| 门禁 | 复验命令与范围 | 实测结果 | 最终结论 |
+|---|---|---|---|
+| **G1 语法编译** | `python -B -m compileall -q agc hooks bin tests` | Exit `0`（0 语法错误） | **PASS** |
+| **G2 全量单测** | `python -B -W error::ResourceWarning -m unittest discover -s tests -t . -v`（19 文件共 **200 例**，较第五轮 187 例新增 **+13 例**） | Exit `0`：**`Ran 200 tests in 395.604s` / `OK`**（0 failure, 0 error, 0 skipped, 0 `ResourceWarning`, 0 `Exception ignored`；含 `test_rework_r6_regressions.py` **9/9 PASS**、`test_r3_everyday_66_commands_zero_false_positives` **65/66 0B + #53 `A-TRIP` PASS**、`test_manifest.py` 全仓 19 文件继承 `IsolatedTestCase` **PASS**） | **PASS** |
+| **G3 清单 JSON** | `plugin.json` & `hooks.json` UTF-8-SIG 解析 | Exit `0`（`manifest ok`） | **PASS** |
+| **G4 宿主清单校验** | `& "$env:LOCALAPPDATA\agy\bin\agy.exe" plugin validate . --strict` | Exit `0`（`skills 0 · agents 0 · rules 0 · hooks 2 · mcpServers 0 · sidecars 0` / `✔ Validation passed`） | **PASS** |
+| **G5 PS 7 & 5.1 AST** | `scripts\*.ps1`（4/4 纯 ASCII 脚本） | Exit `0`（`ps7 ok` / `ps5 ok`） | **PASS** |
+| **G6 DryRun (PS 7 & 5.1)** | `Register-AgcIdleTask.ps1` & `Unregister-AgcIdleTask.ps1 -DryRun`（4/4） | Exit `0`（4/4 `"dryRun": true`、零系统变更） | **PASS** |
+| **G7 生产路径残留扫描（CI 等价）** | 精确正则扫描 `agc/`、`hooks/`、`bin/`、`scripts/`、`plugin.json`、`hooks.json` 全部 37 个生产文件 + `agc/guard/*.py` 顶层禁导 AST 扫描 | Exit `0`（`G7 scanned=37 hits=0: []`；`GUARD_TOP_FORBIDDEN_IMPORTS: []`） | **PASS** |
+| **G9 独立冷启动基准** | `python -I -B tests/bench_cold_start.py --importtime`（空载独立运行，CI 硬预算 `400.0 ms` 未放宽，基线 `afdd189`） | Native Host Exit `0`：**`[G9] verdict: PASS`**（direct `p50=98.1 / p95=148.7 ms`、`cmd /s /c` `p50=263.5 / p95=331.2 ms`、`importtime` `31` 模块、`35.95 ms`、`heavy=[]`；沙箱观测亦 PASS：`p95=234.8 / 318.1 ms`） | **PASS** |
+
+**19 个测试文件用例分布（共 200 用例，较第五轮 187 例新增 +13 例；另含独立 G9 脚本 `tests/bench_cold_start.py`）**：
+- **W1 护栏（54 例，+1）**：`test_guard_extract.py` (8)、`test_guard_delete.py` (17)、`test_guard_secret.py` (11, +1)、`test_guard_vcs_sql.py` (11)、`test_guard_contract.py` (7；移除重型 30×2 基准并保留轻量 smoke + 增强热路径 0 重模块导入白名单)
+- **W2 压缩与脚本（56 例，+3）**：`test_compact_store.py` (16)、`test_compact_flow.py` (7)、`test_compact_channels.py` (14, +2)、`test_compact_stop.py` (3)、`test_lock_state.py` (10, +1)、`test_ps_scripts.py` (6)
+- **W3 验证与回归（90 例，+9）**：`test_manifest.py` (5)、`test_failopen_e2e.py` (7)、`test_rework_r1_regressions.py` (16)、`test_rework_r2_regressions.py` (19)、`test_rework_r3_regressions.py` (13)、`test_rework_r4_regressions.py` (11)、`test_rework_r5_regressions.py` (10)、`test_rework_r6_regressions.py` (9, +9)

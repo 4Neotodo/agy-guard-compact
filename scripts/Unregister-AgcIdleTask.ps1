@@ -19,9 +19,41 @@ $TaskPath = "\"
 $TaskName = "agy-guard-compact-IdleScan"
 $MarkerPrefix = "agy-guard-compact:v1:"
 
+$callerImpl = @{}
+if ((Test-Path -Path "variable:script:Impl") -and ($null -ne $script:Impl) -and ($script:Impl -is [hashtable])) {
+    foreach ($k in $script:Impl.Keys) {
+        $callerImpl[$k] = $script:Impl[$k]
+    }
+}
+if ($null -ne $ImplOverrides) {
+    foreach ($k in $ImplOverrides.Keys) {
+        $callerImpl[$k] = $ImplOverrides[$k]
+    }
+}
+
+if (([string]$env:AGC_TEST_MODE -eq "1") -and (-not $DryRun)) {
+    $requiredMocks = @("GetScheduledTask", "UnregisterScheduledTask")
+    $missingMocks = New-Object System.Collections.ArrayList
+    foreach ($reqKey in $requiredMocks) {
+        if ((-not $callerImpl.ContainsKey($reqKey)) -or (-not ($callerImpl[$reqKey] -is [scriptblock]))) {
+            [void]$missingMocks.Add($reqKey)
+        }
+    }
+    if ($missingMocks.Count -gt 0) {
+        $missingText = ($missingMocks -join ", ")
+        throw "AGC_TEST_MODE=1 fail-closed guard: refusing to access real Windows Task Scheduler without -DryRun and explicit -ImplOverrides scriptblocks (missing: $missingText)."
+    }
+}
+
 $defaultImpl = @{
     GetScheduledTask = {
         param([string]$Path, [string]$Name, [bool]$IsDryRun)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            if ($IsDryRun) {
+                return $null
+            }
+            throw "AGC_TEST_MODE=1 forbids calling real Get-ScheduledTask without -DryRun or -ImplOverrides."
+        }
         try {
             return Get-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction SilentlyContinue
         } catch {
@@ -33,22 +65,19 @@ $defaultImpl = @{
     }
     UnregisterScheduledTask = {
         param([string]$Path, [string]$Name)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real Unregister-ScheduledTask without -ImplOverrides."
+        }
         Unregister-ScheduledTask -TaskPath $Path -TaskName $Name -Confirm:$false
     }
 }
 
-if (-not (Test-Path -Path "variable:script:Impl") -or $null -eq $script:Impl) {
-    $script:Impl = @{}
-}
+$script:Impl = @{}
 foreach ($k in $defaultImpl.Keys) {
-    if (-not $script:Impl.ContainsKey($k)) {
-        $script:Impl[$k] = $defaultImpl[$k]
-    }
+    $script:Impl[$k] = $defaultImpl[$k]
 }
-if ($null -ne $ImplOverrides) {
-    foreach ($k in $ImplOverrides.Keys) {
-        $script:Impl[$k] = $ImplOverrides[$k]
-    }
+foreach ($k in $callerImpl.Keys) {
+    $script:Impl[$k] = $callerImpl[$k]
 }
 
 $existing = & $script:Impl.GetScheduledTask $TaskPath $TaskName ([bool]$DryRun)

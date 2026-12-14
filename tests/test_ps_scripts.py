@@ -151,53 +151,110 @@ class TestPowerShellScripts(IsolatedTestCase):
         reg_script = os.path.join(SCRIPTS_DIR, "Register-AgcIdleTask.ps1")
         unreg_script = os.path.join(SCRIPTS_DIR, "Unregister-AgcIdleTask.ps1")
 
+        # 0. P1 fail-closed guard: under AGC_TEST_MODE=1 without -DryRun, omitting or providing
+        #    incomplete -ImplOverrides MUST immediately throw non-zero without touching Task Scheduler.
+        partial_reg_only_get = (
+            f"$ov = @{{ GetScheduledTask = {{ param($p,$n,$d) $null }} }}; "
+            f"& '{reg_script}' -PluginRoot '{REPO_ROOT}' -ImplOverrides $ov"
+        )
+        partial_reg_only_reg = (
+            f"$ov = @{{ RegisterScheduledTask = {{ param($p,$n,$ac,$tr,$se,$pr,$de) $null }} }}; "
+            f"& '{reg_script}' -PluginRoot '{REPO_ROOT}' -ImplOverrides $ov"
+        )
+        partial_unreg_only_get = (
+            f"$ov = @{{ GetScheduledTask = {{ param($p,$n,$d) $null }} }}; "
+            f"& '{unreg_script}' -ImplOverrides $ov"
+        )
+        partial_unreg_only_unreg = (
+            f"$ov = @{{ UnregisterScheduledTask = {{ param($p,$n) $null }} }}; "
+            f"& '{unreg_script}' -ImplOverrides $ov"
+        )
+
         # 1. Foreign same-name task -> MUST refuse with non-zero exit (2) and never mutate
+        #    (explicit -ImplOverrides parameter, never implicit dot-source)
         foreign_reg_ps = (
-            f"$script:Impl = @{{ "
+            f"$ov = @{{ "
             f"GetScheduledTask = {{ param($p,$n,$d) [PSCustomObject]@{{ TaskPath=$p; TaskName=$n; Description='Foreign Vendor Task' }} }}; "
+            f"NewScheduledTaskAction = {{ throw 'MUST_NOT_REGISTER' }}; "
+            f"NewScheduledTaskTrigger = {{ throw 'MUST_NOT_REGISTER' }}; "
+            f"NewScheduledTaskSettingsSet = {{ throw 'MUST_NOT_REGISTER' }}; "
+            f"NewScheduledTaskPrincipal = {{ throw 'MUST_NOT_REGISTER' }}; "
             f"RegisterScheduledTask = {{ throw 'MUST_NOT_REGISTER' }} "
             f"}}; "
-            f". '{reg_script}' -PluginRoot '{REPO_ROOT}'"
+            f"& '{reg_script}' -PluginRoot '{REPO_ROOT}' -ImplOverrides $ov"
         )
         foreign_unreg_ps = (
-            f"$script:Impl = @{{ "
+            f"$ov = @{{ "
             f"GetScheduledTask = {{ param($p,$n,$d) [PSCustomObject]@{{ TaskPath=$p; TaskName=$n; Description='Foreign Vendor Task' }} }}; "
             f"UnregisterScheduledTask = {{ throw 'MUST_NOT_UNREGISTER' }} "
             f"}}; "
-            f". '{unreg_script}'"
+            f"& '{unreg_script}' -ImplOverrides $ov"
         )
 
         # 2. Owned task -> Register re-registers via mock; Unregister deletes via mock
         owned_reg_ps = (
-            f"$called = 0; "
-            f"$script:Impl = @{{ "
+            f"$ov = @{{ "
             f"GetScheduledTask = {{ param($p,$n,$d) [PSCustomObject]@{{ TaskPath=$p; TaskName=$n; Description='agy-guard-compact:v1:{REPO_ROOT}' }} }}; "
             f"NewScheduledTaskAction = {{ param($e,$a,$w) @{{e=$e;a=$a;w=$w}} }}; "
             f"NewScheduledTaskTrigger = {{ param($m) @{{m=$m}} }}; "
             f"NewScheduledTaskSettingsSet = {{ @{{s=1}} }}; "
             f"NewScheduledTaskPrincipal = {{ param($u) @{{u=$u}} }}; "
-            f"RegisterScheduledTask = {{ param($p,$n,$ac,$tr,$se,$pr,$de) $script:reg_called = $true; $null }} "
+            f"RegisterScheduledTask = {{ param($p,$n,$ac,$tr,$se,$pr,$de) $null }} "
             f"}}; "
-            f". '{reg_script}' -PluginRoot '{REPO_ROOT}'"
+            f"& '{reg_script}' -PluginRoot '{REPO_ROOT}' -ImplOverrides $ov"
         )
         owned_unreg_ps = (
-            f"$script:Impl = @{{ "
+            f"$ov = @{{ "
             f"GetScheduledTask = {{ param($p,$n,$d) [PSCustomObject]@{{ TaskPath=$p; TaskName=$n; Description='agy-guard-compact:v1:{REPO_ROOT}' }} }}; "
             f"UnregisterScheduledTask = {{ param($p,$n) $null }} "
             f"}}; "
-            f". '{unreg_script}'"
+            f"& '{unreg_script}' -ImplOverrides $ov"
         )
 
         # 3. -WhatIf on Register -> zero calls to RegisterScheduledTask
         whatif_reg_ps = (
-            f"$script:Impl = @{{ "
+            f"$ov = @{{ "
             f"GetScheduledTask = {{ param($p,$n,$d) $null }}; "
+            f"NewScheduledTaskAction = {{ throw 'MUST_NOT_REGISTER_WHATIF' }}; "
+            f"NewScheduledTaskTrigger = {{ throw 'MUST_NOT_REGISTER_WHATIF' }}; "
+            f"NewScheduledTaskSettingsSet = {{ throw 'MUST_NOT_REGISTER_WHATIF' }}; "
+            f"NewScheduledTaskPrincipal = {{ throw 'MUST_NOT_REGISTER_WHATIF' }}; "
             f"RegisterScheduledTask = {{ throw 'MUST_NOT_REGISTER_WHATIF' }} "
             f"}}; "
-            f". '{reg_script}' -PluginRoot '{REPO_ROOT}' -WhatIf"
+            f"& '{reg_script}' -PluginRoot '{REPO_ROOT}' -ImplOverrides $ov -WhatIf"
         )
 
         for sh in _available_shells():
+            # Fail-closed when omitting both -DryRun and -ImplOverrides under AGC_TEST_MODE=1
+            for label, script_path in (
+                ("register_no_overrides", reg_script),
+                ("unregister_no_overrides", unreg_script),
+            ):
+                r_fc = self._run_ps(sh, ["-File", script_path])
+                self.assertNotEqual(
+                    r_fc.returncode,
+                    0,
+                    f"{sh} {label}: must fail-closed under AGC_TEST_MODE=1 without -DryRun/-ImplOverrides",
+                )
+                self.assertIn("AGC_TEST_MODE", r_fc.stdout + "\n" + r_fc.stderr)
+                self.assertNotIn('"registered": true', r_fc.stdout.lower())
+                self.assertNotIn('"deleted": true', r_fc.stdout.lower())
+
+            # Fail-closed when -ImplOverrides is incomplete under AGC_TEST_MODE=1
+            for label, cmd in (
+                ("register_missing_register_mock", partial_reg_only_get),
+                ("register_missing_get_mock", partial_reg_only_reg),
+                ("unregister_missing_unregister_mock", partial_unreg_only_get),
+                ("unregister_missing_get_mock", partial_unreg_only_unreg),
+            ):
+                r_part = self._run_ps(sh, ["-Command", cmd])
+                self.assertNotEqual(
+                    r_part.returncode,
+                    0,
+                    f"{sh} {label}: incomplete -ImplOverrides must fail-closed under AGC_TEST_MODE=1",
+                )
+                self.assertIn("AGC_TEST_MODE", r_part.stdout + "\n" + r_part.stderr)
+
             r_for_reg = self._run_ps(sh, ["-Command", foreign_reg_ps])
             self.assertNotEqual(r_for_reg.returncode, 0, f"{sh} did not refuse foreign task overwrite")
 

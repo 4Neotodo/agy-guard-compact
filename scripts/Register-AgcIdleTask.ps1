@@ -24,6 +24,32 @@ $TaskPath = "\"
 $TaskName = "agy-guard-compact-IdleScan"
 $MarkerPrefix = "agy-guard-compact:v1:"
 
+$callerImpl = @{}
+if ((Test-Path -Path "variable:script:Impl") -and ($null -ne $script:Impl) -and ($script:Impl -is [hashtable])) {
+    foreach ($k in $script:Impl.Keys) {
+        $callerImpl[$k] = $script:Impl[$k]
+    }
+}
+if ($null -ne $ImplOverrides) {
+    foreach ($k in $ImplOverrides.Keys) {
+        $callerImpl[$k] = $ImplOverrides[$k]
+    }
+}
+
+if (([string]$env:AGC_TEST_MODE -eq "1") -and (-not $DryRun)) {
+    $requiredMocks = @("GetScheduledTask", "RegisterScheduledTask")
+    $missingMocks = New-Object System.Collections.ArrayList
+    foreach ($reqKey in $requiredMocks) {
+        if ((-not $callerImpl.ContainsKey($reqKey)) -or (-not ($callerImpl[$reqKey] -is [scriptblock]))) {
+            [void]$missingMocks.Add($reqKey)
+        }
+    }
+    if ($missingMocks.Count -gt 0) {
+        $missingText = ($missingMocks -join ", ")
+        throw "AGC_TEST_MODE=1 fail-closed guard: refusing to access real Windows Task Scheduler without -DryRun and explicit -ImplOverrides scriptblocks (missing: $missingText)."
+    }
+}
+
 function Test-IsWindowsAppsStub {
     param([string]$CandidatePath)
     if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
@@ -112,6 +138,12 @@ $defaultImpl = @{
     }
     GetScheduledTask = {
         param([string]$Path, [string]$Name, [bool]$IsDryRun)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            if ($IsDryRun) {
+                return $null
+            }
+            throw "AGC_TEST_MODE=1 forbids calling real Get-ScheduledTask without -DryRun or -ImplOverrides."
+        }
         try {
             return Get-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction SilentlyContinue
         } catch {
@@ -123,13 +155,22 @@ $defaultImpl = @{
     }
     NewScheduledTaskAction = {
         param([string]$Execute, [string]$Argument, [string]$WorkingDirectory)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real New-ScheduledTaskAction without -ImplOverrides."
+        }
         return New-ScheduledTaskAction -Execute $Execute -Argument $Argument -WorkingDirectory $WorkingDirectory
     }
     NewScheduledTaskTrigger = {
         param([int]$Minutes)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real New-ScheduledTaskTrigger without -ImplOverrides."
+        }
         return New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $Minutes)
     }
     NewScheduledTaskSettingsSet = {
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real New-ScheduledTaskSettingsSet without -ImplOverrides."
+        }
         return New-ScheduledTaskSettingsSet `
             -MultipleInstances IgnoreNew `
             -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
@@ -139,10 +180,16 @@ $defaultImpl = @{
     }
     NewScheduledTaskPrincipal = {
         param([string]$UserId)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real New-ScheduledTaskPrincipal without -ImplOverrides."
+        }
         return New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Limited
     }
     RegisterScheduledTask = {
         param($Path, $Name, $Action, $Trigger, $Settings, $Principal, $Description)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real Register-ScheduledTask without -ImplOverrides."
+        }
         return Register-ScheduledTask `
             -TaskPath $Path `
             -TaskName $Name `
@@ -155,18 +202,12 @@ $defaultImpl = @{
     }
 }
 
-if (-not (Test-Path -Path "variable:script:Impl") -or $null -eq $script:Impl) {
-    $script:Impl = @{}
-}
+$script:Impl = @{}
 foreach ($k in $defaultImpl.Keys) {
-    if (-not $script:Impl.ContainsKey($k)) {
-        $script:Impl[$k] = $defaultImpl[$k]
-    }
+    $script:Impl[$k] = $defaultImpl[$k]
 }
-if ($null -ne $ImplOverrides) {
-    foreach ($k in $ImplOverrides.Keys) {
-        $script:Impl[$k] = $ImplOverrides[$k]
-    }
+foreach ($k in $callerImpl.Keys) {
+    $script:Impl[$k] = $callerImpl[$k]
 }
 
 $resolvedPluginRoot = Resolve-PluginRootPath -InputRoot $PluginRoot

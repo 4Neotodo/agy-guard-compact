@@ -1,5 +1,7 @@
 # agy-guard-compact（Windows 11 插件版）
 
+> **状态：已归档，不再维护。** Antigravity 官方最新更新已覆盖本插件要解决的问题。本仓库仅作为开发成果存档，不建议安装使用。
+
 `agy-guard-compact` 是面向 **Windows 11 + Antigravity 桌面端 2.0 / `agy` CLI** 的轻量原生插件，基于上游 `vittoriocompagno/antigravity-kit` 改造，专注提供两项能力：
 
 1. **模块 A（PreToolUse 确定性安全护栏）**：拦截危险递归删除、读取机密文件、格式化磁盘等高危操作，并对强推 `git push`、破坏性 `git`/`SQL`/`docker` 及不可解析删除目标触发 `force_ask` 人工确认；原生覆盖 `run_command` 与 `agy-fast` 的 `run_checks`/`apply_edits`（含直接调用、惰性 `call_mcp_tool` 与 CLI 形态）。

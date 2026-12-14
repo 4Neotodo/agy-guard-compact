@@ -56,6 +56,7 @@ _VCS_SQL_TRIGGER_CMDS = frozenset(
         "sqlite3",
         "sqlite",
         "sqlcmd",
+        "osql",
         "duckdb",
         "mongosh",
         "clickhouse",
@@ -99,46 +100,356 @@ _SECRET_TRIGGER_CMDS = frozenset(
         "copy",
     }
 )
-_SAFE_SIMPLE_FAST_CMDS = frozenset(
+_SAFE_ZERO_ARG_FAST_CMDS = frozenset(
     {
         "pwd",
         "get-location",
         "whoami",
         "hostname",
         "get-date",
+    }
+)
+_SAFE_LIST_FAST_CMDS = frozenset(
+    {
         "ls",
         "dir",
         "gci",
         "get-childitem",
+    }
+)
+_SAFE_LIST_FAST_BOOL_FLAGS = frozenset(
+    {
+        "-a",
+        "-l",
+        "-la",
+        "-al",
+        "-lh",
+        "-1",
+        "-r",
+        "-t",
+        "-name",
+        "-force",
+        "-file",
+        "-directory",
+        "-recurse",
+        "-hidden",
+    }
+)
+_SAFE_LIST_FAST_VAL_FLAGS = frozenset({"-path", "-literalpath", "-depth", "-filter"})
+_SAFE_PRINT_FAST_CMDS = frozenset(
+    {
         "echo",
         "write-output",
         "write-host",
     }
 )
-_SAFE_GIT_FAST_SUBCMDS = frozenset(
-    {
-        "status",
-        "log",
-        "diff",
-        "show",
-        "branch",
-        "rev-parse",
-        "rev-list",
-        "describe",
-        "shortlog",
-        "ls-files",
-        "version",
-        "help",
-    }
+_FAST_PRINT_FORBIDDEN_WORDS = (
+    _DELETE_TRIGGER_CMDS
+    | _VCS_SQL_TRIGGER_CMDS
+    | _SECRET_TRIGGER_CMDS
+    | frozenset({"drop", "truncate", "reset", "clean", "push", "rm", "ri", "gc", "cat", "type"})
 )
-_UNSAFE_FAST_CHARS = frozenset(";|&<>(){}`$%^\r\n'\"=:@#[]~,!")
+# Per-subcommand closed read-only fast-path flags: (short_bool_chars, short_val_chars, long_bool, long_val)
+_SAFE_GIT_FAST_SPECS: dict[
+    str, tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]
+] = {
+    "status": (
+        frozenset("sbuzv"),
+        frozenset(),
+        frozenset(
+            {
+                "--short",
+                "--branch",
+                "--porcelain",
+                "--ignored",
+                "--long",
+                "--verbose",
+                "--show-stash",
+                "--no-renames",
+                "--renames",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--no-column",
+                "--column",
+            }
+        ),
+        frozenset({"--untracked-files"}),
+    ),
+    "log": (
+        frozenset("puv"),
+        frozenset("n"),
+        frozenset(
+            {
+                "--oneline",
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--graph",
+                "--decorate",
+                "--no-decorate",
+                "--all",
+                "--merges",
+                "--no-merges",
+                "--first-parent",
+                "--reverse",
+                "--patch",
+                "--no-patch",
+                "--abbrev-commit",
+                "--no-abbrev-commit",
+                "--follow",
+                "--color",
+                "--no-color",
+            }
+        ),
+        frozenset(
+            {
+                "--max-count",
+                "--since",
+                "--after",
+                "--until",
+                "--before",
+                "--author",
+                "--grep",
+                "--format",
+                "--pretty",
+                "--date",
+                "--skip",
+            }
+        ),
+    ),
+    "diff": (
+        frozenset("wbu"),
+        frozenset("U"),
+        frozenset(
+            {
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--cached",
+                "--staged",
+                "--no-patch",
+                "--patch",
+                "--raw",
+                "--summary",
+                "--check",
+                "--color",
+                "--no-color",
+                "--word-diff",
+                "--ignore-all-space",
+                "--ignore-space-change",
+                "--no-ext-diff",
+                "--no-textconv",
+            }
+        ),
+        frozenset(
+            {
+                "--unified",
+                "--diff-filter",
+                "--relative",
+                "--src-prefix",
+                "--dst-prefix",
+                "--inter-hunk-context",
+            }
+        ),
+    ),
+    "show": (
+        frozenset("s"),
+        frozenset(),
+        frozenset(
+            {
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--oneline",
+                "--no-patch",
+                "--patch",
+                "--raw",
+                "--color",
+                "--no-color",
+            }
+        ),
+        frozenset({"--format", "--pretty", "--date"}),
+    ),
+    "branch": (
+        frozenset("arv"),
+        frozenset(),
+        frozenset(
+            {
+                "--all",
+                "--remotes",
+                "--verbose",
+                "--list",
+                "--show-current",
+                "--merged",
+                "--no-merged",
+                "--color",
+                "--no-color",
+                "--no-column",
+                "--column",
+            }
+        ),
+        frozenset({"--contains", "--no-contains", "--sort", "--points-at"}),
+    ),
+    "rev-parse": (
+        frozenset(),
+        frozenset(),
+        frozenset(
+            {
+                "--short",
+                "--verify",
+                "--abbrev-ref",
+                "--show-toplevel",
+                "--show-prefix",
+                "--show-cdup",
+                "--git-dir",
+                "--git-common-dir",
+                "--is-inside-work-tree",
+                "--is-bare-repository",
+                "--symbolic-full-name",
+                "--quiet",
+            }
+        ),
+        frozenset(),
+    ),
+    "rev-list": (
+        frozenset(),
+        frozenset("n"),
+        frozenset(
+            {
+                "--count",
+                "--all",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--first-parent",
+                "--reverse",
+                "--merges",
+                "--no-merges",
+                "--left-right",
+            }
+        ),
+        frozenset({"--max-count", "--since", "--until", "--skip"}),
+    ),
+    "describe": (
+        frozenset(),
+        frozenset(),
+        frozenset(
+            {
+                "--tags",
+                "--all",
+                "--always",
+                "--long",
+                "--dirty",
+                "--exact-match",
+                "--abbrev",
+            }
+        ),
+        frozenset({"--match", "--exclude", "--candidates"}),
+    ),
+    "shortlog": (
+        frozenset("sne"),
+        frozenset(),
+        frozenset({"--summary", "--numbered", "--email", "--all", "--no-merges"}),
+        frozenset(),
+    ),
+    "ls-files": (
+        frozenset("cdmokz"),
+        frozenset(),
+        frozenset(
+            {
+                "--cached",
+                "--deleted",
+                "--modified",
+                "--others",
+                "--ignored",
+                "--stage",
+                "--unmerged",
+                "--killed",
+                "--exclude-standard",
+                "--full-name",
+                "--error-unmatch",
+            }
+        ),
+        frozenset(),
+    ),
+    "version": (frozenset(), frozenset(), frozenset({"--build-options"}), frozenset()),
+    "help": (frozenset(), frozenset(), frozenset(), frozenset()),
+}
+_SAFE_GIT_FAST_SUBCMDS = frozenset(_SAFE_GIT_FAST_SPECS.keys())
+_FAST_GIT_FORBIDDEN_POSITIONALS = frozenset(
+    {"reset", "clean", "push", "checkout", "restore", "rm", "filter-branch", "gc", "prune"}
+)
+_UNSAFE_FAST_CHARS = frozenset(";|&<>(){}`$%^\r\n'\"=:@#[]!,")
+
+
+def _validate_fast_git_args(subcmd: str, rest: list[str]) -> bool:
+    """Validate EVERY token after `git <subcmd>` against a closed read-only flag table."""
+    spec = _SAFE_GIT_FAST_SPECS.get(subcmd)
+    if spec is None:
+        return False
+    short_bool, short_val, long_bool, long_val = spec
+    i = 0
+    n = len(rest)
+    while i < n:
+        tok = rest[i]
+        tl = tok.lower()
+        if tok == "--":
+            return False
+        if tok.startswith("--"):
+            if tl in long_bool:
+                i += 1
+                continue
+            if tl in long_val:
+                if i + 1 >= n or rest[i + 1].startswith("-"):
+                    return False
+                i += 2
+                continue
+            return False
+        if tok.startswith("-") and len(tok) > 1:
+            body = tok[1:]
+            # Numeric count shorthand (e.g. git log -10, git rev-list -5)
+            if subcmd in ("log", "rev-list") and body.isdigit():
+                i += 1
+                continue
+            j = 0
+            consumed_next = False
+            while j < len(body):
+                ch = body[j]
+                if ch in short_val:
+                    if j + 1 < len(body):
+                        # Attached value (e.g. -n10, -U3)
+                        if not body[j + 1 :].isalnum():
+                            return False
+                        break
+                    if i + 1 >= n or rest[i + 1].startswith("-"):
+                        return False
+                    consumed_next = True
+                    break
+                if ch in short_bool:
+                    j += 1
+                    continue
+                return False
+            i += 2 if consumed_next else 1
+            continue
+        # Positional argument (e.g. HEAD~1, branch name, path): forbid leading '~' and destructive subcmd words
+        if tok.startswith("~") or tl in _FAST_GIT_FORBIDDEN_POSITIONALS:
+            return False
+        i += 1
+    return True
 
 
 def _is_provably_safe_simple_ps_command(cmd_text: str) -> bool:
     """Return True iff cmd_text is an explicitly whitelisted single simple ASCII command.
 
-    Rejects all control keywords, wrappers, operators, quotes, grouping, comments, backticks,
-    and any non-ASCII / Unicode characters (curly quotes, Unicode dashes, NBSP, etc.).
+    Validates EVERY token in the command (never just the first 1-2 words). Rejects all control
+    keywords, wrappers, operators, quotes, grouping, comments, backticks, unknown flags, and
+    any non-ASCII / Unicode characters (curly quotes, Unicode dashes, NBSP, etc.).
     """
     if not cmd_text:
         return True
@@ -155,21 +466,53 @@ def _is_provably_safe_simple_ps_command(cmd_text: str) -> bool:
     if not parts:
         return True
     raw0 = parts[0]
-    if "/" in raw0 or "\\" in raw0:
+    if "/" in raw0 or "\\" in raw0 or "~" in raw0:
         return False
     low = raw0.lower()
     if low.endswith(".exe") and len(low) > 4:
         low = low[:-4]
     if "." in low:
         return False
-    if low in _SAFE_SIMPLE_FAST_CMDS:
+    if low in _SAFE_ZERO_ARG_FAST_CMDS:
+        return len(parts) == 1
+    if low in _SAFE_LIST_FAST_CMDS:
+        i = 1
+        n = len(parts)
+        while i < n:
+            tok = parts[i]
+            if "~" in tok:
+                return False
+            tl = tok.lower()
+            if tok.startswith("-"):
+                if tl in _SAFE_LIST_FAST_BOOL_FLAGS:
+                    i += 1
+                    continue
+                if tl in _SAFE_LIST_FAST_VAL_FLAGS:
+                    if i + 1 >= n or parts[i + 1].startswith("-") or "~" in parts[i + 1]:
+                        return False
+                    i += 2
+                    continue
+                return False
+            i += 1
+        return True
+    if low in _SAFE_PRINT_FAST_CMDS:
+        for tok in parts[1:]:
+            if "~" in tok:
+                return False
+            tl = tok.lower()
+            if tl in _FAST_PRINT_FORBIDDEN_WORDS:
+                return False
         return True
     if low == "git":
         if len(parts) == 1:
             return True
         arg1 = parts[1]
-        if not arg1.startswith("-") and arg1.lower() in _SAFE_GIT_FAST_SUBCMDS:
-            return True
+        if arg1.startswith("-") or "~" in arg1:
+            return False
+        sub = arg1.lower()
+        if sub not in _SAFE_GIT_FAST_SUBCMDS:
+            return False
+        return _validate_fast_git_args(sub, parts[2:])
     return False
 
 

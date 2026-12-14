@@ -485,6 +485,7 @@ _SQL_CLI_CMDS = frozenset(
         "sqlite3",
         "sqlite",
         "sqlcmd",
+        "osql",
         "duckdb",
         "mongosh",
         "clickhouse",
@@ -494,9 +495,12 @@ _SQL_CLI_CMDS = frozenset(
 )
 _SQL_KNOWN_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # client: (known_bool_flags_lower, known_val_flags_lower)
+    # NOTE: External SQL file-execution flags (-f/--file/-i/-init/--queries-file/-InputFile)
+    # are intentionally EXCLUDED so commands executing uninspected external files NEVER receive
+    # verified_sql_safe=True (R5-ADV-G1).
     "psql": (
         frozenset({"-q", "--quiet", "-t", "--tuples-only", "-a", "-x", "--expanded", "-e", "--echo-queries", "--no-align", "--csv", "-?", "--help", "--version", "--truncate"}),
-        frozenset({"-c", "--command", "-d", "--dbname", "-u", "--username", "-h", "--host", "-p", "--port", "-f", "--file", "-o", "--output", "-v", "--set", "--variable"}),
+        frozenset({"-c", "--command", "-d", "--dbname", "-u", "--username", "-h", "--host", "-p", "--port", "-o", "--output", "-v", "--set", "--variable"}),
     ),
     "mysql": (
         frozenset({"-b", "--batch", "-n", "--skip-column-names", "-s", "--silent", "-t", "--table", "-v", "--verbose", "--version", "--help", "-f", "--force"}),
@@ -508,37 +512,45 @@ _SQL_KNOWN_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
     "sqlite3": (
         frozenset({"-header", "-noheader", "-column", "-csv", "-json", "-line", "-list", "-markdown", "-table", "-readonly", "-bail", "-batch", "-echo", "-version", "-help"}),
-        frozenset({"-cmd", "-init", "-separator", "-newline", "-nullvalue", "-vfs"}),
+        frozenset({"-cmd", "-separator", "-newline", "-nullvalue", "-vfs"}),
     ),
     "sqlite": (
         frozenset({"-header", "-noheader", "-column", "-csv", "-json", "-line", "-list", "-markdown", "-table", "-readonly", "-bail", "-batch", "-echo", "-version", "-help"}),
-        frozenset({"-cmd", "-init", "-separator", "-newline", "-nullvalue", "-vfs"}),
+        frozenset({"-cmd", "-separator", "-newline", "-nullvalue", "-vfs"}),
     ),
     "sqlcmd": (
         frozenset({"-e", "-c", "-n", "-w", "-b", "-x", "-?", "-r"}),
-        frozenset({"-s", "-u", "-p", "-d", "-q", "-i", "-o", "-h", "-v", "-l", "-t"}),
+        frozenset({"-s", "-u", "-p", "-d", "-q", "-o", "-h", "-v", "-l", "-t"}),
+    ),
+    "osql": (
+        frozenset({"-e", "-n", "-b", "-p", "-?"}),
+        frozenset({"-s", "-u", "-p", "-d", "-q", "-o", "-h", "-w", "-l", "-t"}),
     ),
     "duckdb": (
         frozenset({"-readonly", "-csv", "-json", "-markdown", "-box", "-table", "-list", "-line", "-header", "-noheader", "-bail", "-batch", "-version", "-help"}),
-        frozenset({"-c", "-cmd", "-init", "-separator", "-nullvalue"}),
+        frozenset({"-c", "-cmd", "-separator", "-nullvalue"}),
     ),
     "mongosh": (
         frozenset({"--quiet", "--nodb", "--norc", "--json", "--version", "--help"}),
-        frozenset({"--eval", "--host", "--port", "--username", "--password", "--authenticationdatabase", "--file", "-f"}),
+        frozenset({"--eval", "--host", "--port", "--username", "--password", "--authenticationdatabase"}),
     ),
     "clickhouse": (
         frozenset({"-m", "--multiline", "--progress", "--time", "--version", "--help"}),
-        frozenset({"-q", "--query", "-h", "--host", "--port", "-u", "--user", "--password", "-d", "--database", "--format", "--queries-file"}),
+        frozenset({"-q", "--query", "-h", "--host", "--port", "-u", "--user", "--password", "-d", "--database", "--format"}),
     ),
     "clickhouse-client": (
         frozenset({"-m", "--multiline", "--progress", "--time", "--version", "--help"}),
-        frozenset({"-q", "--query", "-h", "--host", "--port", "-u", "--user", "--password", "-d", "--database", "--format", "--queries-file"}),
+        frozenset({"-q", "--query", "-h", "--host", "--port", "-u", "--user", "--password", "-d", "--database", "--format"}),
     ),
     "invoke-sqlcmd": (
         frozenset({"-trustservercertificate", "-encrypt", "-abortonerror", "-includeSqlUserErrors".lower(), "-suppressprovidercontextwarning", "-verbose", "-debug"}),
-        frozenset({"-query", "-serverinstance", "-database", "-username", "-password", "-inputfile", "-connectionstring", "-querytimeout", "-connectiontimeout", "-variable", "-outputas", "-erroraction", "-ea"}),
+        frozenset({"-query", "-serverinstance", "-database", "-username", "-password", "-connectionstring", "-querytimeout", "-connectiontimeout", "-variable", "-outputas", "-erroraction", "-ea"}),
     ),
 }
+_SQL_EXTERNAL_EXEC_RE = re.compile(
+    r"(?:^|[\s;])(?:\.(?:read|import|open|shell|system|once)\b|\\(?:i|ir|include|include_relative|!)\b|\\\.\s|source\s+\S|:r\s+\S|\bload\s*\()",
+    re.IGNORECASE,
+)
 _DANGEROUS_SQL_RE = re.compile(
     r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE(?:\s+TABLE)?)\b",
     re.IGNORECASE,
@@ -1479,16 +1491,29 @@ def _has_dynamic_arg(args: list[lexer.Token], shell: str) -> bool:
     return False
 
 
+def _has_external_sql_directive(args: list[lexer.Token], shell: str) -> bool:
+    """Return True if any SQL arg contains a meta-command executing an external file/shell (.read, \\i, source, :r, load())."""
+    for tok in args:
+        for payload in extract_sql_arg_payloads(tok, shell):
+            if payload and _SQL_EXTERNAL_EXEC_RE.search(payload):
+                return True
+        if tok.value and _SQL_EXTERNAL_EXEC_RE.search(tok.value):
+            return True
+    return False
+
+
 def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
     # Check all argument values passed to a database execution CLI via shared extractor
     if eval_sql_arg_tokens(seg.tokens[1:], seg.shell):
         return _HIT_SQL
 
-    # Also check piped stdin if previous segment emits SQL text directly into the DB CLI
-    if seg.has_pipe_in and seg.prev_raw:
-        piped_sql = extract_piped_sql_payload(seg.prev_raw, seg.shell)
-        if _has_dangerous_sql(piped_sql):
-            return _HIT_SQL
+    # Also check piped stdin if any upstream segment in the pipeline emits SQL text into the DB CLI
+    if seg.has_pipe_in:
+        upstreams = seg.pipe_prev_raws if seg.pipe_prev_raws else ([seg.prev_raw] if seg.prev_raw else [])
+        for up_raw in upstreams:
+            piped_sql = extract_piped_sql_payload(up_raw, seg.shell)
+            if _has_dangerous_sql(piped_sql):
+                return _HIT_SQL
     return None
 
 
@@ -1616,6 +1641,7 @@ def evaluate(plan: lexer.ExpandedPlan) -> tuple[str, str, str] | None:
                 and not seg.redirs_in
                 and _sql_flags_all_known(cmd, args)
                 and not _has_dynamic_arg(args, seg.shell)
+                and not _has_external_sql_directive(args, seg.shell)
             ):
                 seg.verified_sql_safe = True
         elif cmd == "docker":

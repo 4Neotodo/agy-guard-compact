@@ -193,7 +193,6 @@ _DIRECT_FLAGS_BY_CMD: dict[
                 "--color",
                 "--decorations",
                 "--paging",
-                "--pager",
             }
         ),
     ),
@@ -252,7 +251,7 @@ _DIRECT_FLAGS_BY_CMD: dict[
     ),
     "less": (
         frozenset("cCeEfFgGiImMnNqQrRsSuUwWX"),
-        frozenset("pPxjzbhToO"),
+        frozenset("pPxjzbhoO"),
         frozenset({"--quiet", "--silent", "--raw-control-chars", "--quit-if-one-screen", "--no-init", "--help", "--version"}),
         frozenset({"--pattern", "--prompt", "--tabs"}),
     ),
@@ -316,11 +315,24 @@ _GNU_GREP_LONG_VAL = frozenset(
         "--directories",
         "--binary-files",
         "--exclude",
-        "--exclude-from",
         "--exclude-dir",
         "--include",
     }
 )
+_GNU_GREP_FILE_VAL_LONG = frozenset({"--exclude-from", "--include-from"})
+_COMMON_EXTRA_FILE_VAL_LONG = frozenset(
+    {
+        "--ignore-file",
+        "--exclude-from",
+        "--include-from",
+        "--files-from",
+        "--arg-file",
+        "--glob-file",
+        "--iglob-file",
+        "--tag-file",
+    }
+)
+_PATTERN_FILE_VAL_LONG = frozenset({"--file", "--regexp-file"})
 
 _RG_SHORT_BOOL = frozenset("FPincclLvwxsSuUaHIoqz0.UpNhVb")
 _RG_SHORT_VAL = frozenset("ABCmgtTjMErd")
@@ -417,7 +429,6 @@ _RG_LONG_VAL = frozenset(
         "--max-columns",
         "--max-filesize",
         "--path-separator",
-        "--ignore-file",
         "--colors",
         "--field-context-separator",
         "--field-match-separator",
@@ -427,6 +438,7 @@ _RG_LONG_VAL = frozenset(
         "--regex-size-limit",
     }
 )
+_RG_FILE_VAL_LONG = frozenset({"--ignore-file"})
 
 _FINDSTR_BOOL_CHARS = frozenset("belrsixvmnp")
 _FIND_BOOL_SWITCHES = frozenset({"/v", "/c", "/n", "/i", "/off", "/offline"})
@@ -925,13 +937,32 @@ def _extract_direct_reader_targets(
                 if "=" in vl:
                     head, _, rhs = v.partition("=")
                     hl = head.lower()
+                    raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
+                    rhs_tok = lexer.Token(rhs, raw_rhs, False, "")
+                    if hl in _COMMON_EXTRA_FILE_VAL_LONG or hl in _PATTERN_FILE_VAL_LONG:
+                        if rhs:
+                            targets.append(rhs_tok)
+                        else:
+                            args_ok = False
+                        if not (cmd == "less" and hl == "--tag-file"):
+                            args_ok = False
+                        i += 1
+                        continue
                     if hl not in long_val:
                         args_ok = False
-                    elif rhs and not _is_secret_target_resolved(
-                        lexer.Token(rhs, rhs, False, ""), seg.shell, environ
-                    ):
+                    elif rhs and not _is_secret_target_resolved(rhs_tok, seg.shell, environ):
                         args_ok = False
                     i += 1
+                    continue
+                if vl in _COMMON_EXTRA_FILE_VAL_LONG or vl in _PATTERN_FILE_VAL_LONG:
+                    if not (cmd == "less" and vl == "--tag-file"):
+                        args_ok = False
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                    i += 2
                     continue
                 if vl in long_val:
                     if i + 1 >= len(args):
@@ -975,6 +1006,17 @@ def _extract_direct_reader_targets(
                 consumed_next = False
                 while j < len(cluster):
                     ch = cluster[j]
+                    if cmd == "less" and ch == "T":
+                        if j + 1 < len(cluster):
+                            tail = cluster[j + 1 :]
+                            targets.append(lexer.Token(tail, tail, False, ""))
+                            break
+                        if i + 1 >= len(args):
+                            args_ok = False
+                        else:
+                            targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                            consumed_next = True
+                        break
                     if ch in short_val:
                         if j + 1 < len(cluster):
                             break
@@ -1026,6 +1068,7 @@ def _extract_grep_targets(
     short_val = _RG_SHORT_VAL if is_rg else _GNU_GREP_SHORT_VAL
     long_bool = _RG_LONG_BOOL if is_rg else _GNU_GREP_LONG_BOOL
     long_val = _RG_LONG_VAL if is_rg else _GNU_GREP_LONG_VAL
+    known_file_val_long = _RG_FILE_VAL_LONG if is_rg else _GNU_GREP_FILE_VAL_LONG
 
     i = 0
     positional_only = False
@@ -1114,7 +1157,7 @@ def _extract_grep_targets(
                             args_ok = False
                         i += 1
                         continue
-                    if vl == "--file":
+                    if vl in _PATTERN_FILE_VAL_LONG:
                         has_explicit_pattern = True
                         if i + 1 >= len(args):
                             args_ok = False
@@ -1123,20 +1166,45 @@ def _extract_grep_targets(
                         targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
                         i += 2
                         continue
-                    if vl.startswith("--file="):
+                    if "=" in vl and vl.split("=", 1)[0] in _PATTERN_FILE_VAL_LONG:
                         has_explicit_pattern = True
                         rhs = v.split("=", 1)[1]
-                        targets.append(lexer.Token(rhs, rhs, False, ""))
+                        raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
+                        if rhs:
+                            targets.append(lexer.Token(rhs, raw_rhs, False, ""))
+                        else:
+                            args_ok = False
                         i += 1
+                        continue
+                    if vl in known_file_val_long or vl in _COMMON_EXTRA_FILE_VAL_LONG:
+                        if vl not in known_file_val_long:
+                            args_ok = False
+                        if i + 1 >= len(args):
+                            args_ok = False
+                            i += 1
+                            continue
+                        targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                        i += 2
                         continue
                     if "=" in vl:
                         head, _, rhs = v.partition("=")
                         hl = head.lower()
+                        raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
+                        rhs_tok = lexer.Token(rhs, raw_rhs, False, "")
+                        if hl in known_file_val_long or hl in _COMMON_EXTRA_FILE_VAL_LONG:
+                            if hl not in known_file_val_long:
+                                args_ok = False
+                            if rhs:
+                                targets.append(rhs_tok)
+                            else:
+                                args_ok = False
+                            i += 1
+                            continue
                         if hl not in long_val:
                             args_ok = False
                         else:
                             if rhs and not _is_secret_target_resolved(
-                                lexer.Token(rhs, rhs, False, ""), seg.shell, environ
+                                rhs_tok, seg.shell, environ
                             ):
                                 args_ok = False
                             if hl in ("--glob", "--iglob", "--include") and is_secret_path(
@@ -1205,6 +1273,8 @@ def _extract_grep_targets(
                     if ch in short_val:
                         if j + 1 < len(cluster):
                             tail = cluster[j + 1 :]
+                            if ch == "T" and is_secret_path(tail, base_cwd, environ):
+                                targets.append(lexer.Token(tail, tail, False, ""))
                             if not _is_secret_target_resolved(
                                 lexer.Token(tail, tail, False, ""), seg.shell, environ
                             ):
@@ -1216,6 +1286,8 @@ def _extract_grep_targets(
                             args_ok = False
                         else:
                             for sub in _expand_target_tokens(args[i + 1], seg.shell):
+                                if ch == "T" and is_secret_path(sub.value, base_cwd, environ):
+                                    targets.append(sub)
                                 if not _is_secret_target_resolved(sub, seg.shell, environ):
                                     args_ok = False
                                 elif ch == "g" and is_secret_path(sub.value, base_cwd, environ):
@@ -1386,12 +1458,32 @@ def _extract_sed_awk_targets(
                 if vl.startswith("--file="):
                     has_explicit_prog = True
                     rhs = v.split("=", 1)[1]
-                    targets.append(lexer.Token(rhs, rhs, False, ""))
+                    raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
+                    if rhs:
+                        targets.append(lexer.Token(rhs, raw_rhs, False, ""))
+                    else:
+                        args_ok = False
                     i += 1
                     continue
+                if vl in _COMMON_EXTRA_FILE_VAL_LONG:
+                    args_ok = False
+                    if i + 1 >= len(args):
+                        i += 1
+                        continue
+                    targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                    i += 2
+                    continue
                 if "=" in vl:
-                    head = vl.split("=", 1)[0]
-                    if head not in long_val:
+                    head, _, rhs = v.partition("=")
+                    hl = head.lower()
+                    if hl in _COMMON_EXTRA_FILE_VAL_LONG:
+                        args_ok = False
+                        if rhs:
+                            raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
+                            targets.append(lexer.Token(rhs, raw_rhs, False, ""))
+                        i += 1
+                        continue
+                    if hl not in long_val:
                         args_ok = False
                     i += 1
                     continue
@@ -1860,10 +1952,14 @@ def evaluate(
                 if up_targets and _any_target_secret(up_targets, eff_base, environ):
                     return _SECRET_HIT
 
-        # Positive-proof closed whitelist: require known command, all known options, no splat,
-        # no piped input, non-empty target list, and all targets/redirs statically resolved.
+        # Positive-proof closed whitelist: require known non-script-language reader, all known
+        # options, no splat, no piped input, non-empty target list, and all targets/redirs
+        # statically resolved. Script-language readers (sed/awk/gawk/mawk/nawk) NEVER sign
+        # verified_secret_safe=True because their scripts can read arbitrary files (e.g. r/getline).
         if (
             is_reader
+            and cmd not in _SED_LIKE
+            and cmd not in _AWK_LIKE
             and args_ok
             and not seg.has_splat
             and not seg.has_pipe_in

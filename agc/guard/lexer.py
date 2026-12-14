@@ -95,9 +95,10 @@ def _get_cmd_env_span_re() -> re.Pattern[str]:
 def is_dynamic_token(tok: Token, shell: str = "ps") -> bool:
     """Return True if tok contains dynamic shell syntax that is NEVER statically safe.
 
-    Rejects $var / ${var}, (...) / $(...) / @(...) / {...}, splatting (@p), .NET static calls,
+    Rejects PS double-quoted strings / expandable here-strings containing '$' or backtick '`',
+    $var / ${var}, (...) / $(...) / @(...) / {...}, splatting (@p), .NET static calls,
     cmd %VAR% / !VAR! / FOR vars (%i / %~i / %~fi / %~$PATH:i), and POSIX backticks / $var.
-    Single-quoted literals in PS/POSIX are static and return False.
+    Single-quoted literals ('...' / @'...'@) in PS/POSIX are static and return False.
     """
     v = tok.value.strip()
     raw = tok.raw.strip()
@@ -106,6 +107,9 @@ def is_dynamic_token(tok: Token, shell: str = "ps") -> bool:
     if shell == "ps":
         if tok.quote_char == "'":
             return False
+        if tok.quote_char == '"':
+            if "$" in v or "$" in raw or "`" in v or "`" in raw:
+                return True
         if "$(" in v or "$(" in raw:
             return True
         if not tok.quoted:
@@ -134,11 +138,161 @@ def is_dynamic_token(tok: Token, shell: str = "ps") -> bool:
     # posix
     if tok.quote_char == "'":
         return False
+    if tok.quote_char == '"' and ("$" in v or "$" in raw or "`" in v or "`" in raw):
+        return True
     if "$(" in v or "`" in v:
         return True
     if "$" in v and _get_ps_var_ref_re().search(v):
         return True
     return False
+
+_CMD_KNOWN_PREFIX_SWITCHES = frozenset(
+    {
+        "/a",
+        "/u",
+        "/q",
+        "/d",
+        "/s",
+        "/x",
+        "/y",
+        "/e:on",
+        "/e:off",
+        "/f:on",
+        "/f:off",
+        "/v:on",
+        "/v:off",
+    }
+)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_known_cmd_prefix_switch(val: str) -> bool:
+    tl = val.lower()
+    if tl in _CMD_KNOWN_PREFIX_SWITCHES:
+        return True
+    if tl.startswith("/t:") and 1 <= len(tl) - 3 <= 2 and all(ch in _HEX_CHARS for ch in tl[3:]):
+        return True
+    return False
+
+
+_PWSH_VAL_FLAGS = frozenset(
+    {
+        "ep",
+        "ex",
+        "exe",
+        "exec",
+        "executionpolicy",
+        "windowstyle",
+        "w",
+        "inputformat",
+        "if",
+        "outputformat",
+        "of",
+        "configurationname",
+        "configurationfile",
+        "settingsfile",
+        "psconsolefile",
+        "version",
+        "v",
+        "custompipename",
+    }
+)
+_PWSH_BOOL_FLAGS = frozenset(
+    {
+        "nop",
+        "noprofile",
+        "nol",
+        "nologo",
+        "noni",
+        "noninteractive",
+        "nointeractive",
+        "noe",
+        "noexit",
+        "sta",
+        "mta",
+        "l",
+        "login",
+        "s",
+        "sshs",
+        "i",
+        "interactive",
+        "h",
+        "help",
+        "?",
+        "importsystemmodules",
+    }
+)
+
+
+def _is_known_pwsh_bool_flag(flag_name: str) -> bool:
+    if flag_name in _PWSH_BOOL_FLAGS:
+        return True
+    if len(flag_name) >= 3:
+        for full in ("noprofile", "nologo", "noninteractive", "noexit", "login", "interactive"):
+            if full.startswith(flag_name):
+                return True
+    return False
+
+
+def _is_known_pwsh_val_flag(flag_name: str) -> bool:
+    if flag_name in _PWSH_VAL_FLAGS:
+        return True
+    if len(flag_name) >= 2 and "executionpolicy".startswith(flag_name) and flag_name.startswith("ex"):
+        return True
+    if len(flag_name) >= 2 and "windowstyle".startswith(flag_name) and flag_name.startswith("wi"):
+        return True
+    return False
+
+
+_POSIX_SHELL_SHORT_FLAGS = frozenset("abcefhiklmnprstuvxBCEHPT")
+_POSIX_SHELL_LONG_BOOL_FLAGS = frozenset(
+    {
+        "--login",
+        "--noprofile",
+        "--norc",
+        "--posix",
+        "--restricted",
+        "--verbose",
+        "--noediting",
+        "--debugger",
+        "--dump-strings",
+        "--dump-po-strings",
+        "--help",
+        "--version",
+    }
+)
+_POSIX_SHELL_LONG_VAL_FLAGS = frozenset({"--rcfile", "--init-file"})
+_WSL_BOOL_FLAGS = frozenset({"--system", "--no-launch", "--debug-shell"})
+_WSL_VAL_FLAGS = frozenset({"-d", "--distribution", "-u", "--user", "--shell-type"})
+_IEX_COMMON_BOOL_FLAGS = frozenset({"-verbose", "-vb", "-debug", "-db", "-whatif", "-wi", "-confirm", "-cf"})
+_IEX_COMMON_VAL_FLAGS = frozenset(
+    {
+        "-erroraction",
+        "-ea",
+        "-warningaction",
+        "-wa",
+        "-informationaction",
+        "-infa",
+        "-outvariable",
+        "-ov",
+        "-errorvariable",
+        "-ev",
+        "-outbuffer",
+        "-ob",
+    }
+)
+_AGY_FAST_CLI_BOOL_FLAGS = frozenset(
+    {
+        "--compact",
+        "--full",
+        "--best-effort",
+        "--dry-run",
+        "--diff",
+        "--verbose",
+        "--quiet",
+        "--no-color",
+    }
+)
 
 _PS_START_PROCESS_FLAGS = frozenset(
     {
@@ -2909,6 +3063,7 @@ def _try_expand_agy_fast_cli(
     saw_help = False
     saw_uncheckable = False
     has_positionals = False
+    has_dynamic_or_unknown = any(is_dynamic_token(t, seg.shell) for t in tokens[1:])
 
     def _remaining_cmd_budget() -> int:
         return max(MAX_CLI_COMMANDS - plan.cli_cmd_count - len(extracted), 0)
@@ -3044,7 +3199,10 @@ def _try_expand_agy_fast_cli(
             ):
                 i += 2 if i + 1 < len(rest) else 1
                 continue
-            # Boolean flag like --compact, --full, --best-effort, --dry-run, --diff, --verbose
+            if tl in _AGY_FAST_CLI_BOOL_FLAGS:
+                i += 1
+                continue
+            has_dynamic_or_unknown = True
             i += 1
             continue
 
@@ -3063,7 +3221,15 @@ def _try_expand_agy_fast_cli(
                 saw_uncheckable = True
         i += 1
 
-    if saw_help and not extracted and not saw_from_file and not saw_stdin and not saw_uncheckable and not seg.has_splat:
+    if (
+        saw_help
+        and not extracted
+        and not saw_from_file
+        and not saw_stdin
+        and not saw_uncheckable
+        and not seg.has_splat
+        and not has_dynamic_or_unknown
+    ):
         seg.expanded_wrapper = True
         return True
 
@@ -3102,7 +3268,7 @@ def _try_expand_agy_fast_cli(
         _expand_into(cmd_text, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         _expand_into(cmd_text, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
 
-    if not had_uncheckable and not hit_depth:
+    if not had_uncheckable and not hit_depth and not has_dynamic_or_unknown:
         seg.expanded_wrapper = True
 
     return True
@@ -3328,7 +3494,8 @@ def _expand_wrapper_segment(
         if depth >= MAX_NEST_DEPTH:
             _record_depth_exceeded(inner, plan)
             return
-        if not seg.has_splat:
+        dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in args)
+        if not seg.has_splat and not dynamic_payload:
             seg.expanded_wrapper = True
         _expand_into(
             inner,
@@ -3343,24 +3510,20 @@ def _expand_wrapper_segment(
         )
         return
 
-    # 1. cmd /c or cmd /k
+    # 1. cmd /c, cmd /k, or cmd /r
     if cmd == "cmd":
-        has_dynamic_prefix = False
+        has_dynamic_or_unknown_prefix = False
         for idx, tok in enumerate(args):
             tl = tok.value.lower()
-            if tl in ("/c", "/k"):
+            if tl in ("/c", "/k", "/r"):
                 rem = args[idx + 1 :]
                 if not rem:
                     return
-                dynamic_payload = (
-                    len(rem) == 1
-                    and not rem[0].quoted
-                    and is_dynamic_token(rem[0], seg.shell)
-                )
+                dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in rem)
                 if len(rem) == 1:
                     inner = rem[0].value
                 else:
-                    m = re.search(r"(?i)(?:^|[\s/]|cmd(?:\.exe)?)/[ck](?:\s+|$)", seg.raw)
+                    m = re.search(r"(?i)(?:^|[\s/]|cmd(?:\.exe)?)/[ckr](?:\s+|$)", seg.raw)
                     if m:
                         inner = _strip_outer_quotes(seg.raw[m.end() :])
                     else:
@@ -3369,7 +3532,7 @@ def _expand_wrapper_segment(
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner, plan)
                     else:
-                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                        if not seg.has_splat and not has_dynamic_or_unknown_prefix and not dynamic_payload:
                             seg.expanded_wrapper = True
                         _expand_into(
                             inner,
@@ -3383,15 +3546,15 @@ def _expand_wrapper_segment(
                             initial_pipe_prev_raws=seg.pipe_prev_raws,
                         )
                 return
-            if is_dynamic_token(tok, seg.shell):
-                has_dynamic_prefix = True
+            if is_dynamic_token(tok, seg.shell) or not _is_known_cmd_prefix_switch(tok.value):
+                has_dynamic_or_unknown_prefix = True
         return
 
     # 2. powershell / pwsh
     if cmd in ("powershell", "pwsh"):
         i = 0
         saw_file = False
-        has_dynamic_prefix = False
+        has_dynamic_or_unknown_prefix = False
         wd_override: str | None = None
         while i < len(args):
             tv = args[i].value
@@ -3399,12 +3562,17 @@ def _expand_wrapper_segment(
             is_wd, inline_wd = _match_ps_wd_flag(tv)
             if is_wd:
                 if inline_wd is not None:
+                    if is_dynamic_token(args[i], seg.shell):
+                        has_dynamic_or_unknown_prefix = True
                     wd_override = inline_wd.strip() or wd_override
                     i += 1
                 elif i + 1 < len(args):
+                    if is_dynamic_token(args[i + 1], seg.shell):
+                        has_dynamic_or_unknown_prefix = True
                     wd_override = args[i + 1].value.strip() or wd_override
                     i += 2
                 else:
+                    has_dynamic_or_unknown_prefix = True
                     i += 1
                 continue
 
@@ -3415,6 +3583,7 @@ def _expand_wrapper_segment(
                 if i + 1 >= len(args):
                     plan.uncheckable_notes.append("encoded PowerShell command missing payload")
                     return
+                dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in args[i + 1 :])
                 decoded = _decode_ps_encoded_command(args[i + 1].value)
                 if decoded is None:
                     plan.uncheckable_notes.append("encoded PowerShell command failed Base64/UTF-16LE decode")
@@ -3422,7 +3591,7 @@ def _expand_wrapper_segment(
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(decoded, plan)
                 else:
-                    if not seg.has_splat and not has_dynamic_prefix:
+                    if not seg.has_splat and not has_dynamic_or_unknown_prefix and not dynamic_payload:
                         seg.expanded_wrapper = True
                     _expand_into(decoded, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
@@ -3440,52 +3609,48 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell -Command variable payload cannot be inspected")
                         return
-                    dynamic_payload = (
-                        len(rem) == 1
-                        and not rem[0].quoted
-                        and is_dynamic_token(rem[0], seg.shell)
-                    )
+                    dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in rem)
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
-                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                        if not seg.has_splat and not has_dynamic_or_unknown_prefix and not dynamic_payload:
                             seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
             if _is_ps_file_flag(tv):
                 saw_file = True
+                if i + 1 < len(args) and is_dynamic_token(args[i + 1], seg.shell):
+                    has_dynamic_or_unknown_prefix = True
                 i += 2
                 continue
 
             if tv.startswith(("-", "/")):
-                flag_name = tl[1:].partition(":")[0]
-                # Flags taking a value
-                if ":" not in tl and flag_name in (
-                    "ep",
-                    "ex",
-                    "exe",
-                    "exec",
-                    "executionpolicy",
-                    "windowstyle",
-                    "w",
-                    "inputformat",
-                    "if",
-                    "outputformat",
-                    "of",
-                    "configurationname",
-                    "configurationfile",
-                    "settingsfile",
-                    "version",
-                    "v",
-                ):
-                    i += 2
+                flag_name, colon_sep, _ = tl[1:].partition(":")
+                if _is_known_pwsh_val_flag(flag_name):
+                    if colon_sep:
+                        if is_dynamic_token(args[i], seg.shell):
+                            has_dynamic_or_unknown_prefix = True
+                        i += 1
+                    elif i + 1 < len(args):
+                        if is_dynamic_token(args[i + 1], seg.shell):
+                            has_dynamic_or_unknown_prefix = True
+                        i += 2
+                    else:
+                        has_dynamic_or_unknown_prefix = True
+                        i += 1
                     continue
+                if _is_known_pwsh_bool_flag(flag_name):
+                    if colon_sep and is_dynamic_token(args[i], seg.shell):
+                        has_dynamic_or_unknown_prefix = True
+                    i += 1
+                    continue
+                has_dynamic_or_unknown_prefix = True
                 i += 1
                 continue
 
             if is_dynamic_token(args[i], seg.shell):
-                has_dynamic_prefix = True
+                has_dynamic_or_unknown_prefix = True
 
             # Positional script argument when -File not given
             if not saw_file:
@@ -3498,15 +3663,11 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell variable payload cannot be inspected")
                         return
-                    dynamic_payload = (
-                        len(rem) == 1
-                        and not rem[0].quoted
-                        and is_dynamic_token(rem[0], seg.shell)
-                    )
+                    dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in rem)
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
-                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                        if not seg.has_splat and not has_dynamic_or_unknown_prefix and not dynamic_payload:
                             seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             return
@@ -3518,52 +3679,118 @@ def _expand_wrapper_segment(
     # 3. bash / sh / dash / zsh / git-bash / wsl
     if cmd in ("bash", "sh", "dash", "zsh", "git-bash"):
         i = 0
+        has_dynamic_or_unknown_prefix = False
         while i < len(args):
-            tv = args[i].value
+            tok = args[i]
+            tv = tok.value
+            tl = tv.lower()
             if tv == "--":
                 break
-            if tv.startswith("-") and not tv.startswith("--") and "c" in tv[1:]:
+            if tv.startswith("-") and not tv.startswith("--") and len(tv) > 1 and "c" in tv[1:]:
+                if not all(ch in _POSIX_SHELL_SHORT_FLAGS for ch in tv[1:]):
+                    has_dynamic_or_unknown_prefix = True
                 if i + 1 < len(args):
                     inner_tok = args[i + 1]
                     inner = inner_tok.value
-                    dynamic_payload = (not inner_tok.quoted) and is_dynamic_token(inner_tok, seg.shell)
+                    has_extra_args = (i + 2) < len(args)
+                    dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in args[i + 1 :])
                     if inner.strip():
                         if depth >= MAX_NEST_DEPTH:
                             _record_depth_exceeded(inner, plan)
                         else:
-                            if not seg.has_splat and not dynamic_payload:
+                            if (
+                                not seg.has_splat
+                                and not has_dynamic_or_unknown_prefix
+                                and not dynamic_payload
+                                and not has_extra_args
+                            ):
                                 seg.expanded_wrapper = True
                             _expand_into(
                                 inner, "posix", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
                             )
                 return
+            if is_dynamic_token(tok, seg.shell):
+                has_dynamic_or_unknown_prefix = True
+                i += 1
+                continue
+            if tv in ("-o", "+o"):
+                if i + 1 >= len(args) or is_dynamic_token(args[i + 1], seg.shell):
+                    has_dynamic_or_unknown_prefix = True
+                    i += 1
+                else:
+                    i += 2
+                continue
+            if tv.startswith("--"):
+                head, eq_sep, _ = tl.partition("=")
+                if head in _POSIX_SHELL_LONG_VAL_FLAGS:
+                    if eq_sep:
+                        i += 1
+                    elif i + 1 < len(args):
+                        if is_dynamic_token(args[i + 1], seg.shell):
+                            has_dynamic_or_unknown_prefix = True
+                        i += 2
+                    else:
+                        has_dynamic_or_unknown_prefix = True
+                        i += 1
+                    continue
+                if tl not in _POSIX_SHELL_LONG_BOOL_FLAGS:
+                    has_dynamic_or_unknown_prefix = True
+                i += 1
+                continue
+            if tv.startswith(("-", "+")) and len(tv) > 1:
+                if not all(ch in _POSIX_SHELL_SHORT_FLAGS for ch in tv[1:]):
+                    has_dynamic_or_unknown_prefix = True
+                i += 1
+                continue
+            has_dynamic_or_unknown_prefix = True
             i += 1
         return
 
     if cmd == "wsl":
         i = 0
         wd_override = None
+        has_dynamic_or_unknown_prefix = False
         while i < len(args):
-            tv = args[i].value
+            tok = args[i]
+            tv = tok.value
             tl = tv.lower()
             if tv == "--":
                 i += 1
                 break
             if tl == "--cd" and i + 1 < len(args):
+                if is_dynamic_token(args[i + 1], seg.shell):
+                    has_dynamic_or_unknown_prefix = True
                 wd_override = args[i + 1].value.strip() or wd_override
                 i += 2
                 continue
             if tl.startswith("--cd="):
+                if is_dynamic_token(tok, seg.shell):
+                    has_dynamic_or_unknown_prefix = True
                 wd_override = tv.split("=", 1)[1].strip() or wd_override
                 i += 1
                 continue
-            if tl in ("-d", "--distribution", "-u", "--user", "--shell-type"):
-                i += 2
+            if tl in _WSL_VAL_FLAGS:
+                if i + 1 >= len(args):
+                    has_dynamic_or_unknown_prefix = True
+                    i += 1
+                else:
+                    if is_dynamic_token(args[i + 1], seg.shell):
+                        has_dynamic_or_unknown_prefix = True
+                    i += 2
+                continue
+            if "=" in tl and tl.split("=", 1)[0] in _WSL_VAL_FLAGS:
+                if is_dynamic_token(tok, seg.shell):
+                    has_dynamic_or_unknown_prefix = True
+                i += 1
                 continue
             if tl in ("-e", "--exec"):
                 i += 1
                 break
+            if tl in _WSL_BOOL_FLAGS:
+                i += 1
+                continue
             if tv.startswith("-"):
+                has_dynamic_or_unknown_prefix = True
                 i += 1
                 continue
             break
@@ -3572,11 +3799,11 @@ def _expand_wrapper_segment(
             inner = " ".join(t.raw for t in rem)
             eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
             child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
-            dynamic_head = (not rem[0].quoted) and is_dynamic_token(rem[0], seg.shell)
+            dynamic_payload = any(is_dynamic_token(t, seg.shell) for t in rem)
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                if not seg.has_splat and not dynamic_head:
+                if not seg.has_splat and not has_dynamic_or_unknown_prefix and not dynamic_payload:
                     seg.expanded_wrapper = True
                 _expand_into(inner, "posix", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
@@ -3584,16 +3811,43 @@ def _expand_wrapper_segment(
     # 4. Invoke-Expression / iex (PowerShell)
     if cmd in ("invoke-expression", "iex") and seg.shell == "ps":
         expr_toks: list[Token] = []
+        has_unknown_or_dynamic_flag = False
         i = 0
         while i < len(args):
-            tl = args[i].value.lower()
-            if tl in ("-command", "-c") and not args[i].quoted:
+            tok = args[i]
+            tl = tok.value.lower()
+            if not tok.quoted and tl.startswith("-"):
+                name_part, colon_sep, _ = tl[1:].partition(":")
+                flag_key = "-" + name_part
+                if flag_key == "-c" or (len(flag_key) >= 3 and "-command".startswith(flag_key)):
+                    if colon_sep:
+                        val_tok = split_ps_colon_value(tok)
+                        if val_tok is not None:
+                            expr_toks.append(val_tok)
+                        else:
+                            has_unknown_or_dynamic_flag = True
+                    i += 1
+                    continue
+                if flag_key in _IEX_COMMON_VAL_FLAGS:
+                    if colon_sep:
+                        if is_dynamic_token(tok, "ps"):
+                            has_unknown_or_dynamic_flag = True
+                        i += 1
+                    elif i + 1 < len(args):
+                        if is_dynamic_token(args[i + 1], "ps"):
+                            has_unknown_or_dynamic_flag = True
+                        i += 2
+                    else:
+                        has_unknown_or_dynamic_flag = True
+                        i += 1
+                    continue
+                if flag_key in _IEX_COMMON_BOOL_FLAGS:
+                    i += 1
+                    continue
+                has_unknown_or_dynamic_flag = True
                 i += 1
                 continue
-            if args[i].value.startswith("-") and not args[i].quoted:
-                i += 1
-                continue
-            expr_toks.append(args[i])
+            expr_toks.append(tok)
             i += 1
         if not expr_toks:
             if seg.has_pipe_in or seg.redirs_in:
@@ -3605,14 +3859,21 @@ def _expand_wrapper_segment(
         if len(expr_toks) == 1 and not expr_toks[0].quoted and inner.startswith("$") and _get_ps_pure_var_re().match(inner):
             plan.uncheckable_notes.append("Invoke-Expression variable payload cannot be statically inspected")
             return
-        is_dynamic_expr = (inner == raw_joined) and any(
-            is_dynamic_token(t, "ps") for t in expr_toks
+        has_dq_dynamic = any(
+            (t.quote_char == '"' and ("$" in t.raw or "`" in t.raw))
+            or (not t.quoted and ('"' in t.raw and ("$" in t.raw or "`" in t.raw)))
+            for t in expr_toks
+        )
+        is_dynamic_expr = (
+            has_dq_dynamic
+            or ((inner == raw_joined) and any(is_dynamic_token(t, "ps") for t in expr_toks))
+            or ((inner != raw_joined) and ("$" in inner or "`" in inner))
         )
         if inner:
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                if not seg.has_splat and not is_dynamic_expr:
+                if not seg.has_splat and not has_unknown_or_dynamic_flag and not is_dynamic_expr:
                     seg.expanded_wrapper = True
                 _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
         return
@@ -3708,8 +3969,12 @@ def _expand_wrapper_segment(
                             i += 1
                         continue
                     if not colon_sep and flag_key in ("-verb", "-windowstyle", "-credential"):
+                        if i + 1 >= len(args) or is_dynamic_token(args[i + 1], "ps"):
+                            has_dynamic_or_unknown = True
                         i += 2
                     elif flag_key in _PS_START_PROCESS_FLAGS:
+                        if colon_sep and is_dynamic_token(tok, "ps"):
+                            has_dynamic_or_unknown = True
                         i += 1
                     else:
                         has_dynamic_or_unknown = True
@@ -3792,11 +4057,11 @@ def _expand_wrapper_segment(
                 joined = " ".join(t.raw for t in rem)
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
-                dynamic_head = (not rem[0].quoted) and is_dynamic_token(rem[0], "cmd")
+                dynamic_payload = any(is_dynamic_token(t, "cmd") for t in rem)
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
-                    if not seg.has_splat and not has_dynamic_or_unknown and not dynamic_head:
+                    if not seg.has_splat and not has_dynamic_or_unknown and not dynamic_payload:
                         seg.expanded_wrapper = True
                     _expand_into(joined, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return

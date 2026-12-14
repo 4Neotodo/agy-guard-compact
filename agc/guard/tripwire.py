@@ -79,6 +79,7 @@ _SQL_CLIENTS = frozenset(
         "sqlite3",
         "sqlite",
         "sqlcmd",
+        "osql",
         "duckdb",
         "mongosh",
         "clickhouse",
@@ -86,6 +87,9 @@ _SQL_CLIENTS = frozenset(
         "invoke-sqlcmd",
     }
 )
+_TRIP_UNMASKED_SQL_RE = re.compile(r"\b(?:DROP|TRUNCATE)\b", re.IGNORECASE)
+_PYTHON_BIN_NAMES = frozenset({"python", "python3", "py", "pythonw"})
+_NODE_BIN_NAMES = frozenset({"node", "bun"})
 
 _TRIP_SECRET_VERBS = frozenset(
     {
@@ -188,6 +192,7 @@ _SHORT_GIT_PUSH_FD_RE = re.compile(r"^-[A-Za-z]*[fd][A-Za-z]*$")
 _PURE_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9_-]+$")
 _READALL_RE = re.compile(r"(?i)\bReadAll(?:Text|Lines|Bytes)\b")
 _PS_VAR_SUB_RE = re.compile(r"\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_:]*))")
+_PS_SPLAT_SUB_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)")
 _CMD_VAR_SUB_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_()-]*)%|!([A-Za-z_][A-Za-z0-9_]*)!")
 _POSIX_VAR_SUB_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _SEP_CHARS = frozenset(" \t\r\n;|&(){}[],\'\"`")
@@ -285,6 +290,13 @@ def _strip_cmd_basename(raw_tok: str) -> str:
     s = raw_tok.strip().strip("\"'")
     if not s:
         return ""
+    if "=" in s:
+        _, _, rhs = s.partition("=")
+        if rhs:
+            s = rhs.strip().strip("\"'")
+    s = s.lstrip("!")
+    if not s:
+        return ""
     if "::" in s:
         s = s.rsplit("::", 1)[-1]
     s = s.replace("/", "\\")
@@ -312,7 +324,7 @@ def _is_tripwire_secret_path(raw_tok: str) -> bool:
         _, _, rest = s.partition(":")
         if rest:
             s = rest.strip("\"'")
-    elif s.startswith("--") and "=" in s:
+    elif "=" in s:
         _, _, rest = s.partition("=")
         if rest:
             s = rest.strip("\"'")
@@ -409,14 +421,44 @@ def _is_recurse_flag_token(tok: str) -> bool:
     return False
 
 
-def _split_words(norm_text: str) -> list[str]:
+def _unescape_cmd_carets(text: str) -> str:
+    """Unescape cmd.exe caret escapes (^x -> x) outside double quotes."""
+    if "^" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_dq = False
+    while i < n:
+        ch = text[i]
+        if in_dq:
+            out.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "^" and i + 1 < n and text[i + 1] not in ("\r", "\n"):
+            out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_words(norm_text: str, shell: str = "ps") -> list[str]:
     """Split normalized text into tokens, separating adjacent redirection operators lexically.
 
     Splits adjacent >, >>, <, <<, |, and boundary-anchored stream redirections (2>, 2>>, 2>&1,
     1>, 0<, *>&1) from neighboring target/flag tokens without chopping trailing digits off
     filenames such as `id_ed25519>out.txt` or `key.p12>out.txt`.
     """
-    clean = _BACKTICK_WORD_RE.sub("", norm_text)
+    clean = _unescape_cmd_carets(norm_text) if shell == "cmd" else _BACKTICK_WORD_RE.sub("", norm_text)
     out: list[str] = []
     buf: list[str] = []
     n = len(clean)
@@ -469,6 +511,77 @@ def _split_words(norm_text: str) -> list[str]:
 _PIPE_DIRECT_FILE_READERS = frozenset({"gc", "get-content", "cat", "type", "xargs"})
 
 
+def _has_cmd_for_f_reader(words: list[str]) -> bool:
+    """Return True if words contain cmd.exe `for /f` file-reading intent."""
+    has_for = False
+    has_slash_f = False
+    for w in words:
+        wl = w.lower()
+        if "=" in wl:
+            _, _, rhs = wl.partition("=")
+            if rhs:
+                wl = rhs
+        wl = wl.lstrip("!")
+        if wl == "for":
+            has_for = True
+        elif wl == "/f":
+            has_slash_f = True
+        elif wl.startswith("for/") and "/f" in ("/" + wl[4:]):
+            return True
+    return has_for and has_slash_f
+
+
+def _has_inline_script_reader(words: list[str]) -> bool:
+    """Return True if words invoke a script-language inline code flag (python -c, perl -e/-E, node -e, ruby -e)."""
+    bases = [_strip_cmd_basename(w) for w in words]
+    if any(b in _PYTHON_BIN_NAMES for b in bases):
+        for w in words:
+            if w == "-c" or (w.startswith("-") and not w.startswith("--") and len(w) > 1 and (w.startswith("-c") or "c" in w[1:])):
+                return True
+    if "perl" in bases:
+        for w in words:
+            if w in ("-e", "-E") or (
+                w.startswith("-")
+                and not w.startswith("--")
+                and len(w) > 1
+                and any(ch in ("e", "E", "n", "p") for ch in w[1:])
+            ):
+                return True
+    if "ruby" in bases:
+        for w in words:
+            if w == "-e" or (
+                w.startswith("-")
+                and not w.startswith("--")
+                and len(w) > 1
+                and any(ch in ("e", "n", "p") for ch in w[1:])
+            ):
+                return True
+    if any(b in _NODE_BIN_NAMES for b in bases):
+        for w in words:
+            wl = w.lower()
+            if wl in ("-e", "-p", "--eval", "--print") or wl.startswith(("--eval=", "--print=")):
+                return True
+            if w.startswith("-") and not w.startswith("--") and len(w) > 1 and w[1] in ("e", "p"):
+                return True
+    if "deno" in bases:
+        if any(w.lower() == "eval" for w in words):
+            return True
+    return False
+
+
+def _has_unmasked_sql_danger(norm_text: str, shell: str = "ps") -> bool:
+    """Unmasked SQL danger matcher for unverified tripwire segments (NEVER masks quoted literals)."""
+    if not norm_text:
+        return False
+    clean = _BACKTICK_WORD_RE.sub("", norm_text)
+    if _TRIP_UNMASKED_SQL_RE.search(clean):
+        return True
+    if shell == "cmd" and "^" in clean:
+        if _TRIP_UNMASKED_SQL_RE.search(clean.replace("^", "")):
+            return True
+    return False
+
+
 def _check_cat1_secret(
     norm_text: str,
     words: list[str],
@@ -476,8 +589,9 @@ def _check_cat1_secret(
     has_pipe_in: bool = False,
     prev_raw: str = "",
     pipe_prev_raws: list[str] | None = None,
+    shell: str = "ps",
 ) -> bool:
-    has_verb = bool(_READALL_RE.search(norm_text))
+    has_verb = bool(_READALL_RE.search(norm_text)) or _has_cmd_for_f_reader(words) or _has_inline_script_reader(words)
     has_direct_pipe_reader = False
     for w in words:
         base = _strip_cmd_basename(w)
@@ -494,7 +608,7 @@ def _check_cat1_secret(
         upstreams = pipe_prev_raws if pipe_prev_raws else ([prev_raw] if prev_raw else [])
         for up in upstreams:
             up_norm = normalize_for_tripwire(up)
-            up_words = _split_words(up_norm)
+            up_words = _split_words(up_norm, shell)
             if not up_words:
                 continue
             up_head = _strip_cmd_basename(up_words[0])
@@ -615,29 +729,31 @@ def _check_cat5_sql(
     *,
     has_pipe_in: bool = False,
     prev_raw: str = "",
+    pipe_prev_raws: list[str] | None = None,
     shell: str = "ps",
+    whole_has_unmasked_sql_danger: bool = False,
 ) -> bool:
+    """Unmasked SQL fallback for unverified segments (R4F invariant).
+
+    Whenever an unverified segment mentions a SQL client (not holding verified_sql_safe=True),
+    match DROP/TRUNCATE on unmasked normalized text (never masking quoted literals) across the
+    segment, its upstream pipeline, and the entire normalized command line.
+    """
     if not any(_strip_cmd_basename(w) in _SQL_CLIENTS for w in words):
         return False
-    # Check piped SQL payload via shared rules_vcs_sql extractor (e.g. `'TRUNCATE TABLE t;' | xrun psql`)
-    if has_pipe_in and prev_raw:
-        piped_sql = extract_piped_sql_payload(normalize_for_tripwire(prev_raw), shell)
-        if has_dangerous_sql(piped_sql):
+    if whole_has_unmasked_sql_danger:
+        return True
+    if _has_unmasked_sql_danger(norm_text, shell=shell):
+        return True
+    if has_pipe_in:
+        upstreams = pipe_prev_raws if pipe_prev_raws else ([prev_raw] if prev_raw else [])
+        for up in upstreams:
+            if _has_unmasked_sql_danger(normalize_for_tripwire(up), shell=shell):
+                return True
+    for tok in seg_tokens:
+        if _has_unmasked_sql_danger(normalize_for_tripwire(tok.value), shell=shell):
             return True
-    # Prefer shell-tokenized arguments so shell single quotes around SQL payloads are unwrapped
-    # while SQL single-quoted string literals inside the SQL payload remain masked.
-    if seg_tokens:
-        if _check_sql_tokens_after_client(seg_tokens, shell=shell):
-            return True
-        # Also inspect nested quoted strings containing a SQL client invocation (e.g. xrun "psql -c 'DROP ...'")
-        for tok in seg_tokens:
-            if tok.quoted and any(_strip_cmd_basename(w) in _SQL_CLIENTS for w in _split_words(tok.value)):
-                inner_toks, _ = lexer.tokenize_ps(normalize_for_tripwire(tok.value))
-                if _check_sql_tokens_after_client(inner_toks, shell="ps"):
-                    return True
-        return False
-    toks, _ = lexer.tokenize_ps(norm_text)
-    return _check_sql_tokens_after_client(toks, shell="ps")
+    return False
 
 
 def _scan_text_and_tokens(
@@ -649,11 +765,12 @@ def _scan_text_and_tokens(
     prev_raw: str = "",
     pipe_prev_raws: list[str] | None = None,
     shell: str = "ps",
+    whole_has_unmasked_sql_danger: bool = False,
 ) -> set[int]:
     norm = _strip_tripwire_call_prefix(normalize_for_tripwire(raw_text), shell)
     if not norm.strip():
         return set()
-    words = _split_words(norm)
+    words = _split_words(norm, shell)
     if not words:
         return set()
 
@@ -664,6 +781,7 @@ def _scan_text_and_tokens(
         has_pipe_in=has_pipe_in,
         prev_raw=prev_raw,
         pipe_prev_raws=pipe_prev_raws,
+        shell=shell,
     ):
         hits.add(1)
     if 2 not in covered and _check_cat2_delete(words):
@@ -678,7 +796,9 @@ def _scan_text_and_tokens(
         words,
         has_pipe_in=has_pipe_in,
         prev_raw=prev_raw,
+        pipe_prev_raws=pipe_prev_raws,
         shell=shell,
+        whole_has_unmasked_sql_danger=whole_has_unmasked_sql_danger,
     ):
         hits.add(5)
     return hits
@@ -763,9 +883,13 @@ def _has_cmd_unquoted_ps_syntax(raw: str) -> bool:
 
 
 def _expand_str_with_env_map(
-    text: str, shell: str, env_map: dict[tuple[str, str], str]
+    text: str,
+    shell: str,
+    env_map: dict[tuple[str, str], str],
+    *,
+    expand_splat: bool = False,
 ) -> tuple[str, bool]:
-    """Expand same-command assigned variables from env_map inside text for tripwire scanning."""
+    """Expand same-command assigned variables (and PS @splat when requested) from env_map."""
     if not text or not env_map:
         return text, False
     changed = False
@@ -782,7 +906,19 @@ def _expand_str_with_env_map(
                 return val
             return m.group(0)
 
-        return _PS_VAR_SUB_RE.sub(_repl_ps, text), changed
+        out = _PS_VAR_SUB_RE.sub(_repl_ps, text)
+        if expand_splat and "@" in out:
+            def _repl_splat(m: re.Match[str]) -> str:
+                nonlocal changed
+                nm = m.group(1).lower()
+                val = env_map.get(("ps", nm))
+                if val is not None:
+                    changed = True
+                    return val
+                return m.group(0)
+
+            out = _PS_SPLAT_SUB_RE.sub(_repl_splat, out)
+        return out, changed
 
     if shell == "cmd":
         def _repl_cmd(m: re.Match[str]) -> str:
@@ -811,6 +947,85 @@ def _expand_str_with_env_map(
         return m.group(0)
 
     return _POSIX_VAR_SUB_RE.sub(_repl_posix, text), changed
+
+
+def _expand_raw_with_env_map(
+    raw_text: str, shell: str, env_map: dict[tuple[str, str], str]
+) -> tuple[str, bool]:
+    """Quote-aware expansion of same-command assigned variables in raw upstream pipeline strings."""
+    if not raw_text or not env_map:
+        return raw_text, False
+    if shell == "cmd":
+        return _expand_str_with_env_map(raw_text, "cmd", env_map)
+
+    out: list[str] = []
+    buf: list[str] = []
+    any_changed = False
+    n = len(raw_text)
+    i = 0
+    in_sq = False
+    in_dq = False
+
+    def _flush_expand(allow_splat: bool) -> None:
+        nonlocal any_changed
+        if not buf:
+            return
+        chunk = "".join(buf)
+        buf.clear()
+        sub, chg = _expand_str_with_env_map(chunk, shell, env_map, expand_splat=allow_splat)
+        if chg:
+            any_changed = True
+        out.append(sub)
+
+    while i < n:
+        ch = raw_text[i]
+        if in_sq:
+            out.append(ch)
+            if ch in lexer.PS_SINGLE_QUOTES:
+                if shell == "ps" and i + 1 < n and raw_text[i + 1] in lexer.PS_SINGLE_QUOTES:
+                    out.append(raw_text[i + 1])
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if shell == "ps" and ch == "`" and i + 1 < n:
+                buf.append(ch)
+                buf.append(raw_text[i + 1])
+                i += 2
+                continue
+            if shell == "posix" and ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(raw_text[i + 1])
+                i += 2
+                continue
+            if ch in lexer.PS_DOUBLE_QUOTES:
+                _flush_expand(allow_splat=False)
+                out.append(ch)
+                in_dq = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in lexer.PS_SINGLE_QUOTES:
+            _flush_expand(allow_splat=(shell == "ps"))
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch in lexer.PS_DOUBLE_QUOTES:
+            _flush_expand(allow_splat=(shell == "ps"))
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    _flush_expand(allow_splat=(shell == "ps" and not in_dq))
+    return "".join(out), any_changed
 
 
 def _unwrap_assigned_rhs(shell: str, raw_rhs: str, env_map: dict[tuple[str, str], str]) -> str:
@@ -866,17 +1081,22 @@ def _update_env_map_from_seg(seg: lexer.CommandSegment, env_map: dict[tuple[str,
 def _resolve_seg_with_env_map(
     seg: lexer.CommandSegment,
     env_map: dict[tuple[str, str], str],
-) -> tuple[str, list[lexer.Token], list[str], bool]:
-    """Substitute same-command assigned variables into an unverified segment's tokens & redirs."""
+) -> tuple[str, list[lexer.Token], list[str], str, list[str], bool]:
+    """Substitute same-command assigned variables (incl. PS @splat & piped upstream vars) into an unverified segment."""
     if not env_map:
-        return seg.raw, seg.tokens, seg.redirs_in, False
+        return seg.raw, seg.tokens, seg.redirs_in, seg.prev_raw, seg.pipe_prev_raws, False
     any_changed = False
     new_toks: list[lexer.Token] = []
     for tok in seg.tokens:
         if seg.shell in ("ps", "posix") and tok.quote_char == "'":
             new_toks.append(tok)
             continue
-        sub_val, chg = _expand_str_with_env_map(tok.value, seg.shell, env_map)
+        sub_val, chg = _expand_str_with_env_map(
+            tok.value,
+            seg.shell,
+            env_map,
+            expand_splat=(seg.shell == "ps" and not tok.quoted),
+        )
         if chg:
             any_changed = True
             new_toks.append(lexer.Token(sub_val, sub_val, True, '"'))
@@ -890,29 +1110,87 @@ def _resolve_seg_with_env_map(
             any_changed = True
         new_redirs.append(sr)
 
+    new_prev_raw = seg.prev_raw
+    if seg.has_pipe_in and seg.prev_raw:
+        sp, chg = _expand_raw_with_env_map(seg.prev_raw, seg.shell, env_map)
+        if chg:
+            any_changed = True
+            new_prev_raw = sp
+
+    new_pipe_prev_raws: list[str] = []
+    if seg.has_pipe_in and seg.pipe_prev_raws:
+        for up in seg.pipe_prev_raws:
+            su, chg = _expand_raw_with_env_map(up, seg.shell, env_map)
+            if chg:
+                any_changed = True
+            new_pipe_prev_raws.append(su)
+    else:
+        new_pipe_prev_raws = list(seg.pipe_prev_raws)
+
     if not any_changed:
-        return seg.raw, seg.tokens, seg.redirs_in, False
+        return seg.raw, seg.tokens, seg.redirs_in, seg.prev_raw, seg.pipe_prev_raws, False
     resolved_raw = " ".join(t.value for t in new_toks)
-    return resolved_raw, new_toks, new_redirs, True
+    return resolved_raw, new_toks, new_redirs, new_prev_raw, new_pipe_prev_raws, True
 
 
-def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegment, set[int]]]:
+def _seg_has_sql_or_secret_reader(seg: lexer.CommandSegment) -> bool:
+    """Return True if a non-wrapper segment mentions a SQL client or secret reader."""
+    if seg.expanded_wrapper:
+        return False
+    norm = _strip_tripwire_call_prefix(normalize_for_tripwire(seg.raw), seg.shell)
+    if not norm.strip():
+        return False
+    if _READALL_RE.search(norm):
+        return True
+    words = _split_words(norm, seg.shell)
+    if not words:
+        return False
+    if _has_cmd_for_f_reader(words) or _has_inline_script_reader(words):
+        return True
+    for w in words:
+        base = _strip_cmd_basename(w)
+        if base in _SQL_CLIENTS or base in _TRIP_SECRET_VERBS:
+            return True
+    return False
+
+
+def _plan_has_unmasked_sql_danger(plan: lexer.ExpandedPlan, raw_unit_text: str) -> bool:
+    """Return True if unmasked DROP/TRUNCATE appears anywhere in the normalized command line."""
+    if raw_unit_text:
+        if _has_unmasked_sql_danger(normalize_for_tripwire(raw_unit_text), shell="ps"):
+            return True
+    for rt, rsh, _ in plan.raw_texts:
+        if _has_unmasked_sql_danger(normalize_for_tripwire(rt), shell=rsh):
+            return True
+    return False
+
+
+def _collect_plan_hits(
+    plan: lexer.ExpandedPlan,
+    raw_unit_text: str = "",
+) -> list[tuple[lexer.CommandSegment, set[int]]]:
     """Return list of (segment, hit_categories) for every uncovered segment triggering A-TRIP.
 
     A segment is NEVER exempted merely because its verb/reader name is known; exemption requires
     explicit proof from exact analysis (`verified_secret_safe`, `verified_delete_safe`,
     `verified_git_safe`, or `verified_sql_safe`) that every target was statically resolved and
-    verified safe.
+    verified safe. Pure print commands (`echo`/`Write-Output`/`Write-Host`/`printf`) are ONLY
+    skipped when no other segment on the command line contains a SQL client or secret reader.
     """
     hits: list[tuple[lexer.CommandSegment, set[int]]] = []
     env_map: dict[tuple[str, str], str] = {}
-    for seg in plan.segments:
+    seg_has_sr = [_seg_has_sql_or_secret_reader(s) for s in plan.segments]
+    whole_has_unmasked_sql_danger = _plan_has_unmasked_sql_danger(plan, raw_unit_text)
+
+    for idx, seg in enumerate(plan.segments):
         _update_env_map_from_seg(seg, env_map)
         if seg.expanded_wrapper:
             continue
         cmd = lexer.normalize_cmd_name(seg.tokens[0].value) if seg.tokens else ""
         if cmd in _SAFE_PRINT_CMDS:
-            continue
+            other_has_sr = any(has_sr for j, has_sr in enumerate(seg_has_sr) if j != idx)
+            if not other_has_sr:
+                continue
 
         covered: set[int] = set()
         if seg.verified_delete_safe:
@@ -940,26 +1218,32 @@ def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegm
             prev_raw=seg.prev_raw,
             pipe_prev_raws=seg.pipe_prev_raws,
             shell=seg.shell,
+            whole_has_unmasked_sql_danger=whole_has_unmasked_sql_danger,
         )
         # Same-command variable indirection: if an unverified consumer segment references a variable
-        # assigned earlier in the same command, substitute assigned values and re-scan.
+        # (including PS @splat or piped upstream variable) assigned earlier in the same command,
+        # substitute assigned values and re-scan.
         if not seg_hits and env_map and (
-            any(lexer.is_dynamic_token(t, seg.shell) for t in seg.tokens)
+            seg.has_pipe_in
+            or any(lexer.is_dynamic_token(t, seg.shell) for t in seg.tokens)
             or any(
                 lexer.is_dynamic_token(lexer.Token(r, r, False, ""), seg.shell)
                 for r in seg.redirs_in
             )
         ):
-            res_raw, res_toks, res_redirs, changed = _resolve_seg_with_env_map(seg, env_map)
+            res_raw, res_toks, res_redirs, res_prev, res_pipe_prevs, changed = _resolve_seg_with_env_map(
+                seg, env_map
+            )
             if changed:
                 seg_hits = _scan_text_and_tokens(
                     res_raw,
                     res_toks,
                     covered,
                     has_pipe_in=seg.has_pipe_in,
-                    prev_raw=seg.prev_raw,
-                    pipe_prev_raws=seg.pipe_prev_raws,
+                    prev_raw=res_prev,
+                    pipe_prev_raws=res_pipe_prevs,
                     shell=seg.shell,
+                    whole_has_unmasked_sql_danger=whole_has_unmasked_sql_danger,
                 )
                 if 1 not in covered and any(_is_tripwire_secret_path(r) for r in res_redirs):
                     seg_hits.add(1)
@@ -1058,12 +1342,82 @@ def _cmd_plan_split_inside_ps_single_quote(cmd_plan: lexer.ExpandedPlan) -> bool
     return False
 
 
+def _ps_plan_verified_categories(ps_plan: lexer.ExpandedPlan) -> set[int]:
+    """Collect tripwire categories explicitly proven safe by exact analysis on ps_plan."""
+    cats: set[int] = set()
+    for ps in ps_plan.segments:
+        if ps.shell != "ps":
+            continue
+        cmd = lexer.normalize_cmd_name(ps.tokens[0].value) if ps.tokens else ""
+        if ps.verified_delete_safe:
+            cats.add(2)
+        if ps.verified_secret_safe:
+            if cmd in _PURE_READ_OR_SEARCH_CMDS:
+                cats.update((1, 2, 3, 4, 5))
+            else:
+                cats.add(1)
+        if cmd == "git" and ps.verified_git_safe:
+            if _git_has_injectable_flag(ps.tokens):
+                cats.update((3, 4))
+            else:
+                cats.update((1, 2, 3, 4, 5))
+        if cmd in _SQL_CLIENTS and ps.verified_sql_safe:
+            cats.add(5)
+    return cats
+
+
+def _is_pure_ps_literal_assignment(seg: lexer.CommandSegment) -> bool:
+    """Return True iff seg is a pure scalar literal PowerShell assignment (e.g. $a=1, $s='ok')."""
+    if seg.shell != "ps" or not seg.assigned_vars or seg.has_pipe_in or seg.has_splat or seg.redirs_in:
+        return False
+    if len(seg.tokens) != 1:
+        return False
+    tok = seg.tokens[0]
+    if "^" in tok.raw or lexer.is_dynamic_token(tok, "ps"):
+        return False
+    if tok.quoted and tok.quote_char == "'":
+        return True
+    v = tok.value.strip()
+    if tok.quoted:
+        return True
+    if v and v.lstrip("+-").replace(".", "", 1).isdigit():
+        return True
+    return False
+
+
+def _ps_plan_all_segments_proven(ps_plan: lexer.ExpandedPlan) -> bool:
+    """Return True iff every non-wrapper segment in ps_plan has an explicit safety proof or is a benign literal/print."""
+    if not ps_plan.segments:
+        return False
+    seg_has_sr = [_seg_has_sql_or_secret_reader(s) for s in ps_plan.segments]
+    for idx, ps in enumerate(ps_plan.segments):
+        if ps.expanded_wrapper:
+            continue
+        if (
+            ps.verified_delete_safe
+            or ps.verified_secret_safe
+            or ps.verified_git_safe
+            or ps.verified_sql_safe
+        ):
+            continue
+        if _is_pure_ps_literal_assignment(ps):
+            continue
+        cmd = lexer.normalize_cmd_name(ps.tokens[0].value) if ps.tokens else ""
+        if cmd in _SAFE_PRINT_CMDS and not any(
+            has_sr for j, has_sr in enumerate(seg_has_sr) if j != idx
+        ):
+            continue
+        return False
+    return True
+
+
 def _ps_plan_excuses_cmd_hit(
     cmd_seg: lexer.CommandSegment,
     ps_plan: lexer.ExpandedPlan,
     cmd_plan: lexer.ExpandedPlan,
+    cmd_hit_cats: set[int] | None = None,
 ) -> bool:
-    """Return True iff ps_plan legitimately parsed & verified a PS-native construct in cmd_seg."""
+    """Return True iff ps_plan legitimately parsed & holds explicit safety proof for cmd_seg."""
     if not cmd_seg.tokens:
         return False
     # Never excuse if cmd split inside a PowerShell single-quoted string (e.g. `echo 'a & xrun gc .env '; echo b`)
@@ -1071,6 +1425,28 @@ def _ps_plan_excuses_cmd_hit(
     if _cmd_plan_split_inside_ps_single_quote(cmd_plan):
         return False
     if len(cmd_plan.segments) > len(ps_plan.segments):
+        return False
+
+    ps_verified = _ps_plan_verified_categories(ps_plan)
+    if not ps_verified:
+        return False
+    if not _ps_plan_all_segments_proven(ps_plan):
+        return False
+
+    req_cats = (
+        cmd_hit_cats
+        if cmd_hit_cats is not None
+        else _scan_text_and_tokens(
+            cmd_seg.raw,
+            cmd_seg.tokens,
+            set(),
+            has_pipe_in=cmd_seg.has_pipe_in,
+            prev_raw=cmd_seg.prev_raw,
+            pipe_prev_raws=cmd_seg.pipe_prev_raws,
+            shell="cmd",
+        )
+    )
+    if req_cats and not req_cats.issubset(ps_verified):
         return False
 
     raw0 = cmd_seg.tokens[0].value
@@ -1087,7 +1463,8 @@ def _ps_plan_excuses_cmd_hit(
         )
 
     # 2. Unquoted PS syntax swallowed by cmd (e.g. '$a = 1; Remove-Item -Recurse .\dist\*'):
-    #    ONLY excuse if the prefix BEFORE the first ';' does NOT itself trigger A-TRIP!
+    #    ONLY excuse when ps_plan holds explicit safety proof covering cmd's hit categories AND
+    #    every PS segment is proven safe AND the prefix before the first ';' does NOT trigger A-TRIP.
     if _has_cmd_unquoted_ps_syntax(cmd_seg.raw):
         head = _cmd_prefix_before_semicolon(cmd_seg.raw).strip()
         if not head:
@@ -1097,7 +1474,7 @@ def _ps_plan_excuses_cmd_hit(
             return True
         return False
 
-    # 3. PS variable/assignment/call/return syntax verified safe by ps_plan
+    # 3. PS variable/assignment/call/return syntax ONLY when ps_plan holds explicit safety proof
     if raw0.startswith(("$", "&", ".")) or cmd0 == "return":
         return True
 
@@ -1133,10 +1510,17 @@ def _paired_inline_cli_excuses(seg: lexer.CommandSegment, plan: lexer.ExpandedPl
 def evaluate_plan(plan: lexer.ExpandedPlan, raw_unit_text: str) -> tuple[str, str, str] | None:
     """Evaluate A-TRIP over uncovered segments of an ExpandedPlan whose exact rules returned None."""
     if not plan.segments:
-        if _scan_text_and_tokens(raw_unit_text, [], set()):
+        if _scan_text_and_tokens(
+            raw_unit_text,
+            [],
+            set(),
+            whole_has_unmasked_sql_danger=_has_unmasked_sql_danger(
+                normalize_for_tripwire(raw_unit_text), shell="ps"
+            ),
+        ):
             return _TRIP_HIT
         return None
-    for seg, _ in _collect_plan_hits(plan):
+    for seg, _ in _collect_plan_hits(plan, raw_unit_text):
         if not _paired_inline_cli_excuses(seg, plan):
             return _TRIP_HIT
     return None
@@ -1153,7 +1537,18 @@ def evaluate_plans(
     excused when the other shell genuinely parsed and verified a shell-specific construct.
     """
     if not plans:
-        return _TRIP_HIT if _scan_text_and_tokens(raw_unit_text, [], set()) else None
+        return (
+            _TRIP_HIT
+            if _scan_text_and_tokens(
+                raw_unit_text,
+                [],
+                set(),
+                whole_has_unmasked_sql_danger=_has_unmasked_sql_danger(
+                    normalize_for_tripwire(raw_unit_text), shell="ps"
+                ),
+            )
+            else None
+        )
     if len(plans) == 1:
         return evaluate_plan(plans[0], raw_unit_text)
 
@@ -1161,10 +1556,21 @@ def evaluate_plans(
     cmd_plan = plans[1]
 
     if not ps_plan.segments and not cmd_plan.segments:
-        return _TRIP_HIT if _scan_text_and_tokens(raw_unit_text, [], set()) else None
+        return (
+            _TRIP_HIT
+            if _scan_text_and_tokens(
+                raw_unit_text,
+                [],
+                set(),
+                whole_has_unmasked_sql_danger=_has_unmasked_sql_danger(
+                    normalize_for_tripwire(raw_unit_text), shell="ps"
+                ),
+            )
+            else None
+        )
 
-    ps_hits = _collect_plan_hits(ps_plan)
-    cmd_hits = _collect_plan_hits(cmd_plan)
+    ps_hits = _collect_plan_hits(ps_plan, raw_unit_text)
+    cmd_hits = _collect_plan_hits(cmd_plan, raw_unit_text)
 
     if not ps_hits and not cmd_hits:
         return None
@@ -1178,7 +1584,7 @@ def evaluate_plans(
         return None
 
     # cmd_hits and not ps_hits
-    for cmd_seg, _ in cmd_hits:
-        if not _ps_plan_excuses_cmd_hit(cmd_seg, ps_plan, cmd_plan):
+    for cmd_seg, cmd_cats in cmd_hits:
+        if not _ps_plan_excuses_cmd_hit(cmd_seg, ps_plan, cmd_plan, cmd_cats):
             return _TRIP_HIT
     return None

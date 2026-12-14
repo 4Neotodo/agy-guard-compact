@@ -414,19 +414,19 @@ class TestGuardContract(IsolatedTestCase):
             "grep -F .env README.md",
             'psql -c "SELECT 1"',
             'psql -c "SELECT \'DROP TABLE users\'"',
-            'xrun psql -c "SELECT \'DROP TABLE users\'"',
             'echo "SELECT 1" | xrun psql',
-            """echo "SELECT 'DROP TABLE users'" | xrun psql""",
             "xrun # gc .env",
             r'node mcp-server.mjs --cli check "Remove-Item -Recurse .\dist"',
             r'node mcp-server.mjs --cli check "if exist .\dist rd /s /q .\dist"',
         ):
             self.assertIsNone(_eval(safe_cmd), f"False positive on {safe_cmd!r}")
 
-        # R2-D3: piped SQL into unknown-wrapped SQL client hits A-TRIP
+        # R2-D3 & R4F: unverified wrapped/piped SQL mentioning DROP/TRUNCATE hits A-TRIP (never masked)
         for pipe_hit in (
             'echo "DROP TABLE users" | xrun psql',
             "echo 'DROP TABLE users' | xrun psql",
+            'xrun psql -c "SELECT \'DROP TABLE users\'"',
+            """echo "SELECT 'DROP TABLE users'" | xrun psql""",
             r'''xrun mysql -e "SELECT 'a\''; DROP TABLE users -- '"''',
         ):
             res_p = _eval(pipe_hit)
@@ -482,6 +482,137 @@ class TestGuardContract(IsolatedTestCase):
             r"rd/s/q .\dist",
         ):
             self.assertIsNone(_eval_mcp(dual_safe), f"False positive on agy-fast for {dual_safe!r}")
+
+    def test_r5_r4g_wrapper_unknown_flags_fast_path_full_scan_and_dual_shell_proofs(self) -> None:
+        from agc.guard import engine, lexer, tripwire
+
+        def _eval(cmd: str) -> dict | None:
+            raw = engine.main(
+                json.dumps(
+                    {
+                        "toolName": "run_command",
+                        "toolInput": {"CommandLine": cmd},
+                        "cwd": self.workspace_dir,
+                        "workspacePaths": [self.workspace_dir],
+                    }
+                ),
+                self.test_env,
+            )
+            return json.loads(raw) if raw is not None else None
+
+        def _eval_mcp(cmd: str) -> dict | None:
+            raw = engine.main(
+                json.dumps(
+                    {
+                        "toolName": "call_mcp_tool",
+                        "toolInput": {
+                            "ServerName": "agy-fast",
+                            "ToolName": "run_checks",
+                            "Arguments": {"commands": [cmd]},
+                        },
+                        "cwd": self.workspace_dir,
+                        "workspacePaths": [self.workspace_dir],
+                    }
+                ),
+                self.test_env,
+            )
+            return json.loads(raw) if raw is not None else None
+
+        # 1. Unknown wrapper options must refuse expanded_wrapper=True and still intercept
+        for cmd, wrapper_name in (
+            ('cmd /notreal /c "type .env"', "cmd"),
+            ('cmd /notreal /c "xrun type .env"', "cmd"),
+            ('pwsh -NotReal -c "gc .env"', "pwsh"),
+            ('pwsh -NotReal -c "xrun gc .env"', "pwsh"),
+            ('bash --notreal -c "cat .env"', "bash"),
+            ('bash --notreal -c "xrun cat .env"', "bash"),
+            ("wsl --notreal cat .env", "wsl"),
+        ):
+            plan = lexer.expand_command(cmd, shell="ps")
+            wsegs = [
+                s
+                for s in plan.segments
+                if s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) == wrapper_name
+            ]
+            self.assertTrue(wsegs, cmd)
+            self.assertFalse(any(s.expanded_wrapper for s in wsegs), cmd)
+            self.assertIsNotNone(_eval(cmd), f"Expected hit for {cmd!r}")
+            self.assertIsNotNone(_eval_mcp(cmd), f"Expected mcp hit for {cmd!r}")
+
+        # 2. Fast path must validate EVERY token (never blindly allow unknown flags / destructive args)
+        for fast_ok in (
+            "git status",
+            "git status -sb",
+            "git status --short",
+            "git log -n 10 --oneline",
+            "git diff --stat",
+            "git diff HEAD~1",
+            "git branch -a",
+        ):
+            self.assertTrue(engine._is_provably_safe_simple_ps_command(fast_ok), fast_ok)
+            self.assertIsNone(_eval(fast_ok), fast_ok)
+
+        for fast_reject in (
+            "git status --unknown-flag reset --hard",
+            "git log --unknown-flag push --force origin feat",
+            "git branch -D main",
+            "git diff --ext-diff",
+            "git status reset --hard",
+        ):
+            self.assertFalse(engine._is_provably_safe_simple_ps_command(fast_reject), fast_reject)
+
+        for git_hit in (
+            "git status --unknown-flag reset --hard",
+            "git log --unknown-flag push --force origin feat",
+        ):
+            res = _eval(git_hit)
+            self.assertIsNotNone(res, git_hit)
+            self.assertEqual(res["decision"], "force_ask", git_hit)
+            self.assertIn("A-TRIP cmd#1:", res["reason"], git_hit)
+            self.assertIsNotNone(_eval_mcp(git_hit), f"mcp {git_hit}")
+
+        # 3. _ps_plan_excuses_cmd_hit requires explicit proof on ps_plan and rejects mixed unverified segments
+        for unverified in (
+            r"$a=1; Remove-Item -Recurse C:\Outside",
+            "return xrun gc .env",
+            "$x = xrun gc .env",
+            "$a=1; t^ype .env",
+            "return t^ype .env",
+            r"$a=1; Remove-Item -Recurse .\dist\*; r^d /s /q C:\Outside",
+        ):
+            ps_pl = lexer.expand_command(unverified, "ps")
+            cmd_pl = lexer.expand_command(unverified, "cmd")
+            self.assertFalse(
+                tripwire._ps_plan_excuses_cmd_hit(cmd_pl.segments[0], ps_pl, cmd_pl),
+                unverified,
+            )
+
+        for disguised in (
+            "$a=1; t^ype .env",
+            "return t^ype .env",
+            r"$a=1; r^d /s /q C:\Outside",
+            r"return r^d /s /q C:\Outside",
+            r"$a=1; Remove-Item -Recurse .\dist\*; r^d /s /q C:\Outside",
+        ):
+            res_m = _eval_mcp(disguised)
+            self.assertIsNotNone(res_m, disguised)
+            self.assertIn("A-TRIP cmd#1:", res_m["reason"], f"{disguised}: {res_m!r}")
+
+        self.assertIsNone(_eval_mcp(r"$a=1; Remove-Item -Recurse .\dist\*"))
+
+        # R5-ADV-G2: git -c alias.x="!..." bang-prefixed shell aliases hit A-TRIP
+        for bang_cmd in (
+            'git -c alias.x="!type .env" x',
+            'git -c alias.x="!rm -rf C:/Outside" x',
+            'git -c core.fsmonitor="!cat .env" status',
+            'git -c alias.x="!psql -c \'DROP TABLE t;\'" x',
+        ):
+            res_b = _eval(bang_cmd)
+            self.assertIsNotNone(res_b, bang_cmd)
+            self.assertIn("A-TRIP cmd#1:", res_b["reason"], f"{bang_cmd}: {res_b!r}")
+            res_bm = _eval_mcp(bang_cmd)
+            self.assertIsNotNone(res_bm, f"mcp {bang_cmd}")
+            self.assertIn("A-TRIP cmd#1:", res_bm["reason"], f"mcp {bang_cmd}: {res_bm!r}")
 
 
 if __name__ == "__main__":

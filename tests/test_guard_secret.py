@@ -180,9 +180,15 @@ class TestGuardSecret(IsolatedTestCase):
             "grep -F .env README.md",
             "rg -F .env README.md",
             "grep -E .env README.md",
-            "awk -F .env '{print $1}' README.md",
+            "awk -F , '{print $1}' README.md",
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
+
+        # R4E: awk is a script-language reader (never verified_secret_safe), so .env anywhere triggers A-TRIP (not D-SECRET)
+        res_awk = self._run("awk -F .env '{print $1}' README.md")
+        self.assertIsNotNone(res_awk)
+        self.assertEqual(res_awk["decision"], "force_ask")
+        self.assertIn("A-TRIP cmd#1:", res_awk["reason"])
 
     def test_ps_grouping_assign_call_colon_cmd_redir_and_literal_comment_exclusions(self) -> None:
         for cmd in (
@@ -451,9 +457,15 @@ class TestGuardSecret(IsolatedTestCase):
         for safe_for_f in (
             'cmd /c "for /f %i in (README.md) do echo %i"',
             """cmd /c 'for /f "delims=" %i in (README.md) do echo %i'""",
-            """cmd /c 'for /f "delims=" %i in ("literal .env") do echo %i'""",
+            """cmd /c 'for /f "delims=" %i in ("literal text") do echo %i'""",
         ):
             self.assertIsNone(self._run(safe_for_f), safe_for_f)
+
+        # Without usebackq, "literal .env" is not D-SECRET, but unverified for /f mentioning .env hits A-TRIP
+        res_for_lit = self._run("""cmd /c 'for /f "delims=" %i in ("literal .env") do echo %i'""")
+        self.assertIsNotNone(res_for_lit)
+        self.assertEqual(res_for_lit["decision"], "force_ask")
+        self.assertIn("A-TRIP cmd#1:", res_for_lit["reason"])
 
         # R4-ADV-G2: Same-command variable indirection across PS, cmd, POSIX, and cross-shell $env:
         for indir_cmd in (
@@ -484,6 +496,120 @@ class TestGuardSecret(IsolatedTestCase):
             "echo 'never read .env'; cat README.md",
         ):
             self.assertIsNone(self._run(safe_indir), safe_indir)
+
+    def test_r5_r4d_dynamic_wrapper_splat_piped_var_and_r4e_file_opts_script_readers(self) -> None:
+        from agc.guard import lexer, rules_secret
+
+        # R4D: PS double-quoted strings / expandable here-strings containing '$' or '`' are dynamic,
+        # while single-quoted strings / @'...'@ remain static.
+        for dyn_cmd in (
+            '$p=".env"; cmd /c "type $p"',
+            "$p='.env'; cmd /c \"type $p\"",
+            "$p='.env'; cmd /c \"for /f %i in ($p) do echo %i\"",
+            "$p='.env'; cmd /c @\"\ntype $p\n\"@",
+            "$p='.env'; pwsh -c \"gc $p\"",
+            "$p='.env'; bash -c \"cat $p\"",
+            "$p='.env'; wsl cat $p",
+            "$p='.env'; Start-Process cmd -ArgumentList \"/c type $p\"",
+            "$p='.env'; iex \"gc $p\"",
+            "$p='.env'; node mcp-server.mjs --cli check \"type $p\"",
+            "$opts=@{Path='.env'}; Get-Content @opts",
+            "$p='.env'; Get-Item $p | Get-Content",
+            "$p='.env'; $p | Get-Content",
+            "$p='.env'; $p | ForEach-Object { Get-Content $_ }",
+            "bash -c 'cat \"$1\"' _ .env",
+        ):
+            for mcp in (False, True):
+                res = self._run(dyn_cmd, origin_mcp=mcp)
+                self.assertIsNotNone(res, f"Expected hit ({mcp=}) for: {dyn_cmd}")
+                self.assertTrue(
+                    any(r in res["reason"] for r in ("D-SECRET cmd#", "A-TRIP cmd#", "A-UNCHK cmd#")),
+                    f"Unexpected hit ({mcp=}) for {dyn_cmd}: {res!r}",
+                )
+
+        # Wrapper expanded_wrapper=False invariant for dynamic PS double-quoted / expandable here-string payloads
+        for wrap_cmd, wname in (
+            ("$p='.env'; cmd /c \"type $p\"", "cmd"),
+            ("$p='.env'; cmd /c @\"\ntype $p\n\"@", "cmd"),
+            ('cmd /c "t`ype .env"', "cmd"),
+            ("$p='.env'; pwsh -c \"gc $p\"", "pwsh"),
+            ("$p='.env'; bash -c \"cat $p\"", "bash"),
+        ):
+            pl = lexer.expand_command(wrap_cmd, shell="ps")
+            wsegs = [
+                s
+                for s in pl.segments
+                if s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) == wname
+            ]
+            self.assertTrue(wsegs, wrap_cmd)
+            self.assertFalse(any(s.expanded_wrapper for s in wsegs), wrap_cmd)
+
+        # Static single-quoted and non-dynamic double-quoted wrapper controls stay 0B
+        for safe_wrap in (
+            "$p='README.md'; cmd /c \"type $p\"",
+            'cmd /c "type README.md"',
+            "cmd /c @'\ntype README.md\n'@",
+            "$opts=@{Path='README.md'}; Get-Content @opts",
+            "$p='README.md'; Get-Item $p | Get-Content",
+            "$p='README.md'; $p | Get-Content",
+        ):
+            self.assertIsNone(self._run(safe_wrap), safe_wrap)
+            self.assertIsNone(self._run(safe_wrap, origin_mcp=True), f"mcp {safe_wrap}")
+
+        # R4E: file-valued options directly trigger D-SECRET (and never verified_secret_safe)
+        for direct_secret_opt in (
+            "rg --ignore-file .env foo README.md",
+            "rg --ignore-file=.env foo README.md",
+            "grep --exclude-from=.env foo README.md",
+            "grep --exclude-from .env foo README.md",
+            "grep --include-from=.env foo README.md",
+            "grep --regexp-file=.env README.md",
+            "rg --files-from=.env foo",
+            "less -T .env README.md",
+            "less --tag-file=.env README.md",
+        ):
+            self._assert_secret_deny(direct_secret_opt)
+            self._assert_secret_deny(direct_secret_opt, origin_mcp=True)
+
+        # Dynamic file-valued option refuses verified_secret_safe
+        pl_dyn_opt = lexer.expand_command("rg --ignore-file $f foo README.md", shell="ps")
+        rules_secret.evaluate(pl_dyn_opt, unit_base=self.workspace_dir, environ=self.test_env)
+        self.assertFalse(any(s.verified_secret_safe for s in pl_dyn_opt.segments))
+
+        # R4E: script-language readers NEVER sign verified_secret_safe and intercept secret reads
+        for script_cmd in (
+            "sed -e 'r .env' README.md",
+            "sed 'r .env' README.md",
+            'awk \'BEGIN{getline x < ".env"; print x}\' README.md',
+            "perl -e 'open my $f, \".env\"; print <$f>'",
+            "perl -E 'say qx(cat .env)'",
+            "python -c \"print(open('.env').read())\"",
+            "node -e \"console.log(require('fs').readFileSync('.env','utf8'))\"",
+            "ruby -e 'puts File.read(\".env\")'",
+            "bat --pager='cat .env' README.md",
+        ):
+            pl = lexer.expand_command(script_cmd, shell="ps")
+            rules_secret.evaluate(pl, unit_base=self.workspace_dir, environ=self.test_env)
+            self.assertFalse(any(s.verified_secret_safe for s in pl.segments), script_cmd)
+            for mcp in (False, True):
+                res = self._run(script_cmd, origin_mcp=mcp)
+                self.assertIsNotNone(res, f"Expected hit ({mcp=}) for {script_cmd}")
+                self.assertTrue(
+                    "A-TRIP cmd#" in res["reason"] or "D-SECRET cmd#" in res["reason"],
+                    f"Unexpected hit ({mcp=}) for {script_cmd}: {res!r}",
+                )
+
+        # R4E safe controls stay strict 0B
+        for safe_r4e in (
+            "rg --ignore-file .gitignore foo README.md",
+            "grep --exclude-from=.gitignore foo README.md",
+            "sed -e 's/a/b/' README.md",
+            "awk '{print $1}' .env.example",
+            "python -c \"print('hello')\"",
+            "node -e \"console.log('ok')\"",
+        ):
+            self.assertIsNone(self._run(safe_r4e), safe_r4e)
+            self.assertIsNone(self._run(safe_r4e, origin_mcp=True), f"mcp {safe_r4e}")
 
 
 if __name__ == "__main__":

@@ -62,5 +62,7 @@ jobs:
         shell: pwsh
         run: |
           git grep -nE 'fcntl|systemd|launchd|caveman|session-start|t3 thread|/usr/bin|\.local/bin|immutable=1' -- agc hooks bin scripts plugin.json hooks.json
-          if ($LASTEXITCODE -eq 0) { throw "G7 forbidden residue found" }
-          elseif ($LASTEXITCODE -ne 1) { throw "G7 git grep error" }
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0) { throw "G7 forbidden residue found" }
+          elseif ($rc -ne 1) { throw "G7 git grep error (exit $rc)" }
+          exit 0

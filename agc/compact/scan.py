@@ -179,19 +179,18 @@ def run_scan(
             logger.info("Global lock busy; skipping scan round")
             return 0
 
-        ok_enabled, en_reason = enabled.is_compact_enabled(plugin_root=root, environ=env)
+        ok_enabled, en_reason = enabled.is_plugin_enabled(plugin_root=root, environ=env)
         if not ok_enabled:
             logger.info("Scan skipped: compaction disabled (%s)", en_reason)
             return 0
 
         try:
             state = state_mod.load_state(env)
+            now = now_fn()
+            channels.recover_stale_in_flight(state, env, now=now)
         except state_mod.StateCorruptError:
             channels.handle_state_corrupt(env)
             return 0
-
-        now = now_fn()
-        channels.recover_stale_in_flight(state, env, now=now)
 
         idle_tokens = agc_env.int_env("AGC_IDLE_TOKENS", agc_env.DEFAULT_IDLE_TOKENS, env)
         idle_min_sec = channels.float_env("AGC_IDLE_MIN_SEC", agc_env.DEFAULT_IDLE_MIN_SEC, env)
@@ -214,9 +213,10 @@ def run_scan(
 
         stores = discover.discover_stores(env)
         rows = store.query_all_stores(stores, timeout=2.0, environ=env)
-        version_cache: dict[str, str | None] = {}
 
         for cand in rows:
+            if not store.is_valid_conversation_id(cand.conversation_id):
+                continue
             if cand.last_modified_ts is None:
                 continue
             now_cand = now_fn()
@@ -224,7 +224,14 @@ def run_scan(
             if idle_sec < MIN_SQLITE_IDLE_SEC:
                 continue
 
-            tx_path = store.transcript_path_for(cand.store_root, cand.conversation_id)
+            try:
+                tx_path = store.transcript_path_for(cand.store_root, cand.conversation_id)
+            except ValueError:
+                continue
+            ok_tx, _ = store.is_transcript_within_store(cand.store_root, cand.conversation_id, tx_path)
+            if not ok_tx:
+                continue
+
             initial_analysis = store.analyze_transcript(tx_path)
             if not initial_analysis.compactable:
                 continue
@@ -266,16 +273,7 @@ def run_scan(
             if not branch_a and not branch_b:
                 continue
 
-            # Per-candidate re-verification inside lock right before sending (§3.2, §3.3)
-            ok_re_en, re_en_reason = enabled.is_compact_enabled(plugin_root=root, environ=env)
-            if not ok_re_en:
-                logger.info("Scan stopped mid-batch: disabled (%s)", re_en_reason)
-                return 0
-
-            if state.get("channelHealth", {}).get("acp", {}).get("disabled") is True:
-                logger.info("Scan stopped mid-batch: ACP channel disabled")
-                return 0
-
+            # Per-candidate fresh re-verification inside lock right before sending (§3.2, §3.3)
             fresh_row = store.get_conversation_row(
                 cand.db_path,
                 cand.app_dir,
@@ -291,10 +289,6 @@ def run_scan(
             now_send = now_fn()
             fresh_idle = now_send - fresh_row.last_modified_ts
             if fresh_idle < MIN_SQLITE_IDLE_SEC:
-                continue
-
-            archived = store.is_archived(fresh_row.store_root, fresh_row.conversation_id, environ=env)
-            if archived is not False:
                 continue
 
             fresh_analysis = store.analyze_transcript(tx_path)
@@ -342,45 +336,123 @@ def run_scan(
             ):
                 continue
 
-            cooldown_sec = channels.float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
-            blocked, block_reason = channels.is_dedup_or_cooldown_blocked(
-                state,
-                fresh_row.app_dir,
-                fresh_row.conversation_id,
-                fresh_analysis.last_step_index,
-                now=now_send,
-                cooldown_sec=cooldown_sec,
-            )
-            if blocked:
+            if still_b and matched_job is not None:
+                tx_base_step = matched_job.last_step_index
+                tx_base_size = matched_job.file_size
+                baseline_prefix_sha = matched_job.prefix_sha256
+                gate_job: dict[str, Any] = {
+                    "cid": fresh_row.conversation_id,
+                    "storeRoot": matched_job.store_root,
+                    "appDir": fresh_row.app_dir,
+                    "transcriptPath": matched_job.transcript_path,
+                    "lastStepIndex": tx_base_step,
+                    "fileSize": tx_base_size,
+                    "prefixSha256": baseline_prefix_sha,
+                    "stopTs": matched_job.stop_ts,
+                    "tokens": fresh_analysis.tokens,
+                    "pluginRoot": root,
+                    "storeChannel": fresh_row.channel,
+                }
+                gate_ctx: dict[str, Any] = {
+                    "environ": env,
+                    "state": state,
+                    "channels_data": channels_data,
+                    "reload_channels": True,
+                    "plugin_root": root,
+                    "db_path": fresh_row.db_path,
+                    "mode": "stop_job",
+                    "check_enabled": True,
+                    "check_sqlite": True,
+                    "require_ttl": True,
+                    "min_idle_sec": FALLBACK_MIN_IDLE_SEC,
+                }
+            else:
+                tx_base_step = fresh_analysis.last_step_index
+                tx_base_size = fresh_analysis.file_size
+                baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
+                if not baseline_prefix_sha:
+                    continue
+                gate_job = {
+                    "cid": fresh_row.conversation_id,
+                    "storeRoot": fresh_row.store_root,
+                    "appDir": fresh_row.app_dir,
+                    "transcriptPath": tx_path,
+                    "lastStepIndex": tx_base_step,
+                    "fileSize": tx_base_size,
+                    "prefixSha256": baseline_prefix_sha,
+                    "tokens": fresh_analysis.tokens,
+                    "pluginRoot": root,
+                    "storeChannel": fresh_row.channel,
+                }
+                gate_ctx = {
+                    "environ": env,
+                    "state": state,
+                    "channels_data": channels_data,
+                    "reload_channels": True,
+                    "plugin_root": root,
+                    "db_path": fresh_row.db_path,
+                    "mode": "idle_scan",
+                    "check_enabled": True,
+                    "check_sqlite": True,
+                    "require_ttl": False,
+                }
+
+            # Single authoritative gate per candidate with fresh live version/SQLite/transcript checks (N1, N2, N8-N10)
+            gate = channels.final_send_gate(gate_job, gate_ctx, now_fn=now_fn)
+            if not gate.ok:
+                if gate.reason.startswith("disabled:"):
+                    logger.info("Scan stopped mid-batch: disabled (%s)", gate.reason)
+                    return 0
+                if gate.status == "disabled":
+                    logger.info("Scan stopped mid-batch: ACP channel disabled (%s)", gate.reason)
+                    return 0
+                key = state_mod.make_compacted_key(fresh_row.app_dir, fresh_row.conversation_id)
+                if gate.status == "pending_manual":
+                    if not dry_run:
+                        state_mod.set_compacted_record(
+                            state,
+                            key,
+                            {
+                                "lastStepIndex": tx_base_step,
+                                "attemptedAt": gate.now if gate.now > 0.0 else now_send,
+                                "tokensBefore": gate.tokens or fresh_analysis.tokens,
+                                "channel": "acp",
+                                "status": "pending_manual",
+                                "detail": gate.reason,
+                            },
+                        )
+                        try:
+                            state_mod.save_state(state, env)
+                        except OSError:
+                            logger.warning("Failed to record pending_manual for %s", key)
+                    logger.info("Scan candidate %s pending_manual (%s)", key, gate.reason)
+                    continue
+                if gate.status == "skip_cwd":
+                    if not dry_run:
+                        state_mod.set_compacted_record(
+                            state,
+                            key,
+                            {
+                                "lastStepIndex": tx_base_step,
+                                "attemptedAt": gate.now if gate.now > 0.0 else now_send,
+                                "tokensBefore": gate.tokens or fresh_analysis.tokens,
+                                "channel": fresh_row.channel,
+                                "status": "skip_cwd",
+                                "detail": gate.reason,
+                            },
+                        )
+                        try:
+                            state_mod.save_state(state, env)
+                        except OSError:
+                            pass
+                    logger.info("Scan skipped %s (skip_cwd)", key)
+                    continue
                 logger.info(
                     "Scan skipped %s:%s (%s)",
                     fresh_row.app_dir,
                     fresh_row.conversation_id,
-                    block_reason,
+                    gate.reason,
                 )
-                continue
-
-            cwd = uri.first_workspace_path(fresh_row.workspace_uris)
-            if not cwd or not os.path.isdir(cwd):
-                key = state_mod.make_compacted_key(fresh_row.app_dir, fresh_row.conversation_id)
-                if not dry_run:
-                    state_mod.set_compacted_record(
-                        state,
-                        key,
-                        {
-                            "lastStepIndex": fresh_analysis.last_step_index,
-                            "attemptedAt": now_send,
-                            "tokensBefore": fresh_analysis.tokens,
-                            "channel": fresh_row.channel,
-                            "status": "skip_cwd",
-                            "detail": "invalid_or_missing_workspace_cwd",
-                        },
-                    )
-                    try:
-                        state_mod.save_state(state, env)
-                    except OSError:
-                        pass
-                logger.info("Scan skipped %s (skip_cwd)", key)
                 continue
 
             if dry_run:
@@ -389,7 +461,7 @@ def run_scan(
                     fresh_row.app_dir,
                     fresh_row.conversation_id,
                     "fallback" if still_b else "idle",
-                    fresh_analysis.tokens,
+                    gate.tokens,
                     fresh_idle,
                 )
                 continue
@@ -398,108 +470,24 @@ def run_scan(
             if still_b and matched_job is not None:
                 if not _claim_job(matched_job):
                     continue
-                tx_base_step = matched_job.last_step_index
-                tx_base_size = matched_job.file_size
-                baseline_prefix_sha = matched_job.prefix_sha256
-            else:
-                tx_base_step = fresh_analysis.last_step_index
-                tx_base_size = fresh_analysis.file_size
-                baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
-                if not baseline_prefix_sha:
-                    continue
 
-            def _make_pre_prompt_recheck(
-                *,
-                _row=fresh_row,
-                _tx_path=tx_path,
-                _base_step=tx_base_step,
-                _base_size=tx_base_size,
-                _base_sha=baseline_prefix_sha,
-                _is_fallback=still_b,
-                _job=matched_job,
-            ):
-                def _recheck() -> tuple[bool, str]:
-                    ok_en, reason_en = enabled.is_compact_enabled(plugin_root=root, environ=env)
-                    if not ok_en:
-                        return False, f"disabled:{reason_en}"
-                    re_row = store.get_conversation_row(
-                        _row.db_path,
-                        _row.app_dir,
-                        _row.store_root,
-                        _row.conversation_id,
-                        channel=_row.channel,
-                        timeout=2.0,
-                        environ=env,
-                    )
-                    if re_row is None or re_row.last_modified_ts is None:
-                        return False, "row_not_idle"
-                    cur_now = now_fn()
-                    if not math.isfinite(cur_now):
-                        return False, "invalid_now"
-                    cur_idle = cur_now - re_row.last_modified_ts
-                    if cur_idle < MIN_SQLITE_IDLE_SEC:
-                        return False, "sqlite_too_fresh"
-                    if store.is_archived(re_row.store_root, re_row.conversation_id, environ=env) is not False:
-                        return False, "archived"
-                    delta = store.read_steps_after(
-                        _tx_path,
-                        _base_step,
-                        _base_size,
-                        baseline_prefix_sha256=_base_sha,
-                    )
-                    if not delta.ok or delta.steps or delta.file_size != _base_size:
-                        return False, "transcript_changed"
-                    re_analysis = store.analyze_transcript(_tx_path)
-                    if (
-                        not re_analysis.compactable
-                        or re_analysis.last_step_index != _base_step
-                        or re_analysis.file_size != _base_size
-                    ):
-                        return False, "not_compactable"
-                    if _is_fallback and _job is not None:
-                        ok_jb, jb_reason = store.verify_job_matches_transcript(
-                            _tx_path,
-                            last_step_index=_job.last_step_index,
-                            file_size=_job.file_size,
-                            prefix_sha256=_job.prefix_sha256,
-                        )
-                        if (
-                            not ok_jb
-                            or immediate_tokens <= 0
-                            or cur_idle < FALLBACK_MIN_IDLE_SEC
-                            or re_analysis.tokens < immediate_tokens
-                            or _job.stop_ts > cur_now
-                            or (cur_now - _job.stop_ts) > job_ttl_sec
-                        ):
-                            return False, f"fallback_conditions_changed:{jb_reason}"
-                    else:
-                        if (
-                            idle_tokens <= 0
-                            or re_analysis.tokens < idle_tokens
-                            or cur_idle < idle_min_sec
-                            or (idle_max_sec > 0 and cur_idle > idle_max_sec)
-                        ):
-                            return False, "idle_conditions_changed"
-                    return True, "ok"
-
-                return _recheck
-
+            gate_job["cwd"] = gate.cwd
             channels.execute_compaction_transaction(
                 state=state,
                 channels_data=channels_data,
                 app_dir=fresh_row.app_dir,
                 store_channel=fresh_row.channel,
                 cid=fresh_row.conversation_id,
-                cwd=cwd,
+                cwd=gate.cwd,
                 transcript_path=tx_path,
                 baseline_step_index=tx_base_step,
                 baseline_file_size=tx_base_size,
                 baseline_prefix_sha256=baseline_prefix_sha,
-                tokens=fresh_analysis.tokens,
+                tokens=gate.tokens,
                 environ=env,
-                now=now_send,
-                version_cache=version_cache,
-                pre_prompt_recheck=_make_pre_prompt_recheck(),
+                now_fn=now_fn,
+                gate_job=gate_job,
+                gate_ctx=gate_ctx,
             )
 
         return 0

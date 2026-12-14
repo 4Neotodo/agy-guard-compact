@@ -693,6 +693,74 @@ class TestDiscoverAndStore(IsolatedTestCase):
             self.assertFalse(res.ok, f"{label}: expected rejection, got {res!r}")
             self.assertEqual(res.reason, "non_monotonic_delta_step")
 
+    def test_single_segment_cid_and_transcript_realpath_containment(self) -> None:
+        store_root = os.path.join(self.gemini_dir, "antigravity-cli")
+        ide_dir = os.path.join(self.gemini_dir, "antigravity-ide", "brain", "not-cli")
+        bad_cids = (
+            "",
+            "   ",
+            " cid-1",
+            "cid-1 ",
+            ".",
+            "..",
+            r"..\outside",
+            "a/b",
+            r"a\b",
+            "cid.",
+            "cid:stream",
+            ide_dir,
+        )
+        for bad in bad_cids:
+            self.assertFalse(store.is_valid_conversation_id(bad), f"Expected invalid cid: {bad!r}")
+            with self.assertRaises(ValueError):
+                store.transcript_path_for(store_root, bad)
+            with self.assertRaises(ValueError):
+                store.annotation_path_for(store_root, bad)
+            self.assertIsNone(store.is_archived(store_root, bad, environ=self.test_env))
+
+        # SQLite rows with invalid conversation_id are dropped before any path join
+        db_path = os.path.join(store_root, "conversation_summaries.db")
+        _init_db(
+            db_path,
+            [
+                {"conversation_id": ide_dir, "app_data_dir": "antigravity-cli"},
+                {"conversation_id": r"..\escape", "app_data_dir": "antigravity-cli"},
+                {"conversation_id": "valid-cid-1", "app_data_dir": "antigravity-cli"},
+            ],
+        )
+        stores = discover.discover_stores(self.test_env)
+        cli_store = [s for s in stores if s.app_dir == "antigravity-cli"][0]
+        rows = store.query_store_candidates(cli_store, environ=self.test_env)
+        self.assertEqual([r.conversation_id for r in rows], ["valid-cid-1"])
+        self.assertIsNone(
+            store.get_conversation_row(db_path, "antigravity-cli", store_root, ide_dir, environ=self.test_env)
+        )
+
+        # Canonical + realpath transcript containment
+        valid_tx = store.transcript_path_for(store_root, "valid-cid-1")
+        _write_jsonl(valid_tx, [{"step_index": 0, "type": "USER_INPUT", "content": "ok"}])
+        ok_good, _ = store.is_transcript_within_store(store_root, "valid-cid-1", valid_tx)
+        self.assertTrue(ok_good)
+
+        other_tx = store.transcript_path_for(store_root, "valid-cid-2")
+        _write_jsonl(other_tx, [{"step_index": 0, "type": "USER_INPUT", "content": "other"}])
+        ok_cross, _ = store.is_transcript_within_store(store_root, "valid-cid-1", other_tx)
+        self.assertFalse(ok_cross)
+
+        # Simulated realpath escape (e.g. junction/symlink pointing to antigravity-ide) MUST be rejected
+        escaped_real = os.path.join(ide_dir, ".system_generated", "logs", "transcript.jsonl")
+        orig_realpath = os.path.realpath
+
+        def fake_realpath(p: str) -> str:
+            if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(valid_tx)):
+                return escaped_real
+            return orig_realpath(p)
+
+        with mock.patch("os.path.realpath", side_effect=fake_realpath):
+            ok_esc, reason_esc = store.is_transcript_within_store(store_root, "valid-cid-1", valid_tx)
+        self.assertFalse(ok_esc)
+        self.assertEqual(reason_esc, "transcript_realpath_escape")
+
 
 if __name__ == "__main__":
     unittest.main()

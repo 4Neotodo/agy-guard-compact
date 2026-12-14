@@ -188,3 +188,7 @@ def is_compact_enabled(
     if disabled_val is True:
         return False, "disabled_in_plugin_manifest"
     return True, "enabled_in_plugin_manifest"
+
+
+# Canonical alias referenced by final_send_gate and external callers.
+is_plugin_enabled = is_compact_enabled

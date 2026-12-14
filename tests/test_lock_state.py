@@ -266,6 +266,81 @@ class TestLockAndState(IsolatedTestCase):
         self.assertTrue(blocked_1)
         self.assertFalse(blocked_40)
 
+    def test_strict_inflight_and_attempted_at_validation(self) -> None:
+        st_path = state_mod.state_file_path(self.test_env)
+        os.makedirs(os.path.dirname(st_path), exist_ok=True)
+        base_inf = {
+            "cid": "cid-valid",
+            "appDir": "antigravity-cli",
+            "channel": "acp",
+            "baselineLastStepIndex": 4,
+            "baselineFileSize": 200,
+            "phase": "prompt_sent",
+            "startedAt": 1_800_000_000.0,
+        }
+        bad_inflights = [
+            {k: v for k, v in base_inf.items() if k != "baselineLastStepIndex"},
+            {**base_inf, "baselineLastStepIndex": True},
+            {**base_inf, "baselineLastStepIndex": -1},
+            {k: v for k, v in base_inf.items() if k != "cid"},
+            {**base_inf, "cid": r"..\escape"},
+            {k: v for k, v in base_inf.items() if k != "appDir"},
+            {**base_inf, "appDir": ""},
+            {**base_inf, "appDir": "custom-unknown"},
+            {k: v for k, v in base_inf.items() if k != "channel"},
+            {**base_inf, "phase": "unknown_phase"},
+            {k: v for k, v in base_inf.items() if k != "startedAt"},
+            {**base_inf, "startedAt": None},
+            {**base_inf, "startedAt": 0.0},
+            {**base_inf, "startedAt": True},
+        ]
+        for bad_inf in bad_inflights:
+            with self.assertRaises(state_mod.StateCorruptError, msg=f"bad inFlight: {bad_inf!r}"):
+                state_mod.validate_in_flight(bad_inf)
+            st_obj = state_mod.default_state()
+            st_obj["inFlight"] = bad_inf
+            with open(st_path, "w", encoding="utf-8") as sf:
+                import json
+
+                json.dump(st_obj, sf)
+            with self.assertRaises(state_mod.StateCorruptError, msg=f"load_state bad inFlight: {bad_inf!r}"):
+                state_mod.load_state(self.test_env)
+
+        # Every attempted/terminal status in compacted and every entry in dedup requires finite positive attemptedAt
+        import json
+
+        for status in ("ok", "unresolved", "resolved", "error"):
+            for bad_ts in ("__MISSING__", None, 0, -10.0, True):
+                rec = {"status": status, "lastStepIndex": 2}
+                if bad_ts != "__MISSING__":
+                    rec["attemptedAt"] = bad_ts
+                st_c = state_mod.default_state()
+                st_c["compacted"]["antigravity-cli:c-att"] = rec
+                with open(st_path, "w", encoding="utf-8") as sf:
+                    json.dump(st_c, sf)
+                with self.assertRaises(state_mod.StateCorruptError):
+                    state_mod.load_state(self.test_env)
+
+                st_d = state_mod.default_state()
+                st_d["dedup"]["antigravity-cli:c-att"] = dict(rec)
+                with open(st_path, "w", encoding="utf-8") as sf:
+                    json.dump(st_d, sf)
+                with self.assertRaises(state_mod.StateCorruptError):
+                    state_mod.load_state(self.test_env)
+
+        # Non-attempted pending_manual and skip_cwd remain valid even without attemptedAt
+        st_pm = state_mod.default_state()
+        st_pm["compacted"]["antigravity-cli:c-pm"] = {"status": "pending_manual", "lastStepIndex": 2}
+        st_pm["compacted"]["antigravity-cli:c-cwd"] = {"status": "skip_cwd", "lastStepIndex": 2, "attemptedAt": None}
+        with open(st_path, "w", encoding="utf-8") as sf:
+            json.dump(st_pm, sf)
+        loaded_pm = state_mod.load_state(self.test_env)
+        self.assertEqual(loaded_pm["compacted"]["antigravity-cli:c-pm"]["status"], "pending_manual")
+        blocked_pm, _ = channels.is_dedup_or_cooldown_blocked(
+            loaded_pm, "antigravity-cli", "c-pm", 2, now=1_800_000_010.0, cooldown_sec=1800.0
+        )
+        self.assertFalse(blocked_pm)
+
 
 if __name__ == "__main__":
     unittest.main()

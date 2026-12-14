@@ -90,6 +90,9 @@ def _handle_stop(stdin_text: str, environ: dict[str, str]) -> None:
     canonical_tx = winpath.normalize(store.transcript_path_for(expected_store_root, cid))
     if not winpath.is_same_path(transcript_path, canonical_tx):
         return
+    ok_tx, _ = store.is_transcript_within_store(expected_store_root, cid, transcript_path)
+    if not ok_tx:
+        return
 
     # Stepped tail read only (NEVER opens SQLite in Stop hook)
     analysis = store.analyze_transcript(canonical_tx)

@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 
 from agc.common import env as agc_env
+from agc.compact import discover, store
 
 STATE_VERSION = 2
 CHANNELS_VERSION = 1
@@ -142,6 +143,10 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
+def _is_finite_positive_number(val: Any) -> bool:
+    return _is_finite_number(val) and float(val) > 0.0
+
+
 def _validate_record_entry(
     key: Any,
     rec: Any,
@@ -183,7 +188,19 @@ def _validate_record_entry(
                     f"state.json '{table_name}[{key}].completedSteps' contains non-int step: {item!r}"
                 )
 
-    for ts_field in ("attemptedAt", "finishedAt", "resolvedAt"):
+    requires_attempted_at = (table_name == "dedup") or (status not in _NON_CRITICAL_STATUSES)
+    if requires_attempted_at:
+        if "attemptedAt" not in rec or not _is_finite_positive_number(rec["attemptedAt"]):
+            raise StateCorruptError(
+                f"state.json '{table_name}[{key}].attemptedAt' is required and must be a finite positive number"
+            )
+    elif "attemptedAt" in rec and rec["attemptedAt"] is not None:
+        if not _is_finite_number(rec["attemptedAt"]):
+            raise StateCorruptError(
+                f"state.json '{table_name}[{key}].attemptedAt' must be a finite number or null"
+            )
+
+    for ts_field in ("finishedAt", "resolvedAt"):
         if ts_field in rec and rec[ts_field] is not None:
             if not _is_finite_number(rec[ts_field]):
                 raise StateCorruptError(
@@ -214,32 +231,49 @@ def _validate_record_entry(
             )
 
 
-def _validate_in_flight(in_flight: Any) -> None:
+def validate_in_flight(in_flight: Any) -> None:
     if in_flight is None:
         return
     if not isinstance(in_flight, dict):
         raise StateCorruptError("state.json 'inFlight' must be null or an object")
     cid = in_flight.get("cid")
-    if not isinstance(cid, str) or not cid.strip():
-        raise StateCorruptError("state.json 'inFlight.cid' must be a non-empty string")
+    if not store.is_valid_conversation_id(cid):
+        raise StateCorruptError("state.json 'inFlight.cid' must be a valid single-segment conversation id")
     app_dir = in_flight.get("appDir")
-    if app_dir is not None and not isinstance(app_dir, str):
-        raise StateCorruptError("state.json 'inFlight.appDir' must be a string")
+    if (
+        not isinstance(app_dir, str)
+        or not app_dir.strip()
+        or app_dir.strip() != app_dir
+        or app_dir not in discover.STANDARD_APP_DIRS
+    ):
+        raise StateCorruptError("state.json 'inFlight.appDir' must be a valid non-empty appDir")
+    channel = in_flight.get("channel")
+    if not isinstance(channel, str) or not channel.strip():
+        raise StateCorruptError("state.json 'inFlight.channel' must be a non-empty string")
     phase = in_flight.get("phase")
-    if not isinstance(phase, str) or not phase.strip():
-        raise StateCorruptError("state.json 'inFlight.phase' must be a non-empty string")
-    if "baselineLastStepIndex" in in_flight and not _is_strict_nonneg_int(
+    if not isinstance(phase, str) or phase not in ("pre_prompt", "prompt_sent"):
+        raise StateCorruptError("state.json 'inFlight.phase' must be 'pre_prompt' or 'prompt_sent'")
+    if "baselineLastStepIndex" not in in_flight or not _is_strict_nonneg_int(
         in_flight["baselineLastStepIndex"]
     ):
-        raise StateCorruptError("state.json 'inFlight.baselineLastStepIndex' must be a non-negative int")
+        raise StateCorruptError(
+            "state.json 'inFlight.baselineLastStepIndex' is required and must be a non-negative int"
+        )
+    if "startedAt" not in in_flight or not _is_finite_positive_number(in_flight["startedAt"]):
+        raise StateCorruptError(
+            "state.json 'inFlight.startedAt' is required and must be a finite positive number"
+        )
     if "baselineFileSize" in in_flight and not _is_strict_nonneg_int(in_flight["baselineFileSize"]):
         raise StateCorruptError("state.json 'inFlight.baselineFileSize' must be a non-negative int")
+    if "baselinePrefixSha256" in in_flight and in_flight["baselinePrefixSha256"] is not None:
+        if not store.is_valid_sha256_hex(in_flight["baselinePrefixSha256"]):
+            raise StateCorruptError("state.json 'inFlight.baselinePrefixSha256' must be a valid sha256 hex")
     if "tokensBefore" in in_flight and in_flight["tokensBefore"] is not None:
         if not _is_strict_nonneg_int(in_flight["tokensBefore"]):
             raise StateCorruptError("state.json 'inFlight.tokensBefore' must be a non-negative int")
-    if "startedAt" in in_flight and in_flight["startedAt"] is not None:
-        if not _is_finite_number(in_flight["startedAt"]):
-            raise StateCorruptError("state.json 'inFlight.startedAt' must be a finite number")
+
+
+_validate_in_flight = validate_in_flight
 
 
 def _validate_state_schema(data: Any) -> dict[str, Any]:

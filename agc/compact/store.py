@@ -102,14 +102,94 @@ class BaselineSnapshot:
     prefix_sha256: str
 
 
+_INVALID_CID_CHARS = frozenset(("/", "\\", ":", "\x00", "*", "?", '"', "<", ">", "|"))
+
+
+def is_valid_conversation_id(cid: Any) -> bool:
+    """Return True iff cid is a safe non-empty single path segment identifier."""
+    if not isinstance(cid, str):
+        return False
+    s = cid.strip()
+    if not s or s != cid:
+        return False
+    if any((ch in _INVALID_CID_CHARS or ord(ch) < 32) for ch in s):
+        return False
+    if s in (".", "..") or ".." in s or s.endswith("."):
+        return False
+    if ntpath.isabs(s) or winpath.is_drive_relative(s) or ntpath.basename(s) != s:
+        return False
+    return True
+
+
 def transcript_path_for(store_root: str, cid: str) -> str:
-    """Return standard transcript.jsonl path for a conversation in store_root."""
-    return ntpath.join(store_root, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    """Return standard transcript.jsonl path for a validated single-segment cid in store_root."""
+    if not isinstance(store_root, str) or not store_root.strip():
+        raise ValueError("store_root must be a non-empty string")
+    if not is_valid_conversation_id(cid):
+        raise ValueError(f"Invalid conversation_id: {cid!r}")
+    norm_root = winpath.normalize(ntpath.abspath(store_root.strip()))
+    brain_root = winpath.normalize(ntpath.join(norm_root, "brain"))
+    conv_dir = winpath.normalize(ntpath.join(brain_root, cid))
+    if not winpath.is_within(conv_dir, brain_root) or winpath.is_same_path(conv_dir, brain_root):
+        raise ValueError(f"Conversation directory escapes store brain root: {cid!r}")
+    return winpath.normalize(ntpath.join(conv_dir, ".system_generated", "logs", "transcript.jsonl"))
 
 
 def annotation_path_for(store_root: str, cid: str) -> str:
-    """Return annotations/<cid>.pbtxt path for a conversation in store_root."""
-    return ntpath.join(store_root, "annotations", f"{cid}.pbtxt")
+    """Return annotations/<cid>.pbtxt path for a validated single-segment cid in store_root."""
+    if not isinstance(store_root, str) or not store_root.strip():
+        raise ValueError("store_root must be a non-empty string")
+    if not is_valid_conversation_id(cid):
+        raise ValueError(f"Invalid conversation_id: {cid!r}")
+    norm_root = winpath.normalize(ntpath.abspath(store_root.strip()))
+    ann_root = winpath.normalize(ntpath.join(norm_root, "annotations"))
+    ann_path = winpath.normalize(ntpath.join(ann_root, f"{cid}.pbtxt"))
+    if not winpath.is_within(ann_path, ann_root) or winpath.is_same_path(ann_path, ann_root):
+        raise ValueError(f"Annotation path escapes annotations root: {cid!r}")
+    return ann_path
+
+
+def is_transcript_within_store(
+    store_root: str,
+    cid: str,
+    transcript_path: str,
+) -> tuple[bool, str]:
+    """Verify cid is a valid single segment and canonical/real transcriptPath live strictly under <storeRoot>\\brain\\<cid>\\."""
+    if not is_valid_conversation_id(cid):
+        return False, "invalid_cid"
+    if not isinstance(store_root, str) or not store_root.strip():
+        return False, "invalid_store_root"
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return False, "missing_transcript_path"
+
+    try:
+        expected_tx = transcript_path_for(store_root, cid)
+    except ValueError:
+        return False, "invalid_transcript_path"
+
+    norm_root = winpath.normalize(ntpath.abspath(store_root.strip()))
+    expected_conv = winpath.normalize(ntpath.join(norm_root, "brain", cid))
+    norm_tx = winpath.normalize(ntpath.abspath(transcript_path.strip()))
+    if not winpath.is_same_path(norm_tx, expected_tx):
+        return False, "transcript_path_mismatch"
+    if not winpath.is_within(norm_tx, expected_conv) or winpath.is_same_path(norm_tx, expected_conv):
+        return False, "transcript_outside_conv_dir"
+
+    try:
+        real_store_root = winpath.normalize(os.path.realpath(norm_root))
+        real_conv_root = winpath.normalize(ntpath.join(real_store_root, "brain", cid))
+        real_expected_tx = winpath.normalize(
+            ntpath.join(real_conv_root, ".system_generated", "logs", "transcript.jsonl")
+        )
+        real_tx = winpath.normalize(os.path.realpath(norm_tx))
+    except OSError:
+        return False, "transcript_realpath_error"
+
+    if not winpath.is_within(real_tx, real_conv_root) or winpath.is_same_path(real_tx, real_conv_root):
+        return False, "transcript_realpath_escape"
+    if not winpath.is_same_path(real_tx, real_expected_tx):
+        return False, "transcript_realpath_mismatch"
+    return True, "ok"
 
 
 def strip_user_request_tags(text: str | None) -> str:
@@ -178,7 +258,7 @@ def _row_to_model(
     cid = row[0]
     row_app_dir = row[11]
     row_status = row[5]
-    if not isinstance(cid, str) or not cid:
+    if not is_valid_conversation_id(cid):
         return None
     if not isinstance(row_app_dir, str) or row_app_dir != app_dir:
         return None
@@ -276,7 +356,7 @@ def get_conversation_row(
     environ: dict[str, str] | None = None,
 ) -> ConversationRow | None:
     """Re-read a single conversation row by cid with strict attribution and IDLE checks."""
-    if not cid or not app_dir or not os.path.isfile(db_path):
+    if not is_valid_conversation_id(cid) or not isinstance(app_dir, str) or not app_dir or not os.path.isfile(db_path):
         return None
     sql = _QUERY_BASE + "  AND conversation_id = :cid\nLIMIT 1\n"
     try:
@@ -545,18 +625,6 @@ def is_valid_sha256_hex(val: Any) -> bool:
     return all(c in "0123456789abcdefABCDEF" for c in val)
 
 
-def is_valid_conversation_id(cid: Any) -> bool:
-    """Return True iff cid is a safe non-empty single path segment identifier."""
-    if not isinstance(cid, str):
-        return False
-    s = cid.strip()
-    if not s or s != cid:
-        return False
-    if any(ch in s for ch in ("/", "\\", ":", "\x00")) or s in (".", "..") or ".." in s:
-        return False
-    return True
-
-
 def validate_stop_job_snapshot(
     job: Any,
     *,
@@ -599,6 +667,10 @@ def validate_stop_job_snapshot(
     expected_tx_path = winpath.normalize(transcript_path_for(expected_store_root, cid))
     if not winpath.is_same_path(tx_raw.strip(), expected_tx_path):
         return False, "transcript_path_mismatch", {}
+
+    ok_tx, tx_reason = is_transcript_within_store(expected_store_root, cid, expected_tx_path)
+    if not ok_tx:
+        return False, tx_reason, {}
 
     c_root, c_app, c_ch = discover.classify_transcript_store(expected_tx_path, environ)
     if c_ch != "acp" or c_app != app_dir or not c_root or not winpath.is_same_path(c_root, expected_store_root):
@@ -970,11 +1042,21 @@ def is_archived(
     *,
     environ: dict[str, str] | None = None,
 ) -> bool | None:
-    """Return True if archived, False if not archived, or None if pbtxt read failed (caller must skip)."""
-    path = annotation_path_for(store_root, cid)
+    """Return True if archived, False if not archived, or None if invalid cid/pbtxt read failed (caller must skip)."""
+    if not is_valid_conversation_id(cid):
+        return None
+    try:
+        path = annotation_path_for(store_root, cid)
+    except ValueError:
+        return None
     if not os.path.exists(path):
         return False
     try:
+        norm_root = winpath.normalize(ntpath.abspath(store_root.strip()))
+        real_ann_root = winpath.normalize(ntpath.join(os.path.realpath(norm_root), "annotations"))
+        real_ann = winpath.normalize(os.path.realpath(path))
+        if not winpath.is_within(real_ann, real_ann_root) or winpath.is_same_path(real_ann, real_ann_root):
+            return None
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
     except OSError as exc:

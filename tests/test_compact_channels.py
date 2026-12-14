@@ -378,7 +378,7 @@ class TestCompactChannels(IsolatedTestCase):
         self._write_base_transcript()
         res_to, st_to = self._run_tx(
             mode="prompt_timeout",
-            extra_env={"AGC_COMPACT_TIMEOUT_SEC": "0.5"},
+            extra_env={"AGC_COMPACT_TIMEOUT_SEC": "1.5"},
         )
         self.assertEqual(res_to.status, "unresolved")
         self.assertTrue(st_to["channelHealth"]["acp"]["disabled"])
@@ -585,6 +585,146 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertEqual(res_started.status, "unresolved")
         self.assertTrue(st_started["channelHealth"]["acp"]["disabled"])
         self.assertEqual(st_started["compacted"]["antigravity-cli:cid-1"]["status"], "unresolved")
+
+    def test_final_send_gate_all_checks_and_pre_write_version_change_rollback(self) -> None:
+        from unittest import mock
+        from agc.compact import store
+
+        now = 2_000_000.0
+        plugin_dir = os.path.join(self.gemini_dir, "config", "plugins", "agy-guard-compact")
+        os.makedirs(plugin_dir, exist_ok=True)
+        with open(os.path.join(plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "agy-guard-compact"}, f)
+
+        base_size = self._write_base_transcript()
+        base_sha = store.compute_file_prefix_sha256(self.tx_path, base_size)
+        self.assertIsNotNone(base_sha)
+
+        base_job = {
+            "cid": "cid-1",
+            "appDir": "antigravity-cli",
+            "storeRoot": os.path.join(self.gemini_dir, "antigravity-cli"),
+            "storeChannel": "acp",
+            "transcriptPath": self.tx_path,
+            "lastStepIndex": 3,
+            "fileSize": base_size,
+            "prefixSha256": base_sha,
+            "stopTs": now - 10.0,
+            "tokens": 450000,
+            "cwd": self.workspace_dir,
+            "pluginRoot": plugin_dir,
+        }
+        base_ctx = {
+            "environ": self.make_env(AGC_IMMEDIATE_TOKENS="400000", AGC_JOB_TTL_SEC="600", AGC_COOLDOWN_SEC="1800"),
+            "state": state_mod.default_state(),
+            "channels_data": self._enabled_channels(),
+            "reload_channels": False,
+            "plugin_root": plugin_dir,
+            "mode": "stop_job",
+            "check_enabled": True,
+            "check_sqlite": False,
+            "require_ttl": True,
+        }
+
+        # Happy path passes all checks
+        g_ok = channels.final_send_gate(base_job, base_ctx, now_fn=lambda: now)
+        self.assertTrue(g_ok.ok, g_ok)
+
+        # 1. Invalid cid rejected before path join
+        g_cid = channels.final_send_gate({**base_job, "cid": r"..\evil"}, base_ctx, now_fn=lambda: now)
+        self.assertFalse(g_cid.ok)
+        self.assertEqual(g_cid.reason, "invalid_cid")
+
+        # 2. Disabled via env
+        g_dis = channels.final_send_gate(
+            base_job,
+            {**base_ctx, "environ": self.make_env(AGC_DISABLE_COMPACT="1")},
+            now_fn=lambda: now,
+        )
+        self.assertFalse(g_dis.ok)
+        self.assertTrue(g_dis.reason.startswith("disabled:"))
+
+        # 3. Expired TTL & future stopTs rejected
+        g_ttl = channels.final_send_gate({**base_job, "stopTs": now - 601.0}, base_ctx, now_fn=lambda: now)
+        self.assertFalse(g_ttl.ok)
+        self.assertEqual(g_ttl.reason, "job_ttl_expired")
+
+        g_fut = channels.final_send_gate({**base_job, "stopTs": now + 5.0}, base_ctx, now_fn=lambda: now)
+        self.assertFalse(g_fut.ok)
+        self.assertEqual(g_fut.reason, "future_stop_ts")
+
+        # 4. Version upgrade right during persist(prompt_sent) -> 0 bytes written to stdin, clean rollback to pending_manual
+        st_ver = state_mod.default_state()
+        env_ver = self.make_env(
+            STUB_MODE="ok",
+            STUB_TX_PATH=self.tx_path,
+            STUB_BASE_STEP="3",
+            AGC_COMPACT_TIMEOUT_SEC="5.0",
+            AGC_VERIFY_STABLE_SEC="0.05",
+            AGC_VERIFY_TIMEOUT_SEC="0.5",
+        )
+        ver_state = {"v": "1.5.30"}
+        stdin_writes: list[bytes] = []
+        orig_start = channels.AcpClient.start
+
+        class _SpyStdin:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def write(self, data: bytes) -> int:
+                stdin_writes.append(bytes(data))
+                return self._inner.write(data)
+
+            def flush(self) -> None:
+                self._inner.flush()
+
+            def close(self) -> None:
+                self._inner.close()
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        def wrapped_start(self_client) -> None:
+            orig_start(self_client)
+            if self_client._proc is not None and self_client._proc.stdin is not None:
+                self_client._proc.stdin = _SpyStdin(self_client._proc.stdin)  # type: ignore[assignment]
+
+        def upgrade_on_prompt_sent(state_obj, env_arg=None, **kwargs):
+            state_mod.save_state(state_obj, env_arg, **kwargs)
+            inf = state_obj.get("inFlight")
+            if isinstance(inf, dict) and inf.get("phase") == "prompt_sent":
+                ver_state["v"] = "2.0.0"
+
+        with (
+            mock.patch.object(channels.AcpClient, "start", autospec=True, side_effect=wrapped_start),
+            mock.patch("agc.compact.discover.get_agy_version", side_effect=lambda *_a, **_kw: ver_state["v"]),
+        ):
+            res_upg = channels.execute_compaction_transaction(
+                state=st_ver,
+                channels_data=self._enabled_channels(agy_version="1.5.30"),
+                app_dir="antigravity-cli",
+                store_channel="acp",
+                cid="cid-1",
+                cwd=self.workspace_dir,
+                transcript_path=self.tx_path,
+                baseline_step_index=3,
+                baseline_file_size=base_size,
+                baseline_prefix_sha256=base_sha,
+                tokens=450000,
+                environ=env_ver,
+                now_fn=lambda: now,
+                save_state_fn=upgrade_on_prompt_sent,
+            )
+
+        self.assertEqual([w for w in stdin_writes if b'"session/prompt"' in w], [])
+        self.assertEqual(res_upg.status, "pending_manual")
+        self.assertEqual(res_upg.reason, "agy_version_mismatch")
+        self.assertIsNone(st_ver["inFlight"])
+        self.assertFalse(st_ver["channelHealth"]["acp"]["disabled"])
+        disk_st = state_mod.load_state(env_ver)
+        self.assertIsNone(disk_st["inFlight"])
+        self.assertEqual(disk_st["compacted"]["antigravity-cli:cid-1"]["status"], "pending_manual")
+        self.assertEqual(disk_st["compacted"]["antigravity-cli:cid-1"]["detail"], "agy_version_mismatch")
 
 
 if __name__ == "__main__":

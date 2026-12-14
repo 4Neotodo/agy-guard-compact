@@ -67,6 +67,9 @@ def _cmd_record_baseline(args: argparse.Namespace, env: dict[str, str]) -> int:
     if not cid:
         _emit_json({"ok": False, "error": "--cid is required"})
         return 2
+    if not store.is_valid_conversation_id(cid):
+        _emit_json({"ok": False, "error": f"Invalid single-segment conversation id: {cid}"})
+        return 2
 
     try:
         agy_bin = discover.discover_agy_bin(env)
@@ -100,7 +103,15 @@ def _cmd_record_baseline(args: argparse.Namespace, env: dict[str, str]) -> int:
 
     gdir = winpath.normalize(agc_env.gemini_dir(env))
     store_root = winpath.normalize(ntpath.join(gdir, app_dir))
-    tx_path = store.transcript_path_for(store_root, cid)
+    try:
+        tx_path = store.transcript_path_for(store_root, cid)
+    except ValueError as exc:
+        _emit_json({"ok": False, "error": str(exc)})
+        return 2
+    ok_tx, tx_reason = store.is_transcript_within_store(store_root, cid, tx_path)
+    if not ok_tx:
+        _emit_json({"ok": False, "error": f"Transcript path outside store ({tx_reason})"})
+        return 2
     snap = store.read_transcript_baseline_snapshot(tx_path)
     if snap is None:
         _emit_json({"ok": False, "error": f"Unable to read transcript baseline: {tx_path}"})
@@ -149,6 +160,11 @@ def _verify_m1_evidence(
     expected_delta_types: list[str],
 ) -> tuple[bool, str, dict[str, Any]]:
     """Strictly validate one-time M1 baseline binding, continuity, and post-baseline delta."""
+    if not store.is_valid_conversation_id(cid):
+        return False, "Invalid single-segment conversation id", {}
+    ok_tx, tx_reason = store.is_transcript_within_store(store_root, cid, tx_path)
+    if not ok_tx:
+        return False, f"Transcript path escapes store ({tx_reason})", {}
     if not os.path.isfile(tx_path):
         return False, f"Transcript not found: {tx_path}", {}
 
@@ -266,6 +282,9 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
     if not cid:
         _emit_json({"ok": False, "error": "--verified-conversation is required"})
         return 2
+    if not store.is_valid_conversation_id(cid):
+        _emit_json({"ok": False, "error": f"Invalid single-segment verifiedConversation: {cid}"})
+        return 2
 
     try:
         expected_types = _parse_delta_types(args.expected_delta_types)
@@ -305,7 +324,15 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
 
     gdir = winpath.normalize(agc_env.gemini_dir(env))
     store_root = winpath.normalize(ntpath.join(gdir, app_dir))
-    tx_path = store.transcript_path_for(store_root, cid)
+    try:
+        tx_path = store.transcript_path_for(store_root, cid)
+    except ValueError as exc:
+        _emit_json({"ok": False, "error": str(exc)})
+        return 2
+    ok_tx, tx_reason = store.is_transcript_within_store(store_root, cid, tx_path)
+    if not ok_tx:
+        _emit_json({"ok": False, "error": f"Transcript path outside store ({tx_reason})"})
+        return 2
 
     with lock_mod.FileLock(environ=env) as fl:
         if not fl.acquired:
@@ -394,6 +421,12 @@ def _cmd_disable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
 def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
     cid = (args.cid or "").strip()
     app_dir = (args.app_dir or "").strip()
+    if cid and not store.is_valid_conversation_id(cid):
+        _emit_json({"ok": False, "error": f"Invalid single-segment cid: {cid}"})
+        return 2
+    if app_dir and app_dir not in discover.STANDARD_APP_DIRS:
+        _emit_json({"ok": False, "error": f"Unsupported appDir: {app_dir}"})
+        return 2
 
     if args.dry_run:
         _emit_json(
@@ -535,11 +568,6 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
         except state_mod.ChannelsCorruptError:
             channels_status = "corrupt"
 
-    version_cache: dict[str, str | None] = {
-        "agy_bin": agy_bin,
-        "agy_version": agy_ver,
-        "ls_version": ls_ver,
-    }
     stores = discover.discover_stores(env)
     idle_tokens = agc_env.int_env("AGC_IDLE_TOKENS", agc_env.DEFAULT_IDLE_TOKENS, env)
     store_summaries: list[dict[str, Any]] = []
@@ -552,12 +580,19 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
             state_obj,
             channels_obj,
             env,
-            version_cache=version_cache,
         )
         rows = store.query_store_candidates(st, timeout=1.0, environ=env, log_enabled=False)
         above_threshold = 0
         for row in rows:
-            tx = store.transcript_path_for(row.store_root, row.conversation_id)
+            if not store.is_valid_conversation_id(row.conversation_id):
+                continue
+            try:
+                tx = store.transcript_path_for(row.store_root, row.conversation_id)
+            except ValueError:
+                continue
+            ok_tx, _ = store.is_transcript_within_store(row.store_root, row.conversation_id, tx)
+            if not ok_tx:
+                continue
             analysis = store.analyze_transcript(tx)
             if analysis.compactable and idle_tokens > 0 and analysis.tokens >= idle_tokens:
                 above_threshold += 1

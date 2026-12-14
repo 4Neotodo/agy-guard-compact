@@ -929,6 +929,444 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertEqual(eff_st, "pending_manual")
         self.assertIn("reset", eff_rsn)
 
+    def _build_1000_record_state(self, base_ts: float) -> dict:
+        st = state_mod.default_state()
+        dedup = st["dedup"]
+        for i in range(1000):
+            hist_cid = f"cid-hist-{i:04d}"
+            key = state_mod.make_compacted_key("antigravity-cli", hist_cid)
+            dedup[key] = {
+                "cid": hist_cid,
+                "appDir": "antigravity-cli",
+                "channel": "acp",
+                "status": "ok",
+                "lastStepIndex": 10,
+                "maxCompletedStepIndex": 10,
+                "completedSteps": [10],
+                "attemptedAt": base_ts - 86400.0 - float(i),
+            }
+        return st
+
+    def _write_config_enabled(self, is_enabled: bool) -> None:
+        cfg_path = os.path.join(self.gemini_dir, "config", "config.json")
+        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+        with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"plugins": {"agy-guard-compact": {"enabled": is_enabled}}}, f)
+
+    def test_r6_r5a_stage3_five_step_zero_io_and_1000_records_race(self) -> None:
+        import builtins
+        import time
+        from unittest import mock
+        from agc.compact import enabled as enabled_mod
+
+        stop_ts = 1_830_000_000.0
+        now_ok = stop_ts + 599.9
+        now_expired = stop_ts + 600.9
+
+        base_size = self._write_base_transcript()
+        base_sha = store.compute_file_prefix_sha256(self.tx_path, base_size)
+        self.assertIsNotNone(base_sha)
+        db_path = self._upsert_sqlite_row("antigravity-cli", "cid-1", modified_ts=stop_ts - 10.0)
+        cli_sr = os.path.join(self.gemini_dir, "antigravity-cli")
+
+        def _make_job_and_ctx(env_obj: dict[str, str]) -> tuple[dict, dict]:
+            job = {
+                "cid": "cid-1",
+                "appDir": "antigravity-cli",
+                "storeRoot": cli_sr,
+                "storeChannel": "acp",
+                "channel": "acp",
+                "transcriptPath": self.tx_path,
+                "lastStepIndex": 3,
+                "fileSize": base_size,
+                "prefixSha256": str(base_sha),
+                "stopTs": stop_ts,
+                "tokens": 450000,
+                "cwd": self.workspace_dir,
+                "pluginRoot": self.plugin_dir,
+            }
+            ctx = {
+                "environ": env_obj,
+                "state": state_mod.default_state(),
+                "plugin_root": self.plugin_dir,
+                "db_path": db_path,
+                "mode": "stop_job",
+            }
+            return job, ctx
+
+        orig_start = channels.AcpClient.start
+
+        def _spy_start(writes_out: list[bytes], on_prompt=None):
+            class _SpyStdin:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def write(self, data: bytes) -> int:
+                    raw = bytes(data)
+                    if b'"session/prompt"' in raw and callable(on_prompt):
+                        on_prompt(raw)
+                    writes_out.append(raw)
+                    return self._inner.write(data)
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def close(self) -> None:
+                    self._inner.close()
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            def _wrapped(self_client) -> None:
+                orig_start(self_client)
+                if self_client._proc is not None and self_client._proc.stdin is not None:
+                    self_client._proc.stdin = _SpyStdin(self_client._proc.stdin)  # type: ignore[assignment]
+
+            return _wrapped
+
+        # 1. Structural zero-I/O and zero-full-schema-revalidation after is_plugin_enabled -> stdin.write
+        self._write_config_enabled(True)
+        state_mod.save_channels(self._enabled_channels(), self.test_env)
+        state_mod.save_state(self._build_1000_record_state(stop_ts), self.test_env)
+        env_zio = self.make_env(
+            STUB_MODE="silent_no_change",
+            STUB_VERSION="1.5.30",
+            AGC_IMMEDIATE_TOKENS="400000",
+            AGC_JOB_TTL_SEC="600",
+            AGC_COOLDOWN_SEC="1800",
+        )
+        job_zio, ctx_zio = _make_job_and_ctx(env_zio)
+        armed = {"on": False}
+        enabled_true_count = {"n": 0}
+        pre_write_load_count = {"n": 0}
+        prompt_written = {"yes": False}
+        violations: list[str] = []
+        writes_zio: list[bytes] = []
+
+        orig_is_enabled = enabled_mod.is_plugin_enabled
+        orig_open = builtins.open
+        orig_stat = os.stat
+        orig_lstat = os.lstat
+        orig_exists = os.path.exists
+        orig_load_state = state_mod.load_state
+        orig_load_channels = state_mod.load_channels
+        orig_validate_schema = state_mod.validate_state_schema
+
+        def _guard(op_name: str, fn):
+            def _wrapped(*args, **kwargs):
+                if armed["on"]:
+                    armed["on"] = False
+                    violations.append(op_name)
+                    raise AssertionError(f"Forbidden operation {op_name} after is_plugin_enabled")
+                return fn(*args, **kwargs)
+
+            return _wrapped
+
+        def _hook_load_state(*args, **kwargs):
+            if armed["on"]:
+                armed["on"] = False
+                violations.append("state_mod.load_state")
+                raise AssertionError("Forbidden state_mod.load_state after is_plugin_enabled")
+            res = orig_load_state(*args, **kwargs)
+            if not prompt_written["yes"]:
+                pre_write_load_count["n"] += 1
+            return res
+
+        def _hook_is_enabled(*args, **kwargs):
+            res = orig_is_enabled(*args, **kwargs)
+            if isinstance(res, tuple) and res and res[0] is True:
+                enabled_true_count["n"] += 1
+                armed["on"] = True
+            return res
+
+        def _on_prompt_zio(_raw: bytes) -> None:
+            armed["on"] = False
+            prompt_written["yes"] = True
+
+        with (
+            mock.patch.object(
+                channels.AcpClient,
+                "start",
+                autospec=True,
+                side_effect=_spy_start(writes_zio, on_prompt=_on_prompt_zio),
+            ),
+            mock.patch.object(enabled_mod, "is_plugin_enabled", side_effect=_hook_is_enabled),
+            mock.patch.object(builtins, "open", side_effect=_guard("builtins.open", orig_open)),
+            mock.patch.object(os, "stat", side_effect=_guard("os.stat", orig_stat)),
+            mock.patch.object(os, "lstat", side_effect=_guard("os.lstat", orig_lstat)),
+            mock.patch.object(os.path, "exists", side_effect=_guard("os.path.exists", orig_exists)),
+            mock.patch.object(state_mod, "load_state", side_effect=_hook_load_state),
+            mock.patch.object(
+                state_mod, "load_channels", side_effect=_guard("state_mod.load_channels", orig_load_channels)
+            ),
+            mock.patch.object(
+                state_mod,
+                "validate_state_schema",
+                side_effect=_guard("state_mod.validate_state_schema", orig_validate_schema),
+            ),
+        ):
+            client_zio = channels.AcpClient(
+                self.stub_path,
+                self.gemini_dir,
+                "antigravity-cli",
+                self.workspace_dir,
+                environ=env_zio,
+            )
+            try:
+                client_zio.start()
+                dl = time.monotonic() + 5.0
+                client_zio.initialize(dl)
+                client_zio.session_load("cid-1", self.workspace_dir, dl)
+                client_zio._session_prompt_compact(
+                    "cid-1", dl, gate_job=job_zio, gate_ctx=ctx_zio, now_fn=lambda: now_ok
+                )
+            finally:
+                armed["on"] = False
+                client_zio.close(force_kill=True)
+
+        self.assertEqual(violations, [])
+        self.assertGreaterEqual(enabled_true_count["n"], 1)
+        self.assertEqual(len([w for w in writes_zio if b'"session/prompt"' in w]), 1)
+        last_load_seq = pre_write_load_count["n"]
+        self.assertGreaterEqual(last_load_seq, 2)
+
+        # 2. Race 1: flip config.json enabled=False during final 1000-record load_state -> 0 writes
+        self._write_config_enabled(True)
+        state_mod.save_state(self._build_1000_record_state(stop_ts), self.test_env)
+        writes_r1: list[bytes] = []
+        r1_calls = {"n": 0}
+
+        def _r1_load(*args, **kwargs):
+            r1_calls["n"] += 1
+            res = orig_load_state(*args, **kwargs)
+            if r1_calls["n"] == last_load_seq:
+                self._write_config_enabled(False)
+            return res
+
+        with (
+            mock.patch.object(
+                channels.AcpClient, "start", autospec=True, side_effect=_spy_start(writes_r1)
+            ),
+            mock.patch.object(state_mod, "load_state", side_effect=_r1_load),
+        ):
+            client_r1 = channels.AcpClient(
+                self.stub_path, self.gemini_dir, "antigravity-cli", self.workspace_dir, environ=env_zio
+            )
+            try:
+                client_r1.start()
+                dl = time.monotonic() + 5.0
+                client_r1.initialize(dl)
+                client_r1.session_load("cid-1", self.workspace_dir, dl)
+                with self.assertRaises(channels.AcpPreWriteCancelledError) as ctx_r1:
+                    client_r1._session_prompt_compact(
+                        "cid-1", dl, gate_job=job_zio, gate_ctx=ctx_zio, now_fn=lambda: now_ok
+                    )
+            finally:
+                client_r1.close(force_kill=True)
+        self.assertTrue(ctx_r1.exception.gate_result.reason.startswith("disabled:"))
+        self.assertEqual([w for w in writes_r1 if b'"session/prompt"' in w], [])
+        self.assertIsNone(state_mod.load_state(self.test_env)["inFlight"])
+
+        # 3. Race 2: advance now_fn 599.9s -> 600.9s (TTL=600) during final 1000-record load_state -> 0 writes
+        self._write_config_enabled(True)
+        state_mod.save_state(self._build_1000_record_state(stop_ts), self.test_env)
+        writes_r2: list[bytes] = []
+        r2_calls = {"n": 0}
+        clock_r2 = {"now": now_ok}
+
+        def _r2_load(*args, **kwargs):
+            r2_calls["n"] += 1
+            res = orig_load_state(*args, **kwargs)
+            if r2_calls["n"] == last_load_seq:
+                clock_r2["now"] = now_expired
+            return res
+
+        with (
+            mock.patch.object(
+                channels.AcpClient, "start", autospec=True, side_effect=_spy_start(writes_r2)
+            ),
+            mock.patch.object(state_mod, "load_state", side_effect=_r2_load),
+        ):
+            client_r2 = channels.AcpClient(
+                self.stub_path, self.gemini_dir, "antigravity-cli", self.workspace_dir, environ=env_zio
+            )
+            try:
+                client_r2.start()
+                dl = time.monotonic() + 5.0
+                client_r2.initialize(dl)
+                client_r2.session_load("cid-1", self.workspace_dir, dl)
+                with self.assertRaises(channels.AcpPreWriteCancelledError) as ctx_r2:
+                    client_r2._session_prompt_compact(
+                        "cid-1",
+                        dl,
+                        gate_job=job_zio,
+                        gate_ctx=ctx_zio,
+                        now_fn=lambda: clock_r2["now"],
+                    )
+            finally:
+                client_r2.close(force_kill=True)
+        self.assertEqual(ctx_r2.exception.gate_result.reason, "job_ttl_expired")
+        self.assertEqual([w for w in writes_r2 if b'"session/prompt"' in w], [])
+        self.assertIsNone(state_mod.load_state(self.test_env)["inFlight"])
+
+    def test_r6_r5b_fsync_eio_aborts_prompt_sent_with_zero_writes(self) -> None:
+        import errno
+        import time
+        from unittest import mock
+
+        now = 1_830_020_000.0
+        base_size = self._write_base_transcript()
+        base_sha = store.compute_file_prefix_sha256(self.tx_path, base_size)
+        self.assertIsNotNone(base_sha)
+        db_path = self._upsert_sqlite_row("antigravity-cli", "cid-1", modified_ts=now - 60.0)
+        cli_sr = os.path.join(self.gemini_dir, "antigravity-cli")
+
+        self._write_config_enabled(True)
+        state_mod.save_channels(self._enabled_channels(), self.test_env)
+        state_mod.save_state(state_mod.default_state(), self.test_env)
+
+        env_fs = self.make_env(
+            STUB_MODE="ok",
+            STUB_VERSION="1.5.30",
+            STUB_TX_PATH=self.tx_path,
+            STUB_BASE_STEP="3",
+            AGC_IMMEDIATE_TOKENS="400000",
+            AGC_JOB_TTL_SEC="600",
+            AGC_VERIFY_STABLE_SEC="0.05",
+            AGC_VERIFY_TIMEOUT_SEC="1.0",
+        )
+        orig_start = channels.AcpClient.start
+
+        def _spy_start(writes_out: list[bytes]):
+            class _SpyStdin:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def write(self, data: bytes) -> int:
+                    writes_out.append(bytes(data))
+                    return self._inner.write(data)
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def close(self) -> None:
+                    self._inner.close()
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            def _wrapped(self_client) -> None:
+                orig_start(self_client)
+                if self_client._proc is not None and self_client._proc.stdin is not None:
+                    self_client._proc.stdin = _SpyStdin(self_client._proc.stdin)  # type: ignore[assignment]
+
+            return _wrapped
+
+        # 1. Direct _session_prompt_compact with os.fsync EIO -> raises error, 0 stdin writes
+        job_fs = {
+            "cid": "cid-1",
+            "appDir": "antigravity-cli",
+            "storeRoot": cli_sr,
+            "storeChannel": "acp",
+            "channel": "acp",
+            "transcriptPath": self.tx_path,
+            "lastStepIndex": 3,
+            "fileSize": base_size,
+            "prefixSha256": str(base_sha),
+            "stopTs": now - 10.0,
+            "tokens": 450000,
+            "cwd": self.workspace_dir,
+            "pluginRoot": self.plugin_dir,
+        }
+        ctx_fs = {
+            "environ": env_fs,
+            "state": state_mod.default_state(),
+            "plugin_root": self.plugin_dir,
+            "db_path": db_path,
+            "mode": "stop_job",
+        }
+        writes_direct: list[bytes] = []
+
+        def _raise_eio(_fd: int) -> None:
+            raise OSError(errno.EIO, "simulated fsync EIO")
+
+        with mock.patch.object(
+            channels.AcpClient, "start", autospec=True, side_effect=_spy_start(writes_direct)
+        ):
+            client_d = channels.AcpClient(
+                self.stub_path, self.gemini_dir, "antigravity-cli", self.workspace_dir, environ=env_fs
+            )
+            try:
+                client_d.start()
+                dl = time.monotonic() + 5.0
+                client_d.initialize(dl)
+                client_d.session_load("cid-1", self.workspace_dir, dl)
+                with mock.patch.object(os, "fsync", side_effect=_raise_eio):
+                    with self.assertRaises(channels._AcpPromptSentPersistError) as ctx_err:
+                        client_d._session_prompt_compact(
+                            "cid-1", dl, gate_job=job_fs, gate_ctx=ctx_fs, now_fn=lambda: now
+                        )
+            finally:
+                client_d.close(force_kill=True)
+        self.assertIsInstance(ctx_err.exception.__cause__, OSError)
+        self.assertEqual(ctx_err.exception.__cause__.errno, errno.EIO)  # type: ignore[union-attr]
+        self.assertEqual([w for w in writes_direct if b'"session/prompt"' in w], [])
+        self.assertEqual([n for n in os.listdir(self.state_dir) if n.endswith(".tmp")], [])
+
+        # 2. Full _execute_compaction_transaction with fsync EIO on prompt_sent -> error (never ok), 0 writes
+        state_mod.save_state(state_mod.default_state(), self.test_env)
+        target_tx = channels.CompactionTarget(
+            cid="cid-1",
+            app_dir="antigravity-cli",
+            channel="acp",
+            store_root=cli_sr,
+            transcript_path=self.tx_path,
+            cwd=self.workspace_dir,
+            baseline_step_index=3,
+            baseline_file_size=base_size,
+            baseline_prefix_sha256=str(base_sha),
+            tokens=450000,
+            plugin_root=self.plugin_dir,
+            stop_ts=now - 10.0,
+        )
+        writes_tx: list[bytes] = []
+        orig_save = state_mod.save_state
+        orig_fsync = os.fsync
+        arm_fsync = {"on": False}
+
+        def _guarded_fsync(fd: int) -> None:
+            if arm_fsync["on"]:
+                raise OSError(errno.EIO, "simulated prompt_sent fsync EIO")
+            orig_fsync(fd)
+
+        def _save_hook(st_obj, *args, **kwargs):
+            inf = st_obj.get("inFlight") if isinstance(st_obj, dict) else None
+            if isinstance(inf, dict) and inf.get("phase") == "prompt_sent":
+                arm_fsync["on"] = True
+            try:
+                return orig_save(st_obj, *args, **kwargs)
+            finally:
+                arm_fsync["on"] = False
+
+        with (
+            mock.patch.object(
+                channels.AcpClient, "start", autospec=True, side_effect=_spy_start(writes_tx)
+            ),
+            mock.patch.object(os, "fsync", side_effect=_guarded_fsync),
+        ):
+            res_tx = channels._execute_compaction_transaction(
+                state=state_mod.default_state(),
+                target=target_tx,
+                environ=env_fs,
+                now_fn=lambda: now,
+                save_state_fn=_save_hook,
+                gate_ctx=ctx_fs,
+            )
+        self.assertEqual(res_tx.status, "error")
+        self.assertEqual(res_tx.reason, "pre_prompt:prompt_sent_persist_failed")
+        self.assertEqual([w for w in writes_tx if b'"session/prompt"' in w], [])
+        self.assertEqual([n for n in os.listdir(self.state_dir) if n.endswith(".tmp")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

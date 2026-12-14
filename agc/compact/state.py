@@ -111,10 +111,7 @@ def atomic_write_json(
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(serialized)
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+            os.fsync(f.fileno())
 
         attempts = max(1, int(max_retries))
         for attempt in range(attempts):

@@ -456,6 +456,51 @@ class TestLockAndState(IsolatedTestCase):
             with self.assertRaises(state_mod.ChannelsCorruptError):
                 state_mod.load_channels(self.test_env)
 
+    def test_atomic_write_fsync_oserror_propagates_cleans_tmp_and_preserves_target(self) -> None:
+        import errno
+        import json
+        from unittest import mock
+
+        target = os.path.join(self.state_dir, "fsync_target.json")
+        original = {"version": 2, "sentinel": "keep_me"}
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(original, f)
+
+        def _fail_fsync(_fd: int) -> None:
+            raise OSError(errno.EIO, "simulated fsync EIO")
+
+        with mock.patch.object(os, "fsync", side_effect=_fail_fsync):
+            with self.assertRaises(OSError) as ctx_direct:
+                state_mod.atomic_write_json(
+                    target,
+                    {"version": 2, "sentinel": "must_not_overwrite"},
+                    environ=self.test_env,
+                )
+        self.assertEqual(ctx_direct.exception.errno, errno.EIO)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), original)
+        self.assertEqual([n for n in os.listdir(self.state_dir) if n.endswith(".tmp")], [])
+
+        # save_state must also propagate fsync EIO without overwriting existing state.json
+        st_orig = state_mod.default_state()
+        state_mod.save_state(st_orig, self.test_env)
+        st_mut = state_mod.default_state()
+        st_mut["inFlight"] = {
+            "cid": "cid-fsync",
+            "appDir": "antigravity-cli",
+            "channel": "acp",
+            "baselineLastStepIndex": 1,
+            "baselineFileSize": 64,
+            "phase": "prompt_sent",
+            "startedAt": 1_830_000_000.0,
+        }
+        with mock.patch.object(os, "fsync", side_effect=_fail_fsync):
+            with self.assertRaises(OSError) as ctx_save:
+                state_mod.save_state(st_mut, self.test_env)
+        self.assertEqual(ctx_save.exception.errno, errno.EIO)
+        self.assertIsNone(state_mod.load_state(self.test_env)["inFlight"])
+        self.assertEqual([n for n in os.listdir(self.state_dir) if n.endswith(".tmp")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

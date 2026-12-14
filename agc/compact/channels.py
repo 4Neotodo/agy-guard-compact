@@ -1349,6 +1349,7 @@ class AcpClient:
             try:
                 persist(disk_state, gate_env)
             except OSError as exc:
+                disk_state["inFlight"] = disk_in_flight
                 raise _AcpPromptSentPersistError("prompt_sent_persist_failed") from exc
 
             def _rollback_own_prompt_sent() -> None:
@@ -1371,7 +1372,12 @@ class AcpClient:
                     started_at,
                 )
 
-            # Step 5: Execute full 3-stage final_send_gate (slow I/O in Stage 2; Stage 3 LAST right before write)
+            # Step 5: Execute full 3-stage final_send_gate (Stage 3 strict 5-step order:
+            #   1. disk state reload + full schema validation + channelHealth/inFlight/resetAt
+            #   2. live config.json enabled.is_plugin_enabled (LAST file I/O before stdin.write)
+            #   3. fresh cur_now = float(now_fn())
+            #   4. pure in-memory freshness/idle/TTL/single-key dedup & cooldown
+            #   5. immediate stdin.write + flush below — zero I/O after step 2!)
             checked_ctx: dict[str, Any] = dict(raw_ctx)
             checked_ctx["environ"] = gate_env
             checked_ctx["state"] = disk_state
@@ -1837,6 +1843,43 @@ def _check_record_dedup_or_cooldown(
     return False, ""
 
 
+def _check_key_dedup_cooldown_in_memory(
+    state: dict[str, Any],
+    key: str,
+    last_step_index: int,
+    *,
+    now: float,
+    cooldown_sec: float,
+) -> tuple[bool, str]:
+    """Pure in-memory single-key dedup & cooldown check on an already schema-validated state dict.
+
+    Performs O(1) dictionary lookups with zero file I/O and zero full-table re-validation.
+    Callers MUST have already run validate_state_schema(state) and parse_record_key(key).
+    """
+    for table_name in ("compacted", "dedup"):
+        table = state.get(table_name)
+        if table is None:
+            if table_name == "compacted":
+                return True, "state_corrupt"
+            continue
+        if not isinstance(table, dict):
+            return True, "state_corrupt"
+        rec = table.get(key)
+        if rec is None:
+            continue
+        blocked, reason = _check_record_dedup_or_cooldown(
+            rec,
+            last_step_index,
+            now=now,
+            cooldown_sec=cooldown_sec,
+            table_name=table_name,
+            key=None,
+        )
+        if blocked:
+            return True, reason
+    return False, ""
+
+
 def is_dedup_or_cooldown_blocked(
     state: dict[str, Any],
     app_dir: str,
@@ -1845,8 +1888,9 @@ def is_dedup_or_cooldown_blocked(
     *,
     now: float,
     cooldown_sec: float,
+    _skip_full_validation: bool = False,
 ) -> tuple[bool, str]:
-    """Validate full state schema via state.py's authoritative validator, then check dedup and cooldown."""
+    """Validate full state schema via state.py's authoritative validator (unless pre-validated), then check dedup and cooldown."""
     if (
         not isinstance(last_step_index, int)
         or isinstance(last_step_index, bool)
@@ -1854,29 +1898,20 @@ def is_dedup_or_cooldown_blocked(
     ):
         return True, "state_corrupt"
     key = state_mod.make_compacted_key(app_dir, cid)
-    try:
-        state_mod.parse_record_key(key)
-        state_mod.validate_state_schema(state, mutate_defaults=False)
-    except state_mod.StateCorruptError:
-        return True, "state_corrupt"
+    if not _skip_full_validation:
+        try:
+            state_mod.parse_record_key(key)
+            state_mod.validate_state_schema(state, mutate_defaults=False)
+        except state_mod.StateCorruptError:
+            return True, "state_corrupt"
 
-    for table_name in ("compacted", "dedup"):
-        table = state.get(table_name)
-        if table is None:
-            if table_name == "compacted":
-                return True, "state_corrupt"
-            continue
-        blocked, reason = _check_record_dedup_or_cooldown(
-            table.get(key),
-            last_step_index,
-            now=now,
-            cooldown_sec=cooldown_sec,
-            table_name=table_name,
-            key=key,
-        )
-        if blocked:
-            return True, reason
-    return False, ""
+    return _check_key_dedup_cooldown_in_memory(
+        state,
+        key,
+        last_step_index,
+        now=now,
+        cooldown_sec=cooldown_sec,
+    )
 
 
 def _safe_clock_now(clock_fn: Callable[[], float], fallback: float) -> float:
@@ -1931,12 +1966,17 @@ def final_send_gate(
       - Archive check & read-only SQLite query (attribution, CASCADE_RUN_STATUS_IDLE, workspace cwd);
       - Transcript analysis, baseline prefix SHA-256 continuity, compactability & token threshold;
       - Optional pre_prompt_recheck hook.
-    Stage 3 (LAST — immediately before stdin.write, zero slow I/O afterwards):
-      - Fresh live disk read of plugin enablement (enabled.is_plugin_enabled);
-      - Fresh clock sample `now = float(now_fn())` (never reused from before Stage 2);
-      - Using fresh `now`: SQLite freshness (>= 2s) & idle window, Stop-job TTL
-        (0 <= now - stopTs <= ttl), and fresh disk state.json reload checking channelHealth,
-        active inFlight (excluding only our own writer token), resetAt, and dedup & cooldown.
+    Stage 3 (LAST — strict 5-step order with Step 5 immediately in AcpClient._session_prompt_compact):
+      1. Final disk state.json reload + full validate_state_schema + channelHealth / resetAt /
+         non-self inFlight checks (all disk & O(N) schema validation finishes here);
+      2. Fresh live disk read of plugin enablement (enabled.is_plugin_enabled — LAST file I/O
+         before stdin.write);
+      3. Fresh clock sample `cur_now = float(now_fn())` (never reused from before Step 1/2);
+      4. Pure in-memory validation (ZERO file I/O, ZERO full-table re-validation) using Step 1's
+         already-validated state & Step 3's `cur_now`: SQLite freshness (>= 2s) & idle window,
+         Stop-job TTL (0 <= cur_now - stopTs <= ttl), and O(1) single-key dedup & cooldown;
+      5. Immediate `stdin.write` + `flush` in AcpClient._session_prompt_compact (zero I/O,
+         zero slow work, zero callbacks after Step 2).
     """
     if not isinstance(job, dict):
         return GateResult(ok=False, status="skipped", reason="invalid_job")
@@ -2549,13 +2589,230 @@ def final_send_gate(
             )
 
     # =========================================================================
-    # STAGE 3: LAST — immediately before stdin.write (zero slow I/O afterwards!)
-    #   3a. Re-read plugin enablement live from disk config.json
-    #   3b. Sample fresh timestamp `cur_now = float(now_fn())`
-    #   3c. Check SQLite freshness & idle window with fresh `cur_now`
-    #   3d. Check Stop-job TTL with fresh `cur_now`
-    #   3e. Re-validate strict state schema + dedup & cooldown with fresh `cur_now`
+    # STAGE 3: Strict 5-step ordering immediately before stdin.write
+    #   Step 1: Final disk state.json reload + full validate_state_schema +
+    #           channelHealth / non-self inFlight / resetAt checks (all disk I/O
+    #           and O(N) schema validation MUST finish here!)
+    #   Step 2: Live config.json read via enabled.is_plugin_enabled
+    #           (STRICTLY THE LAST FILE I/O BEFORE stdin.write!)
+    #   Step 3: Fresh clock sample `cur_now = float(now_fn())`
+    #   Step 4: Pure in-memory O(1) validation using Step 1 state & Step 3 cur_now:
+    #           SQLite freshness (>= 2s) & idle window, Stop-job TTL, and
+    #           single-key dedup & cooldown (ZERO file I/O, ZERO full-table re-validation!)
+    #   Step 5: Immediate stdin.write + flush in AcpClient._session_prompt_compact
     # =========================================================================
+
+    # Step 1: Reload disk state.json, run full schema validation, and check
+    # channelHealth / active inFlight (excluding only our own writer token) / resetAt.
+    try:
+        disk_state_s3 = state_mod.load_state(env)
+        state_mod.validate_state_schema(disk_state_s3, mutate_defaults=False)
+    except state_mod.StateCorruptError:
+        handle_state_corrupt(env)
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="state_corrupt",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    if isinstance(ctx_state, dict) and not reload_state_only:
+        try:
+            state_mod.validate_state_schema(ctx_state, mutate_defaults=False)
+        except state_mod.StateCorruptError:
+            handle_state_corrupt(env)
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="state_corrupt",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    s3_acp = disk_state_s3.get("channelHealth", {}).get("acp", {})
+    if not isinstance(s3_acp, dict) or not isinstance(s3_acp.get("disabled"), bool):
+        handle_state_corrupt(env)
+        return GateResult(
+            ok=False,
+            status="disabled",
+            reason="channel_health_corrupt",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    if s3_acp["disabled"] is True:
+        safe_s3_reason = sanitize_error_reason(s3_acp.get("reason") or "channel_disabled")
+        return GateResult(
+            ok=False,
+            status="disabled",
+            reason=safe_s3_reason or "channel_disabled",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    s3_inf = disk_state_s3.get("inFlight")
+    if s3_inf is not None:
+        if not _in_flight_matches_token(
+            s3_inf, writer_token, "prompt_sent", _ACTIVE_PROMPT_SENT_TOKENS
+        ):
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="in_flight_active",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    ok_rst_s3, eff_rst_s3 = _extract_effective_reset_at(disk_state_s3, channels_data, ch_entry)
+    if not ok_rst_s3:
+        ok_en_rst, en_reason_rst = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
+        if not ok_en_rst:
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason=f"disabled:{en_reason_rst}",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+        return GateResult(
+            ok=False,
+            status="pending_manual",
+            reason="invalid_reset_at",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    ok_ch_rst_s3, ch_rst_reason_s3 = _check_channel_entry_against_reset_at(ch_entry, eff_rst_s3)
+    if not ok_ch_rst_s3:
+        ok_en_rst, en_reason_rst = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
+        if not ok_en_rst:
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason=f"disabled:{en_reason_rst}",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+        return GateResult(
+            ok=False,
+            status="pending_manual",
+            reason=ch_rst_reason_s3,
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    record_key = state_mod.make_compacted_key(app_dir, cid)
+    try:
+        state_mod.parse_record_key(record_key)
+    except state_mod.StateCorruptError:
+        handle_state_corrupt(env)
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="state_corrupt",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    # Pre-read env thresholds (pure in-memory) before Step 2 so Step 4 is minimal arithmetic.
+    min_idle_stop = ctx.get("min_idle_sec") if mode == "stop_job" else None
+    idle_min_sec = (
+        float_env("AGC_IDLE_MIN_SEC", agc_env.DEFAULT_IDLE_MIN_SEC, env)
+        if mode == "idle_scan"
+        else 0.0
+    )
+    idle_max_sec = (
+        float_env("AGC_IDLE_MAX_SEC", agc_env.DEFAULT_IDLE_MAX_SEC, env)
+        if mode == "idle_scan"
+        else 0.0
+    )
+    job_ttl_sec = (
+        float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
+        if (require_ttl and stop_ts_f is not None)
+        else 0.0
+    )
+    cooldown_sec = float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
+
+    # Step 2: Re-read plugin enablement live from disk config.json (LAST file I/O before stdin.write!)
     ok_en, en_reason = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
     if not ok_en:
         return GateResult(
@@ -2574,6 +2831,7 @@ def final_send_gate(
             baseline_prefix_sha256=prefix_sha_norm,
         )
 
+    # Step 3: Sample fresh timestamp `cur_now` strictly AFTER all disk I/O & enabled check.
     try:
         cur_now = float(now_fn())
     except Exception:
@@ -2607,6 +2865,7 @@ def final_send_gate(
             baseline_prefix_sha256=prefix_sha_norm,
         )
 
+    # Step 4: Pure in-memory validation (ZERO file I/O, ZERO full-table re-validation)
     fresh_idle = cur_now - row_last_modified_ts
     if fresh_idle < MIN_SQLITE_IDLE_SEC:
         return GateResult(
@@ -2626,8 +2885,7 @@ def final_send_gate(
         )
 
     if mode == "stop_job":
-        min_idle = ctx.get("min_idle_sec")
-        if min_idle is not None and fresh_idle < float(min_idle):
+        if min_idle_stop is not None and fresh_idle < float(min_idle_stop):
             return GateResult(
                 ok=False,
                 status="skipped",
@@ -2644,8 +2902,6 @@ def final_send_gate(
                 baseline_prefix_sha256=prefix_sha_norm,
             )
     elif mode == "idle_scan":
-        idle_min_sec = float_env("AGC_IDLE_MIN_SEC", agc_env.DEFAULT_IDLE_MIN_SEC, env)
-        idle_max_sec = float_env("AGC_IDLE_MAX_SEC", agc_env.DEFAULT_IDLE_MAX_SEC, env)
         if fresh_idle < idle_min_sec or (idle_max_sec > 0 and fresh_idle > idle_max_sec):
             return GateResult(
                 ok=False,
@@ -2680,7 +2936,6 @@ def final_send_gate(
                 baseline_file_size=baseline_file_size,
                 baseline_prefix_sha256=prefix_sha_norm,
             )
-        job_ttl_sec = float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
         if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or (cur_now - stop_ts_f) > job_ttl_sec:
             return GateResult(
                 ok=False,
@@ -2698,141 +2953,22 @@ def final_send_gate(
                 baseline_prefix_sha256=prefix_sha_norm,
             )
 
-    # Stage 3e: Reload disk state.json immediately before stdin.write to enforce
-    # channelHealth, active inFlight exclusion (only our own writer token), resetAt, and dedup/cooldown.
-    try:
-        disk_state_s3 = state_mod.load_state(env)
-    except state_mod.StateCorruptError:
-        handle_state_corrupt(env)
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason="state_corrupt",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            cwd=resolved_cwd,
-            tokens=analysis.tokens,
-            baseline_step_index=baseline_step_index,
-            baseline_file_size=baseline_file_size,
-            baseline_prefix_sha256=prefix_sha_norm,
-        )
-
-    s3_acp = disk_state_s3.get("channelHealth", {}).get("acp", {})
-    if not isinstance(s3_acp, dict) or not isinstance(s3_acp.get("disabled"), bool):
-        handle_state_corrupt(env)
-        return GateResult(
-            ok=False,
-            status="disabled",
-            reason="channel_health_corrupt",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            cwd=resolved_cwd,
-            tokens=analysis.tokens,
-            baseline_step_index=baseline_step_index,
-            baseline_file_size=baseline_file_size,
-            baseline_prefix_sha256=prefix_sha_norm,
-        )
-    if s3_acp["disabled"] is True:
-        safe_s3_reason = sanitize_error_reason(s3_acp.get("reason") or "channel_disabled")
-        return GateResult(
-            ok=False,
-            status="disabled",
-            reason=safe_s3_reason or "channel_disabled",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            cwd=resolved_cwd,
-            tokens=analysis.tokens,
-            baseline_step_index=baseline_step_index,
-            baseline_file_size=baseline_file_size,
-            baseline_prefix_sha256=prefix_sha_norm,
-        )
-
-    s3_inf = disk_state_s3.get("inFlight")
-    if s3_inf is not None:
-        if not _in_flight_matches_token(
-            s3_inf, writer_token, "prompt_sent", _ACTIVE_PROMPT_SENT_TOKENS
-        ):
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="in_flight_active",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                cwd=resolved_cwd,
-                tokens=analysis.tokens,
-                baseline_step_index=baseline_step_index,
-                baseline_file_size=baseline_file_size,
-                baseline_prefix_sha256=prefix_sha_norm,
-            )
-
-    ok_rst_s3, eff_rst_s3 = _extract_effective_reset_at(disk_state_s3, channels_data, ch_entry)
-    if not ok_rst_s3:
-        return GateResult(
-            ok=False,
-            status="pending_manual",
-            reason="invalid_reset_at",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            cwd=resolved_cwd,
-            tokens=analysis.tokens,
-            baseline_step_index=baseline_step_index,
-            baseline_file_size=baseline_file_size,
-            baseline_prefix_sha256=prefix_sha_norm,
-        )
-    ok_ch_rst_s3, ch_rst_reason_s3 = _check_channel_entry_against_reset_at(ch_entry, eff_rst_s3)
-    if not ok_ch_rst_s3:
-        return GateResult(
-            ok=False,
-            status="pending_manual",
-            reason=ch_rst_reason_s3,
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            cwd=resolved_cwd,
-            tokens=analysis.tokens,
-            baseline_step_index=baseline_step_index,
-            baseline_file_size=baseline_file_size,
-            baseline_prefix_sha256=prefix_sha_norm,
-        )
-
-    cooldown_sec = float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
-    blocked, block_reason = is_dedup_or_cooldown_blocked(
+    blocked, block_reason = _check_key_dedup_cooldown_in_memory(
         disk_state_s3,
-        app_dir,
-        cid,
+        record_key,
         baseline_step_index,
         now=cur_now,
         cooldown_sec=cooldown_sec,
     )
     if not blocked and isinstance(ctx_state, dict) and not reload_state_only:
-        blocked, block_reason = is_dedup_or_cooldown_blocked(
+        blocked, block_reason = _check_key_dedup_cooldown_in_memory(
             ctx_state,
-            app_dir,
-            cid,
+            record_key,
             baseline_step_index,
             now=cur_now,
             cooldown_sec=cooldown_sec,
         )
     if blocked:
-        if block_reason == "state_corrupt":
-            handle_state_corrupt(env)
         return GateResult(
             ok=False,
             status="skipped",

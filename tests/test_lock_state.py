@@ -1,0 +1,184 @@
+"""Tests for agc.compact.lock (msvcrt cross-process mutex) and agc.compact.state."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+import unittest
+
+from agc.compact import lock as lock_mod, state as state_mod
+from tests._helpers import IsolatedTestCase, REPO_ROOT
+
+
+class TestLockAndState(IsolatedTestCase):
+    def test_cross_process_lock_contention_and_crash_recovery(self) -> None:
+        lock_path = os.path.join(self.state_dir, "test.lock")
+        ready_file = os.path.join(self.temp_dir, "lock_ready.txt")
+
+        holder_code = (
+            "import os, sys, time\n"
+            f"sys.path.insert(0, {REPO_ROOT!r})\n"
+            "from agc.compact.lock import FileLock\n"
+            f"fl = FileLock({lock_path!r})\n"
+            "assert fl.acquire()\n"
+            f"with open({ready_file!r}, 'w', encoding='utf-8') as f: f.write('ready')\n"
+            "time.sleep(30)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", holder_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(self.test_env),
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not os.path.isfile(ready_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.isfile(ready_file), "Holder subprocess failed to acquire lock")
+
+            # Contention: parent MUST fail to acquire without raising
+            with lock_mod.FileLock(lock_path, environ=self.test_env) as fl_contend:
+                self.assertFalse(fl_contend.acquired)
+
+            # Abruptly kill holder (simulates crash without unlock)
+            proc.kill()
+            proc.wait(timeout=5.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # After holder crash, OS releases lock and parent can re-acquire cleanly
+        with lock_mod.FileLock(lock_path, environ=self.test_env) as fl_after:
+            self.assertTrue(fl_after.acquired)
+
+        # Idempotent release
+        fl_after.release()
+
+    def test_atomic_write_retry_and_exhaustion_cleanup(self) -> None:
+        target = os.path.join(self.state_dir, "retry.json")
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_replace(src: str, dst: str) -> None:
+            calls["n"] += 1
+            if calls["n"] < 4:
+                err = PermissionError(13, "sharing violation")
+                err.winerror = 32  # type: ignore[attr-defined]
+                raise err
+            os.replace(src, dst)
+
+        state_mod.atomic_write_json(
+            target,
+            {"ok": True},
+            environ=self.test_env,
+            max_retries=5,
+            retry_delay_sec=0.2,
+            sleep_fn=sleeps.append,
+            replace_fn=flaky_replace,
+        )
+        self.assertEqual(calls["n"], 4)
+        self.assertEqual(len(sleeps), 3)
+        self.assertTrue(os.path.isfile(target))
+
+        # Exhausted retries must raise and leave zero leftover .tmp files
+        def always_locked(src: str, dst: str) -> None:
+            err = PermissionError(13, "access denied")
+            err.winerror = 5  # type: ignore[attr-defined]
+            raise err
+
+        with self.assertRaises(PermissionError):
+            state_mod.atomic_write_json(
+                target,
+                {"ok": False},
+                environ=self.test_env,
+                max_retries=5,
+                retry_delay_sec=0.01,
+                sleep_fn=lambda _: None,
+                replace_fn=always_locked,
+            )
+        leftovers = [f for f in os.listdir(self.state_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_corrupt_state_raises_and_does_not_rebuild(self) -> None:
+        st_path = state_mod.state_file_path(self.test_env)
+        os.makedirs(os.path.dirname(st_path), exist_ok=True)
+        with open(st_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt json")
+
+        with self.assertRaises(state_mod.StateCorruptError):
+            state_mod.load_state(self.test_env)
+
+        # File must remain untouched (no silent rebuild)
+        with open(st_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{corrupt json")
+
+        # Wrong schema version also raises StateCorruptError
+        with open(st_path, "w", encoding="utf-8") as f:
+            f.write('{"version": 1, "compacted": {}, "inFlight": null, "channelHealth": {}}')
+        with self.assertRaises(state_mod.StateCorruptError):
+            state_mod.load_state(self.test_env)
+
+    def test_prune_preserves_inflight_unresolved_and_channel_health(self) -> None:
+        st = state_mod.default_state()
+        st["channelHealth"]["acp"] = {
+            "consecutiveErrors": 3,
+            "disabled": True,
+            "reason": "unresolved:antigravity-cli:cid-u1",
+        }
+        st["inFlight"] = {
+            "cid": "cid-inflight",
+            "appDir": "antigravity-cli",
+            "channel": "acp",
+            "baselineLastStepIndex": 10,
+            "baselineFileSize": 500,
+            "phase": "prompt_sent",
+            "startedAt": 1.0,
+        }
+        # Oldest entries are unresolved and inFlight — MUST survive pruning!
+        st["compacted"]["antigravity-cli:cid-u1"] = {
+            "lastStepIndex": 5,
+            "attemptedAt": 1.0,
+            "tokensBefore": 400000,
+            "channel": "acp",
+            "status": "unresolved",
+            "detail": "eof",
+        }
+        st["compacted"]["antigravity-cli:cid-inflight"] = {
+            "lastStepIndex": 10,
+            "attemptedAt": 2.0,
+            "tokensBefore": 400000,
+            "channel": "acp",
+            "status": "ok",
+            "detail": "prev",
+        }
+        for i in range(230):
+            st["compacted"][f"antigravity-cli:cid-{i:03d}"] = {
+                "lastStepIndex": i,
+                "attemptedAt": float(100 + i),
+                "tokensBefore": 200000,
+                "channel": "acp",
+                "status": "ok",
+                "detail": "ok",
+            }
+
+        state_mod.save_state(st, self.test_env)
+        loaded = state_mod.load_state(self.test_env)
+        self.assertEqual(len(loaded["compacted"]), state_mod.MAX_COMPACTED_ENTRIES)
+        self.assertIn("antigravity-cli:cid-u1", loaded["compacted"])
+        self.assertIn("antigravity-cli:cid-inflight", loaded["compacted"])
+        self.assertIn("antigravity-cli:cid-229", loaded["compacted"])
+        self.assertNotIn("antigravity-cli:cid-000", loaded["compacted"])
+        self.assertIsNotNone(loaded["inFlight"])
+        self.assertTrue(loaded["channelHealth"]["acp"]["disabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()

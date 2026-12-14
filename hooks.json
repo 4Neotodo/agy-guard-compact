@@ -1,0 +1,25 @@
+{
+  "agy-guard-compact-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_.*_(run_checks|apply_edits)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B hooks\\pre_tool.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "agy-guard-compact-compact": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -I -B hooks\\stop.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

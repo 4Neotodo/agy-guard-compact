@@ -1,0 +1,17 @@
+{
+  "name": "agy-guard-compact",
+  "displayName": "agy-guard-compact",
+  "version": "0.1.0",
+  "description": "Windows PreToolUse safety guardrail and gated ACP automatic compaction for Antigravity.",
+  "author": {
+    "name": "agy-guard-compact contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "windows",
+    "guardrail",
+    "compact",
+    "hooks",
+    "safety"
+  ]
+}

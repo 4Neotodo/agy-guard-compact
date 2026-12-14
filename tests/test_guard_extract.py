@@ -444,6 +444,101 @@ class TestGuardExtract(IsolatedTestCase):
         self.assertEqual(res_cli_file["decision"], "force_ask")
         self.assertIn("A-UNCHK", res_cli_file["reason"])
 
+        # Hierarchical cwd merge: CLI --cwd + relative item cwd must NOT discard parent --cwd
+        res_cli_nested = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": (
+                        f"node mcp-server.mjs --cli check --cwd \"{outside}\" "
+                        "--json '{\"commands\":[{\"cwd\":\"sub\",\"command\":\"ri -r -fo cache\"}]}'"
+                    )
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_cli_nested)
+        self.assertEqual(res_cli_nested["decision"], "deny")
+        self.assertIn("D-OUT", res_cli_nested["reason"])
+
+        # CLI --stdin -> A-UNCHK
+        res_cli_stdin = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": "Get-Content checks.json | node mcp-server.mjs --cli check --stdin"
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_cli_stdin)
+        self.assertEqual(res_cli_stdin["decision"], "force_ask")
+        self.assertIn("A-UNCHK", res_cli_stdin["reason"])
+
+        # CLI edit --from-file with --verify hitting D-SECRET -> strictest deny wins over A-UNCHK
+        res_edit_verify = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": "node mcp-server.mjs --cli edit --from-file tmp.json --verify 'gc .env'"
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_edit_verify)
+        self.assertEqual(res_edit_verify["decision"], "deny")
+        self.assertIn("D-SECRET", res_edit_verify["reason"])
+
+        # CLI edit --from-file without --verify -> A-UNCHK
+        res_edit_file = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": "node mcp-server.mjs --cli edit --from-file tmp.json"
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_edit_file)
+        self.assertEqual(res_edit_file["decision"], "force_ask")
+        self.assertIn("A-UNCHK", res_edit_file["reason"])
+
+        # Explicit --from-file / --stdin MUST NOT be masked by a benign --json flag
+        for masked_cmd in (
+            """node mcp-server.mjs --cli check --from-file bad.json --json '{"commands":["echo ok"]}'""",
+            """Get-Content checks.json | node mcp-server.mjs --cli check --stdin --json '{"commands":["echo ok"]}'""",
+        ):
+            res_masked = self._eval(
+                {
+                    "toolName": "run_command",
+                    "toolInput": {"CommandLine": masked_cmd},
+                    "cwd": self.workspace_dir,
+                    "workspacePaths": [self.workspace_dir],
+                }
+            )
+            self.assertIsNotNone(res_masked, masked_cmd)
+            self.assertEqual(res_masked["decision"], "force_ask", masked_cmd)
+            self.assertIn("A-UNCHK", res_masked["reason"], masked_cmd)
+
+        # If --json hits a stricter deny while --from-file is also present, deny wins
+        res_masked_deny = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": """node mcp-server.mjs --cli check --from-file bad.json --json '{"commands":["gc .env"]}'"""
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_masked_deny)
+        self.assertEqual(res_masked_deny["decision"], "deny")
+        self.assertIn("D-SECRET", res_masked_deny["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

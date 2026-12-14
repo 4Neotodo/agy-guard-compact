@@ -16,6 +16,10 @@ _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WILDCARD_RE = re.compile(r"[*?]")
 _POSIX_WSL_MNT_RE = re.compile(r"^/mnt/([A-Za-z])(?:/(.*))?$")
 _DOTDOT_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:$|[\\/])")
+_PS_FILESYSTEM_PROVIDER_RE = re.compile(
+    r"^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::", re.IGNORECASE
+)
+DRIVE_REMOTE = 4
 
 
 class TargetAssessment:
@@ -62,10 +66,60 @@ def _norm_if_abs_local(raw: str | None) -> str | None:
     return winpath.normalize(s)
 
 
-def _realpath_nearest_ancestor(path: str) -> str:
+def strip_ps_provider_prefix(p: str) -> str:
+    """Strip PowerShell FileSystem:: provider prefix (case-insensitive)."""
+    if not p or "::" not in p:
+        return p
+    return _PS_FILESYSTEM_PROVIDER_RE.sub("", p)
+
+
+def _drive_root_from_path(p: str) -> str | None:
+    """Extract 'X:\\' drive root from an absolute local drive path, or None."""
+    if not p:
+        return None
+    s = strip_ps_provider_prefix(p.strip()).replace("/", "\\")
+    if s.startswith("\\\\?\\") and len(s) >= 6 and s[4].isalpha() and s[5] == ":":
+        return s[4].upper() + ":\\"
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+        return s[0].upper() + ":\\"
+    return None
+
+
+def _get_drive_type(drive_root: str) -> int:
+    """Lazily query kernel32.GetDriveTypeW without touching files on the target drive."""
+    if os.name != "nt":
+        return 3
+    try:
+        import ctypes
+
+        get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        return int(get_drive_type(drive_root))
+    except Exception:
+        return 0
+
+
+def is_remote_drive(path: str, cache: dict[str, bool] | None = None) -> bool:
+    """Return True if path resides on a Windows mapped network drive (DRIVE_REMOTE == 4)."""
+    root = _drive_root_from_path(path)
+    if not root:
+        return False
+    if cache is not None and root in cache:
+        return cache[root]
+    is_rem = _get_drive_type(root) == DRIVE_REMOTE
+    if cache is not None:
+        cache[root] = is_rem
+    return is_rem
+
+
+def _realpath_nearest_ancestor(path: str, remote_cache: dict[str, bool] | None = None) -> str:
     """Resolve symlinks/junctions using the nearest existing ancestor (local paths only)."""
     norm = winpath.normalize(path)
-    if not norm or winpath.is_unc(norm) or winpath.is_device_path(norm):
+    if (
+        not norm
+        or winpath.is_unc(norm)
+        or winpath.is_device_path(norm)
+        or is_remote_drive(norm, remote_cache)
+    ):
         return norm
 
     tail_parts: list[str] = []
@@ -109,7 +163,11 @@ def _add_unique(lst: list[str], p: str | None) -> None:
     lst.append(p)
 
 
-def build_critical_paths(environ: dict[str, str], include_realpath: bool = False) -> CriticalPaths:
+def build_critical_paths(
+    environ: dict[str, str],
+    include_realpath: bool = False,
+    remote_cache: dict[str, bool] | None = None,
+) -> CriticalPaths:
     """Build critical path tables (pure string by default; zero filesystem I/O unless requested)."""
     ci = _env_ci(environ)
     sys_drive = ci.get("SYSTEMDRIVE", "C:").strip().rstrip("\\/")
@@ -132,8 +190,8 @@ def build_critical_paths(environ: dict[str, str], include_realpath: bool = False
         if hp:
             _add_unique(homes, hp)
             _add_unique(exact, hp)
-            if include_realpath:
-                rp = _realpath_nearest_ancestor(hp)
+            if include_realpath and not is_remote_drive(hp, remote_cache):
+                rp = _realpath_nearest_ancestor(hp, remote_cache)
                 if rp and rp != hp:
                     _add_unique(homes, rp)
                     _add_unique(exact, rp)
@@ -142,8 +200,8 @@ def build_critical_paths(environ: dict[str, str], include_realpath: bool = False
         ap = _norm_if_abs_local(ci.get(k))
         if ap:
             _add_unique(exact, ap)
-            if include_realpath:
-                rp = _realpath_nearest_ancestor(ap)
+            if include_realpath and not is_remote_drive(ap, remote_cache):
+                rp = _realpath_nearest_ancestor(ap, remote_cache)
                 if rp and rp != ap:
                     _add_unique(exact, rp)
 
@@ -171,8 +229,8 @@ def build_critical_paths(environ: dict[str, str], include_realpath: bool = False
     if primary_home:
         sr = winpath.normalize(ntpath.join(primary_home, ".gemini", "antigravity", "scratch"))
         _add_unique(scratch_roots, sr)
-        if include_realpath:
-            rsr = _realpath_nearest_ancestor(sr)
+        if include_realpath and not is_remote_drive(sr, remote_cache):
+            rsr = _realpath_nearest_ancestor(sr, remote_cache)
             if rsr and rsr != sr:
                 _add_unique(scratch_roots, rsr)
 
@@ -285,8 +343,9 @@ def compute_safe_roots(
                 candidates.append(p)
 
     safe_roots: list[str] = []
+    remote_cache: dict[str, bool] = {}
     for raw in candidates:
-        expanded = winpath.expand_vars(raw, environ).strip()
+        expanded = strip_ps_provider_prefix(winpath.expand_vars(raw, environ).strip())
         if (
             not expanded
             or winpath.has_unexpanded_vars(expanded)
@@ -298,6 +357,8 @@ def compute_safe_roots(
         if not _ABS_DRIVE_RE.match(expanded):
             continue
         norm = winpath.normalize(expanded)
+        if is_remote_drive(norm, remote_cache):
+            continue
         if _is_too_broad_or_critical_root(norm, crit):
             continue
         _add_unique(safe_roots, norm)
@@ -305,11 +366,17 @@ def compute_safe_roots(
     return safe_roots
 
 
-def _resolve_real_safe_roots(safe_roots: list[str], crit_real: CriticalPaths) -> list[str]:
+def _resolve_real_safe_roots(
+    safe_roots: list[str],
+    crit_real: CriticalPaths,
+    remote_cache: dict[str, bool] | None = None,
+) -> list[str]:
     """Resolve local safe roots via nearest existing ancestor for realpath comparison."""
     real_roots: list[str] = []
     for root in safe_roots:
-        real_norm = _realpath_nearest_ancestor(root)
+        if is_remote_drive(root, remote_cache):
+            continue
+        real_norm = _realpath_nearest_ancestor(root, remote_cache)
         if not _is_too_broad_or_critical_root(real_norm, crit_real):
             _add_unique(real_roots, real_norm)
     return real_roots
@@ -358,6 +425,7 @@ def _check_unfolded_dotdot_escape(
     raw_joined: str,
     real_safe_roots: list[str],
     crit_real: CriticalPaths,
+    remote_cache: dict[str, bool] | None = None,
 ) -> TargetAssessment | None:
     """Inspect intermediate segments before '..' to detect junction + '..' escapes."""
     s = raw_joined.replace("/", "\\")
@@ -370,7 +438,7 @@ def _check_unfolded_dotdot_escape(
     cur = drive + "\\"
     for part in parts:
         if part == "..":
-            real_cur = _realpath_nearest_ancestor(cur)
+            real_cur = _realpath_nearest_ancestor(cur, remote_cache)
             cur = winpath.normalize(ntpath.join(real_cur, ".."))
         else:
             cur = winpath.normalize(ntpath.join(cur, part))
@@ -409,6 +477,7 @@ def assess_delete_target(
     environ: dict[str, str],
     shell: str = "ps",
     quoted_single: bool = False,
+    quoted: bool = False,
 ) -> TargetAssessment:
     """Classify a recursive delete target into critical / outside / safe_root / unresolved / safe_inside."""
     crit = build_critical_paths(environ, include_realpath=False)
@@ -423,10 +492,20 @@ def assess_delete_target(
     if t in ("~", "~/", "~\\", "~/*", "~\\*"):
         return TargetAssessment("critical")
 
+    # Unquoted PowerShell expressions: (Get-Foo), @(Get-Foo), { ... }, $(...), splatting
+    if shell == "ps" and not quoted and not quoted_single:
+        if t.startswith(("(", "@(", "{")):
+            return TargetAssessment("unresolved")
+
     # Subexpressions, script blocks, splatting
     if "$(" in t or "`" in t:
         return TargetAssessment("unresolved")
     if t.startswith("@") and len(t) > 1 and (t[1].isalpha() or t[1] == "_"):
+        return TargetAssessment("unresolved")
+
+    # Normalize PowerShell FileSystem:: provider prefix
+    t = strip_ps_provider_prefix(t)
+    if not t:
         return TargetAssessment("unresolved")
 
     # Device paths -> unresolved
@@ -446,6 +525,7 @@ def assess_delete_target(
         expanded = t
     else:
         expanded = winpath.expand_vars(t, environ)
+    expanded = strip_ps_provider_prefix(expanded)
 
     # Unexpanded variables remain -> unresolved
     if not (quoted_single and shell in ("ps", "posix")) and winpath.has_unexpanded_vars(expanded):
@@ -489,33 +569,42 @@ def assess_delete_target(
     if is_critical_path(norm, crit):
         return TargetAssessment("critical", norm)
 
-    # 2. Pure-string safe root check BEFORE any filesystem access:
+    # 2. Mapped network drive check BEFORE any filesystem I/O (zero lexists/realpath on remote drives)
+    remote_cache: dict[str, bool] = {}
+    if is_remote_drive(norm, remote_cache):
+        return TargetAssessment("outside", norm)
+
+    # 3. Pure-string safe root check BEFORE any filesystem access:
     #    Guarantees zero I/O on UNC, mapped network drives, or any path outside safe roots.
     if not _is_within_any(norm, safe_roots):
         return TargetAssessment("outside", norm)
 
-    # 3. Safe root self or .git subtree check (logical path)
+    # 4. Safe root self or .git subtree check (logical path)
     if _is_safe_root_or_git(norm, safe_roots):
         return TargetAssessment("safe_root", norm)
 
-    # 4. Path is logically inside a local safe root -> resolve nearest existing ancestor to catch junctions
-    crit_real = build_critical_paths(environ, include_realpath=True)
-    real_safe_roots = _resolve_real_safe_roots(safe_roots, crit_real)
+    # 5. Path is logically inside a local safe root -> resolve nearest existing ancestor to catch junctions
+    crit_real = build_critical_paths(environ, include_realpath=True, remote_cache=remote_cache)
+    real_safe_roots = _resolve_real_safe_roots(safe_roots, crit_real, remote_cache=remote_cache)
 
     if had_dotdot:
-        dd_hit = _check_unfolded_dotdot_escape(raw_joined, real_safe_roots, crit_real)
+        dd_hit = _check_unfolded_dotdot_escape(
+            raw_joined, real_safe_roots, crit_real, remote_cache=remote_cache
+        )
         if dd_hit is not None:
             return dd_hit
 
-    real_norm = _realpath_nearest_ancestor(norm)
+    real_norm = _realpath_nearest_ancestor(norm, remote_cache=remote_cache)
     if is_critical_path(real_norm, crit_real):
         return TargetAssessment("critical", real_norm)
+    if is_remote_drive(real_norm, remote_cache):
+        return TargetAssessment("outside", real_norm)
     if not _is_within_any(real_norm, real_safe_roots):
         return TargetAssessment("outside", real_norm)
     if _is_safe_root_or_git(real_norm, real_safe_roots):
         return TargetAssessment("safe_root", real_norm)
 
-    # 5. Wildcard combined with '..' inside safe root -> conservative unresolved
+    # 6. Wildcard combined with '..' inside safe root -> conservative unresolved
     if had_wildcard and had_dotdot:
         return TargetAssessment("unresolved", real_norm)
 

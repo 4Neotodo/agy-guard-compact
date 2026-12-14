@@ -170,6 +170,27 @@ class TestGuardVcsSql(IsolatedTestCase):
             "docker ps -a",
             "docker volume ls",
             "docker system df",
+            "docker compose down -- -v",
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
+    def test_quoted_flags_dashdash_start_process_and_sql_comments(self) -> None:
+        self._assert_hit('git push "--force" origin topic', "force_ask", "A-PUSHF")
+        self._assert_hit("git push '-f' origin topic", "force_ask", "A-PUSHF")
+        self._assert_hit(
+            "Start-Process -FilePath git -ArgumentList 'push --force origin topic'",
+            "force_ask",
+            "A-PUSHF",
+        )
+        self._assert_hit("(git reset --hard)", "force_ask", "A-GITD")
+        self._assert_hit('docker compose down "-v"', "force_ask", "A-DOCK")
+        self._assert_hit("psql -c 'DROP /*comment*/ TABLE tmp'", "force_ask", "A-SQL")
+        self._assert_hit("psql -c 'DROP -- comment\nTABLE tmp'", "force_ask", "A-SQL")
+
+        for safe_cmd in (
+            "git push origin -- --force",
+            "psql -c 'SELECT /* DROP TABLE tmp */ 1'",
+            "psql -c 'SELECT 1 -- DROP TABLE tmp'",
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
 

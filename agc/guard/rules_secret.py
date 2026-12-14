@@ -157,10 +157,10 @@ _GREP_LONG_VALUE_FLAGS = frozenset(
     }
 )
 
-_PS_READALL_RE = re.compile(
-    r"(?i)\[\s*(?:System\s*\.\s*)?IO\s*\.\s*File\s*\]\s*::\s*ReadAll[A-Za-z]*\s*\(([^)]*)\)"
+_PS_READALL_HEAD_RE = re.compile(
+    r"^\[\s*(?:System\s*\.\s*)?IO\s*\.\s*File\s*\]\s*::\s*ReadAll[A-Za-z]*\s*\(",
+    re.IGNORECASE,
 )
-_PS_VAR_PATH_RE = re.compile(r"\$\{([^}]+)\}")
 _PS_NON_FILE_PREFIXES = (
     "env:",
     "variable:",
@@ -298,8 +298,70 @@ def _resolve_effective_base(
 
 def _expand_target_tokens(tok: lexer.Token, shell: str) -> list[str]:
     if shell == "ps":
-        return [t.value for t in lexer.split_ps_comma_items(tok) if t.value.strip()]
+        return [t.value for t in lexer.expand_ps_target_tokens(tok) if t.value.strip()]
     return [tok.value] if tok.value.strip() else []
+
+
+def _collect_ps_colon_or_list_targets(
+    tok: lexer.Token,
+    args: list[lexer.Token],
+    idx: int,
+    has_colon: bool,
+) -> tuple[list[str], int]:
+    """Collect PowerShell -Path targets for either colon-bound or space-separated forms."""
+    out: list[str] = []
+    if has_colon:
+        val_tok = lexer.split_ps_colon_value(tok)
+        if val_tok is not None:
+            out.extend(_expand_target_tokens(val_tok, "ps"))
+            if (not val_tok.quoted) and val_tok.raw.rstrip().endswith(",") and idx + 1 < len(args):
+                i = idx + 1
+                expect_next = True
+                while i < len(args) and expect_next:
+                    ct = args[i]
+                    if ct.raw.strip() == ",":
+                        i += 1
+                        continue
+                    out.extend(_expand_target_tokens(ct, "ps"))
+                    expect_next = (not ct.quoted) and ct.raw.rstrip().endswith(",")
+                    i += 1
+                    if not expect_next and i < len(args) and args[i].raw.strip() == ",":
+                        expect_next = True
+                        i += 1
+                return out, i
+            if idx + 1 < len(args) and args[idx + 1].raw.strip() == ",":
+                i = idx + 2
+                expect_next = True
+                while i < len(args) and expect_next:
+                    ct = args[i]
+                    if ct.raw.strip() == ",":
+                        i += 1
+                        continue
+                    out.extend(_expand_target_tokens(ct, "ps"))
+                    expect_next = (not ct.quoted) and ct.raw.rstrip().endswith(",")
+                    i += 1
+                    if not expect_next and i < len(args) and args[i].raw.strip() == ",":
+                        expect_next = True
+                        i += 1
+                return out, i
+        return out, idx + 1
+
+    if idx + 1 >= len(args):
+        return out, idx + 1
+    i = idx + 1
+    expect_next = True
+    while i < len(args) and expect_next:
+        ct = args[i]
+        if ct.raw.strip() == ",":
+            i += 1
+            continue
+        out.extend(_expand_target_tokens(ct, "ps"))
+        expect_next = (not ct.quoted) and ct.raw.rstrip().endswith(",")
+        i += 1
+        if not expect_next and i < len(args) and args[i].raw.strip() == ",":
+            expect_next = True
+            i += 1
+    return out, i
 
 
 def _any_target_secret(targets: list[str], base_cwd: str | None, environ: dict[str, str]) -> bool:
@@ -334,26 +396,9 @@ def _extract_direct_reader_targets(seg: lexer.CommandSegment) -> list[str]:
                 nl in ("p", "pa", "pat", "path", "lp", "pspath")
                 or (len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl)))
             ):
-                if sep:
-                    if val:
-                        targets.append(val)
-                    i += 1
-                elif i + 1 < len(args):
-                    i += 1
-                    expect_next = True
-                    while i < len(args) and expect_next:
-                        ct = args[i]
-                        if ct.raw.strip() == ",":
-                            i += 1
-                            continue
-                        targets.extend(_expand_target_tokens(ct, "ps"))
-                        expect_next = (not ct.quoted) and ct.raw.rstrip().endswith(",")
-                        i += 1
-                        if not expect_next and i < len(args) and args[i].raw.strip() == ",":
-                            expect_next = True
-                            i += 1
-                else:
-                    i += 1
+                more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                targets.extend(more)
+                i = next_i
                 continue
             if not sep and "=" not in v and (v in short_val_flags or vl in long_val_flags):
                 i += 2
@@ -474,26 +519,9 @@ def _extract_sls_targets(seg: lexer.CommandSegment) -> list[str]:
             if nl in ("p", "pa", "path", "lp", "pspath") or (
                 len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl))
             ):
-                if sep:
-                    if val:
-                        targets.append(val)
-                    i += 1
-                elif i + 1 < len(args):
-                    i += 1
-                    expect_next = True
-                    while i < len(args) and expect_next:
-                        ct = args[i]
-                        if ct.raw.strip() == ",":
-                            i += 1
-                            continue
-                        targets.extend(_expand_target_tokens(ct, "ps"))
-                        expect_next = (not ct.quoted) and ct.raw.rstrip().endswith(",")
-                        i += 1
-                        if not expect_next and i < len(args) and args[i].raw.strip() == ",":
-                            expect_next = True
-                            i += 1
-                else:
-                    i += 1
+                more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                targets.extend(more)
+                i = next_i
                 continue
             if not sep and nl in ("encoding", "context", "include", "exclude", "culture"):
                 i += 2
@@ -575,7 +603,7 @@ def _extract_certutil_targets(seg: lexer.CommandSegment) -> list[str]:
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and vl.startswith(("-", "/")):
+        if vl.startswith(("-", "/")):
             sw = vl[1:]
             if sw in ("dump", "encode", "encodehex"):
                 is_read_mode = True
@@ -604,15 +632,9 @@ def _extract_copy_to_con_targets(seg: lexer.CommandSegment) -> list[str]:
             if nl in ("p", "pa", "pat", "path", "lp", "pspath") or (
                 len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl))
             ):
-                if sep:
-                    if val:
-                        sources.append(val)
-                    i += 1
-                elif i + 1 < len(args):
-                    sources.extend(_expand_target_tokens(args[i + 1], "ps"))
-                    i += 2
-                else:
-                    i += 1
+                more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                sources.extend(more)
+                i = next_i
                 continue
             if len(nl) >= 2 and "destination".startswith(nl):
                 if sep:
@@ -643,26 +665,65 @@ def _extract_copy_to_con_targets(seg: lexer.CommandSegment) -> list[str]:
     return []
 
 
-def _strip_ps_backticks_for_scan(text: str) -> str:
-    # Remove non-escape backticks outside single quotes for [IO.File]::ReadAll* detection
-    out: list[str] = []
-    in_sq = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "'":
-            in_sq = not in_sq
-            out.append(ch)
-            i += 1
+def _check_ps_var_path(
+    inner: str,
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> bool:
+    s = inner.strip()
+    if not s:
+        return False
+    low = s.lower()
+    if any(low.startswith(pref) for pref in _PS_NON_FILE_PREFIXES):
+        return False
+    return is_secret_path(s, base_cwd, environ)
+
+
+def _match_ps_readall_at(
+    raw_text: str,
+    start: int,
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> tuple[bool, int]:
+    """Check if raw_text[start:] begins an unquoted [IO.File]::ReadAll*(...) reading a secret."""
+    n = len(raw_text)
+    head_chars: list[str] = []
+    j = start
+    limit = min(n, start + 128)
+    paren_pos = -1
+    while j < limit:
+        ch = raw_text[j]
+        if ch == "`" and j + 1 < n:
+            head_chars.append(raw_text[j + 1])
+            j += 2
             continue
-        if not in_sq and ch == "`" and i + 1 < n:
-            out.append(text[i + 1])
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+        head_chars.append(ch)
+        if ch == "(":
+            paren_pos = j
+            break
+        if ch in ("\n", "\r", ";", "'", '"'):
+            break
+        j += 1
+
+    if paren_pos == -1:
+        return False, start + 1
+    if not _PS_READALL_HEAD_RE.match("".join(head_chars)):
+        return False, start + 1
+
+    end_paren = lexer._find_matching_delim(raw_text, paren_pos, "(", ")", "ps")
+    if end_paren == -1:
+        return False, paren_pos + 1
+
+    arg_body = raw_text[paren_pos + 1 : end_paren]
+    for qm in _QUOTED_STR_CLEAN_RE.finditer(arg_body):
+        cand = (
+            qm.group(1)
+            if qm.group(1) is not None
+            else (qm.group(2) if qm.group(2) is not None else qm.group(3))
+        )
+        if cand and is_secret_path(cand, base_cwd, environ):
+            return True, end_paren + 1
+    return False, end_paren + 1
 
 
 def _check_ps_expression_readers(
@@ -670,28 +731,90 @@ def _check_ps_expression_readers(
     base_cwd: str | None,
     environ: dict[str, str],
 ) -> bool:
-    cleaned = _strip_ps_backticks_for_scan(raw_text)
+    """Scan PowerShell code for [IO.File]::ReadAll* and ${path} while skipping literals and comments."""
+    n = len(raw_text)
+    i = 0
+    in_sq = False
+    in_dq = False
 
-    # 1. [IO.File]::ReadAll* / [System.IO.File]::ReadAll*
-    for m in _PS_READALL_RE.finditer(cleaned):
-        arg_body = m.group(1)
-        for qm in _QUOTED_STR_CLEAN_RE.finditer(arg_body):
-            cand = qm.group(1) if qm.group(1) is not None else (
-                qm.group(2) if qm.group(2) is not None else qm.group(3)
-            )
-            if cand and is_secret_path(cand, base_cwd, environ):
+    while i < n:
+        ch = raw_text[i]
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and raw_text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+
+        if in_dq:
+            if ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and raw_text[i + 1] == "{":
+                end_b = raw_text.find("}", i + 2)
+                if end_b != -1:
+                    if _check_ps_var_path(raw_text[i + 2 : end_b], base_cwd, environ):
+                        return True
+                    i = end_b + 1
+                    continue
+            if ch == '"':
+                if i + 1 < n and raw_text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+
+        # Outside quotes: skip comments (# ... and <# ... #>)
+        if ch == "#" and (
+            i == 0
+            or raw_text[i - 1].isspace()
+            or raw_text[i - 1] in (";", "|", "&", "(", "{")
+        ):
+            nl = raw_text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == "<" and i + 1 < n and raw_text[i + 1] == "#":
+            end_c = raw_text.find("#>", i + 2)
+            if end_c == -1:
+                break
+            i = end_c + 2
+            continue
+
+        if ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+
+        # 1. [IO.File]::ReadAll* / [System.IO.File]::ReadAll*
+        if ch == "[":
+            hit, next_i = _match_ps_readall_at(raw_text, i, base_cwd, environ)
+            if hit:
                 return True
+            i = next_i
+            continue
 
-    # 2. PowerShell provider variable syntax: ${.env}, ${C:\proj\.env}, ${filesystem::C:\...}
-    for m in _PS_VAR_PATH_RE.finditer(cleaned):
-        inner = m.group(1).strip()
-        if not inner:
-            continue
-        low = inner.lower()
-        if any(low.startswith(pref) for pref in _PS_NON_FILE_PREFIXES):
-            continue
-        if is_secret_path(inner, base_cwd, environ):
-            return True
+        # 2. PowerShell provider variable syntax: ${.env}, ${C:\proj\.env}, ${filesystem::C:\...}
+        if ch == "$" and i + 1 < n and raw_text[i + 1] == "{":
+            end_b = raw_text.find("}", i + 2)
+            if end_b != -1:
+                if _check_ps_var_path(raw_text[i + 2 : end_b], base_cwd, environ):
+                    return True
+                i = end_b + 1
+                continue
+
+        i += 1
 
     return False
 

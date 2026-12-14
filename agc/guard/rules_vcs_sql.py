@@ -71,6 +71,7 @@ _DANGEROUS_SQL_RE = re.compile(
     r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE(?:\s+TABLE)?)\b",
     re.IGNORECASE,
 )
+_PURE_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9_-]+$")
 
 _DOCKER_GLOBAL_VAL_FLAGS = frozenset(
     {
@@ -158,11 +159,11 @@ def _eval_git_push(rest: list[lexer.Token]) -> tuple[str, str, str] | None:
         tok = rest[i]
         v = tok.value
         vl = v.lower()
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             i += 1
             continue
-        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+        if not positional_only and v.startswith("-") and len(v) > 1:
             if vl in ("--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete"):
                 best = _pick_stricter(best, _HIT_PUSHF)
                 i += 1
@@ -230,7 +231,7 @@ def _eval_git_push(rest: list[lexer.Token]) -> tuple[str, str, str] | None:
 def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, str, str] | None:
     if subcmd == "reset":
         for tok in rest:
-            if not tok.quoted and tok.value == "--":
+            if tok.value == "--":
                 break
             if tok.value.lower() == "--hard":
                 return _HIT_GITD
@@ -239,7 +240,7 @@ def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, st
     if subcmd == "clean":
         for tok in rest:
             v = tok.value
-            if not tok.quoted and v == "--":
+            if v == "--":
                 break
             if v.lower() == "--force":
                 return _HIT_GITD
@@ -257,7 +258,7 @@ def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, st
         while i < len(rest):
             tok = rest[i]
             v = tok.value
-            if not has_dashdash and not tok.quoted and v == "--":
+            if not has_dashdash and v == "--":
                 has_dashdash = True
                 i += 1
                 continue
@@ -265,7 +266,7 @@ def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, st
                 after_dashdash.append(v)
                 i += 1
                 continue
-            if not tok.quoted and v.startswith("-"):
+            if v.startswith("-"):
                 if v in ("-b", "-B", "--orphan"):
                     creates_branch = True
                     i += 2
@@ -294,11 +295,11 @@ def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, st
             tok = rest[i]
             v = tok.value
             vl = v.lower()
-            if not positional_only and not tok.quoted and v == "--":
+            if not positional_only and v == "--":
                 positional_only = True
                 i += 1
                 continue
-            if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+            if not positional_only and v.startswith("-") and len(v) > 1:
                 if vl == "--staged" or (not v.startswith("--") and "S" in v[1:]):
                     staged_only = True
                 if vl == "--worktree" or (not v.startswith("--") and "W" in v[1:]):
@@ -331,6 +332,105 @@ def _eval_git(args: list[lexer.Token]) -> tuple[str, str, str] | None:
     return None
 
 
+def _strip_sql_comments(sql: str) -> str:
+    """Strip SQL /*...*/ (including nested) and -- ... comments outside SQL string literals.
+
+    Replaces stripped comments with a single space so adjacent keywords remain token-separated.
+    Unwraps MySQL executable conditional comments (/*!...*/).
+    """
+    if "/*" not in sql and "--" not in sql:
+        return sql
+    out: list[str] = []
+    n = len(sql)
+    i = 0
+    in_sq = False
+    in_dq = False
+    mysql_exec_depth = 0
+
+    while i < n:
+        ch = sql[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+
+        # Block comment /* ... */ (with MySQL /*! ... */ unwrapping and nested /* */ support)
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                mysql_exec_depth += 1
+                out.append(" ")
+                i += 3
+                while i < n and sql[i].isdigit():
+                    i += 1
+                continue
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+
+        if mysql_exec_depth > 0 and ch == "*" and i + 1 < n and sql[i + 1] == "/":
+            mysql_exec_depth -= 1
+            out.append(" ")
+            i += 2
+            continue
+
+        # Line comment -- ... \n
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            out.append(" ")
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _has_dangerous_sql(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_DANGEROUS_SQL_RE.search(_strip_sql_comments(text)))
+
+
 def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
     # Check all argument values passed to a database execution CLI
     args = seg.tokens[1:]
@@ -338,25 +438,30 @@ def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
         v = tok.value
         if not v:
             continue
-        if not tok.quoted and v.startswith("-"):
+        if v.startswith("-"):
+            if _PURE_CLI_FLAG_RE.match(v):
+                continue
             if "=" in v:
                 _, _, rhs = v.partition("=")
-                if rhs and _DANGEROUS_SQL_RE.search(rhs):
+                if rhs and _has_dangerous_sql(rhs):
                     return _HIT_SQL
             if ":" in v:
                 _, _, rhs = v.partition(":")
-                if rhs and _DANGEROUS_SQL_RE.search(rhs):
+                if rhs and _has_dangerous_sql(rhs):
                     return _HIT_SQL
             # Compact short option with inline SQL payload: -e"DROP ...", -c"DROP ...", -Q"DROP ..."
             if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
-                if _DANGEROUS_SQL_RE.search(v[2:]):
+                if _has_dangerous_sql(v[2:]):
                     return _HIT_SQL
+            # SQL payload starting with a line comment (-- comment\nDROP TABLE ...)
+            if _has_dangerous_sql(v):
+                return _HIT_SQL
             continue
-        if _DANGEROUS_SQL_RE.search(v):
+        if _has_dangerous_sql(v):
             return _HIT_SQL
 
     # Also check piped stdin if previous segment emits SQL text directly into the DB CLI
-    if seg.has_pipe_in and seg.prev_raw and _DANGEROUS_SQL_RE.search(seg.prev_raw):
+    if seg.has_pipe_in and seg.prev_raw and _has_dangerous_sql(seg.prev_raw):
         return _HIT_SQL
     return None
 
@@ -365,8 +470,8 @@ def _has_compose_volumes_flag(down_args: list[lexer.Token]) -> bool:
     for tok in down_args:
         v = tok.value
         vl = v.lower()
-        if tok.quoted:
-            continue
+        if v == "--":
+            break
         if vl == "--volumes":
             return True
         if v.startswith("-") and not v.startswith("--") and "v" in v[1:]:
@@ -380,6 +485,9 @@ def _eval_docker_compose(rest: list[lexer.Token]) -> tuple[str, str, str] | None
         tok = rest[i]
         v = tok.value
         vl = v.lower()
+        if v == "--":
+            i += 1
+            break
         if v.startswith("-"):
             if "=" in v:
                 i += 1
@@ -401,6 +509,8 @@ def _eval_docker(args: list[lexer.Token]) -> tuple[str, str, str] | None:
         tok = args[i]
         v = tok.value
         vl = v.lower()
+        if v == "--":
+            return None
         if v.startswith("-"):
             if "=" in v:
                 i += 1
@@ -414,11 +524,15 @@ def _eval_docker(args: list[lexer.Token]) -> tuple[str, str, str] | None:
         rest = args[i + 1 :]
         if sub == "system":
             for rt in rest:
+                if rt.value == "--":
+                    return None
                 if not rt.value.startswith("-"):
                     return _HIT_DOCK if rt.value.lower() == "prune" else None
             return None
         if sub == "volume":
             for rt in rest:
+                if rt.value == "--":
+                    return None
                 if not rt.value.startswith("-"):
                     return _HIT_DOCK if rt.value.lower() in ("prune", "rm", "remove") else None
             return None

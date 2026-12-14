@@ -110,11 +110,13 @@ def _is_ps_recurse_flag(name: str, has_colon: bool, val: str) -> tuple[bool, boo
 
 
 def _is_ps_whatif_flag(name: str, has_colon: bool, val: str) -> tuple[bool, bool]:
-    """Return (matched, whatif_enabled)."""
+    """Return (matched, whatif_enabled). Only literal -WhatIf or -WhatIf:$true exempts."""
     if name == "wi" or (len(name) >= 2 and name.startswith("wh") and "whatif".startswith(name)):
-        if has_colon and val.lower() in ("$false", "false", "0"):
-            return True, False
-        return True, True
+        if not has_colon:
+            return True, True
+        if val.strip().lower() in ("$true", "true", "1"):
+            return True, True
+        return True, False
     return False, False
 
 
@@ -124,6 +126,28 @@ def _is_ps_path_flag(name: str) -> bool:
     if len(name) >= 2 and ("path".startswith(name) or "literalpath".startswith(name)):
         return True
     return False
+
+
+def _parse_cmd_style_delete_switches(raw_val: str) -> tuple[bool, bool]:
+    """Check if raw_val is cmd-style delete switch(es) like /s, /q, /f, /p, /a:h, /s/q.
+
+    Returns (is_cmd_switch, has_recurse_s).
+    """
+    if not raw_val.startswith("/") or len(raw_val) < 2:
+        return False, False
+    parts = [p for p in raw_val.split("/") if p]
+    if not parts:
+        return False, False
+    has_s = False
+    for part in parts:
+        pl = part.lower()
+        if pl == "s":
+            has_s = True
+        elif pl in ("q", "f", "p") or pl == "a" or pl.startswith("a:"):
+            continue
+        else:
+            return False, False
+    return True, has_s
 
 
 def _collect_ps_list_args(args: list[lexer.Token], start: int) -> tuple[list[lexer.Token], int]:
@@ -136,7 +160,7 @@ def _collect_ps_list_args(args: list[lexer.Token], start: int) -> tuple[list[lex
         if tok.raw.strip() == ",":
             i += 1
             continue
-        for sub in lexer.split_ps_comma_items(tok):
+        for sub in lexer.expand_ps_target_tokens(tok):
             collected.append(sub)
         if (not tok.quoted) and tok.raw.rstrip().endswith(","):
             expect_next = True
@@ -158,6 +182,8 @@ def _eval_ps_delete(
     safe_roots: list[str],
     environ: dict[str, str],
 ) -> tuple[str, str, str] | None:
+    cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
+    is_cmd_alias = cmd in ("rmdir", "rd", "del", "erase")
     args = seg.tokens[1:]
     is_recurse = False
     is_whatif = False
@@ -174,6 +200,19 @@ def _eval_ps_delete(
         if not positional_only and not tok.quoted and tok.raw.strip() == ",":
             i += 1
             continue
+        if (
+            is_cmd_alias
+            and not positional_only
+            and not tok.quoted
+            and tok.value.startswith("/")
+            and len(tok.value) >= 2
+        ):
+            is_sw, has_s = _parse_cmd_style_delete_switches(tok.value)
+            if is_sw:
+                if has_s:
+                    is_recurse = True
+                i += 1
+                continue
         if not positional_only and not tok.quoted and tok.value.startswith("-") and len(tok.value) > 1:
             if tok.value.startswith("--"):
                 if tok.value.lower() == "--recursive":
@@ -199,8 +238,19 @@ def _eval_ps_delete(
 
             if _is_ps_path_flag(name_l):
                 if has_colon:
-                    if val:
-                        targets.append(lexer.Token(val, val, False, ""))
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is not None:
+                        targets.extend(lexer.expand_ps_target_tokens(val_tok))
+                        if (not val_tok.quoted) and val_tok.raw.rstrip().endswith(",") and i + 1 < len(args):
+                            more, next_i = _collect_ps_list_args(args, i + 1)
+                            targets.extend(more)
+                            i = next_i
+                            continue
+                        if i + 1 < len(args) and args[i + 1].raw.strip() == ",":
+                            more, next_i = _collect_ps_list_args(args, i + 2)
+                            targets.extend(more)
+                            i = next_i
+                            continue
                     i += 1
                 else:
                     if i + 1 < len(args):
@@ -251,6 +301,7 @@ def _eval_ps_delete(
             environ=environ,
             shell="ps",
             quoted_single=(tgt.quote_char == "'"),
+            quoted=tgt.quoted,
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
     return best
@@ -269,7 +320,7 @@ def _eval_cmd_delete(
 
     for tok in args:
         v = tok.value
-        if not tok.quoted and v.startswith("/"):
+        if v.startswith("/"):
             if v.lower() == "/s":
                 is_recurse = True
             continue
@@ -312,10 +363,10 @@ def _eval_posix_rm(
 
     for tok in args:
         v = tok.value
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             continue
-        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+        if not positional_only and v.startswith("-") and len(v) > 1:
             if v == "--recursive":
                 is_recurse = True
             elif not v.startswith("--") and ("r" in v[1:] or "R" in v[1:]):
@@ -360,7 +411,7 @@ def _eval_robocopy(
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and (vl.startswith("/") or vl.startswith("-")):
+        if vl.startswith("/") or vl.startswith("-"):
             sw = vl[1:]
             if sw in ("mir", "purge"):
                 has_destructive_flag = True

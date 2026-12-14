@@ -431,6 +431,107 @@ class TestGuardDelete(IsolatedTestCase):
             self.assertEqual(m_rp.call_count, 0)
             self.assertEqual(m_id.call_count, 0)
 
+    def test_workspace_on_mapped_network_drive_excluded_and_zero_io(self) -> None:
+        import ctypes
+        from agc.guard import paths
+
+        orig_get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+
+        def fake_get_drive_type(root_path: str) -> int:
+            if isinstance(root_path, str) and root_path.upper().startswith("Z:"):
+                return 4  # DRIVE_REMOTE
+            return orig_get_drive_type(root_path)
+
+        z_io: list[tuple[str, str]] = []
+        orig_lexists = os.path.lexists
+        orig_realpath = os.path.realpath
+
+        def spy_lexists(p):
+            sp = os.fspath(p)
+            if isinstance(sp, str) and sp.upper().startswith("Z:"):
+                z_io.append(("lexists", sp))
+            return orig_lexists(p)
+
+        def spy_realpath(p, *args, **kwargs):
+            sp = os.fspath(p)
+            if isinstance(sp, str) and sp.upper().startswith("Z:"):
+                z_io.append(("realpath", sp))
+            return orig_realpath(p, *args, **kwargs)
+
+        mapped_ws = r"Z:\shared\repo"
+        with (
+            mock.patch.object(ctypes.windll.kernel32, "GetDriveTypeW", side_effect=fake_get_drive_type),
+            mock.patch("os.path.lexists", side_effect=spy_lexists),
+            mock.patch("os.path.realpath", side_effect=spy_realpath),
+        ):
+            roots = paths.compute_safe_roots([mapped_ws], mapped_ws, self.test_env)
+            self.assertEqual([r for r in roots if r.upper().startswith("Z:")], [])
+
+            # Both absolute and relative delete inside mapped workspace -> D-OUT with zero Z: I/O
+            self._assert_hit(
+                self._run(
+                    r"Remove-Item -r -fo Z:\shared\repo\sub",
+                    event_cwd=mapped_ws,
+                    workspace_paths=[mapped_ws],
+                ),
+                "deny",
+                "D-OUT",
+            )
+            self._assert_hit(
+                self._run(
+                    r"Remove-Item -r -fo .\sub",
+                    event_cwd=mapped_ws,
+                    workspace_paths=[mapped_ws],
+                ),
+                "deny",
+                "D-OUT",
+            )
+            self._assert_hit(
+                self._run(
+                    r"Remove-Item -r -fo Z:\\",
+                    event_cwd=mapped_ws,
+                    workspace_paths=[mapped_ws],
+                ),
+                "deny",
+                "D-CRIT",
+            )
+            self.assertEqual(z_io, [], f"Expected zero I/O on mapped drive Z:, got {z_io!r}")
+
+    def test_ps_provider_wrapping_colon_whatif_wd_and_cmd_style_delete(self) -> None:
+        outside = os.path.join(self.test_root, "outside_r1")
+        for cmd in (
+            f"ri -r -fo FileSystem::{outside}",
+            f"ri -r -fo Microsoft.PowerShell.Core\\FileSystem::{outside}",
+            f"ri -r -fo ('{outside}')",
+            f'ri -r -fo @("{outside}")',
+            f"Remove-Item -Pa:'.\\dist','{outside}' -R -Fo",
+            f"Remove-Item -r -fo '{outside}' -WhatIf:$flag",
+            f"pwsh -c '(ri -r -fo \"{outside}\")'",
+            f"pwsh -WorkingDirectory '{outside}' -Command 'ri -r -fo .\\bin'",
+            f"rmdir /s /q '{outside}'",
+            f"rd /s /q '{outside}'",
+            f"del /s /q '{outside}'",
+            """bash -c 'rm "-rf" /outside'""",
+        ):
+            self._assert_hit(self._run(cmd), "deny", "D-OUT", cmd)
+
+        for cmd in (
+            "ri -r -fo (Get-Foo)",
+            "ri -r -fo @(Get-Foo)",
+            "rd /s /q $dynamicTarget",
+            "del /s /q $dynamicTarget",
+            f'cd "{outside}"; cmd /c "rd /s /q sub"',
+        ):
+            self._assert_hit(self._run(cmd), "force_ask", "A-UNRES", cmd)
+
+        for safe_cmd in (
+            f"Remove-Item -r -fo '{outside}' -WhatIf",
+            f"Remove-Item -r -fo '{outside}' -WhatIf:$true",
+            r"rd /s /q .\dist",
+            "bash -c 'rm -- -rf'",
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

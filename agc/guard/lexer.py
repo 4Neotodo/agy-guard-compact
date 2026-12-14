@@ -5,8 +5,6 @@ Hot-path safe: only imports base64, json, ntpath, re, and agc.common.winpath (no
 
 from __future__ import annotations
 
-import json
-import ntpath
 import re
 
 from agc.common import winpath
@@ -18,32 +16,20 @@ _PS_CD_CMDS = frozenset(
 )
 _CMD_CD_CMDS = frozenset({"cd", "chdir", "pushd", "popd"})
 _POSIX_CD_CMDS = frozenset({"cd", "pushd", "popd"})
-_CMD_DRIVE_SWITCH_RE = re.compile(r"^[A-Za-z]:$")
 
-_HIGH_RISK_DELETE_RE = re.compile(
-    r"(?i)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|rmtree|rmsync|rimraf|robocopy|"
-    r"unlink|unlinksync|rmdirsync|removedirs)\b"
-)
-_HIGH_RISK_OTHER_RE = re.compile(
-    r"(?i)(?:\b(?:format-volume|clear-disk|initialize-disk|diskpart|format|"
-    r"git|docker|psql|mysql|sqlite3|sqlcmd|duckdb|mongosh|clickhouse|invoke-sqlcmd|"
-    r"get-content|select-string|format-hex|certutil|findstr|copy-item|cat|type|"
-    r"drop\s+(?:database|schema|table)|truncate)\b|"
-    r"\.env\b|id_rsa|id_ed25519|id_ecdsa|oauth|credentials|readall)"
-)
+# Cold-path compiled regex caches (compiled lazily to keep hook cold start minimal)
+_CMD_DRIVE_SWITCH_RE: re.Pattern[str] | None = None
+_ABS_DRIVE_RE: re.Pattern[str] | None = None
+_PS_ASSIGN_PREFIX_RE: re.Pattern[str] | None = None
+_PS_PURE_VAR_RE: re.Pattern[str] | None = None
+_HIGH_RISK_DELETE_RE: re.Pattern[str] | None = None
+_HIGH_RISK_OTHER_RE: re.Pattern[str] | None = None
+_PY_DELETE_CALL_RE: re.Pattern[str] | None = None
+_PY_PATHLIB_DEL_RE: re.Pattern[str] | None = None
+_NODE_DELETE_CALL_RE: re.Pattern[str] | None = None
+_B64_CHARS_RE: re.Pattern[str] | None = None
+_CMD_MULTI_SWITCH_RE: re.Pattern[str] | None = None
 
-_PY_DELETE_CALL_RE = re.compile(
-    r"(?:shutil\s*\.\s*rmtree|\brmtree|os\s*\.\s*(?:remove|unlink|rmdir|removedirs))"
-    r"\s*\(",
-)
-_PY_PATHLIB_DEL_RE = re.compile(
-    r"(?:pathlib\s*\.\s*)?Path\s*\(([^)]*)\)\s*\.\s*(?:unlink|rmdir)\s*\("
-)
-_NODE_DELETE_CALL_RE = re.compile(
-    r"(?:(?:require\s*\([^)]*\)(?:\s*\.\s*promises)?|fs|fsPromises|promises)\s*\.\s*"
-    r"(?:rmSync|rm|rmdirSync|rmdir|unlinkSync|unlink)|"
-    r"\b(?:rmSync|rmdirSync|unlinkSync|rimrafSync|rimraf))\s*\("
-)
 _PS_START_PROCESS_FLAGS = frozenset(
     {
         "-filepath",
@@ -60,7 +46,7 @@ _PS_START_PROCESS_FLAGS = frozenset(
         "-nonewwindow",
         "-passthru",
         "-loaduserprofile",
-        "-useNewEnvironment".lower(),
+        "-usenewenvironment",
         "-redirectstandarderror",
         "-redirectstandardinput",
         "-redirectstandardoutput",
@@ -68,7 +54,35 @@ _PS_START_PROCESS_FLAGS = frozenset(
         "-confirm",
     }
 )
-_B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
+
+
+def _get_ps_assign_re() -> re.Pattern[str]:
+    global _PS_ASSIGN_PREFIX_RE
+    if _PS_ASSIGN_PREFIX_RE is None:
+        assign_var = (
+            r"(?:\[\s*[A-Za-z0-9_.\[\],`]+\s*\]\s*)*"
+            r"\$(?:[A-Za-z0-9_:]+|\{[^}]+\})"
+            r"(?:\.[A-Za-z0-9_]+|\[[^\]]*\])*"
+        )
+        _PS_ASSIGN_PREFIX_RE = re.compile(
+            rf"^{assign_var}(?:\s*,\s*{assign_var})*\s*(?:\+|-|\*|/|%)?=(?!=)\s*"
+        )
+    return _PS_ASSIGN_PREFIX_RE
+
+
+def _get_ps_pure_var_re() -> re.Pattern[str]:
+    global _PS_PURE_VAR_RE
+    if _PS_PURE_VAR_RE is None:
+        _PS_PURE_VAR_RE = re.compile(r"^\$(?:[A-Za-z0-9_:]+|\{[^}]+\})$")
+    return _PS_PURE_VAR_RE
+
+
+def _is_abs_drive(p: str) -> bool:
+    return len(p) >= 3 and p[0].isalpha() and p[1] == ":" and p[2] in ("\\", "/")
+
+
+def _is_cmd_drive_switch(v: str) -> bool:
+    return len(v) == 2 and v[0].isalpha() and v[1] == ":"
 
 
 class Token:
@@ -245,7 +259,7 @@ def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str, she
 
 
 def _extract_ps_embedded_exprs(text: str) -> list[str]:
-    """Extract inner bodies of $(...), @(...), and unquoted {...} in PowerShell text."""
+    """Extract inner bodies of $(...), @(...), unquoted (...), and unquoted {...} in PowerShell text."""
     out: list[str] = []
     n = len(text)
     i = 0
@@ -292,7 +306,7 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
             in_dq = True
             i += 1
             continue
-        if ch == "#" and (i == 0 or text[i - 1].isspace()):
+        if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in (";", "|", "&", "(", "{")):
             nl = text.find("\n", i)
             if nl == -1:
                 break
@@ -312,6 +326,14 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
                     out.append(inner)
                 i = end + 1
                 continue
+        if ch == "(":
+            end = _find_matching_delim(text, i, "(", ")", "ps")
+            if end != -1:
+                inner = text[i + 1 : end].strip()
+                if inner:
+                    out.append(inner)
+                i = end + 1
+                continue
         if ch == "{" and (i == 0 or text[i - 1] != "$"):
             end = _find_matching_delim(text, i, "{", "}", "ps")
             if end != -1:
@@ -322,6 +344,37 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
                 continue
         i += 1
     return out
+
+
+def _strip_ps_outer_parens(text: str) -> str:
+    """Strip balanced outer (...) wrappers around a whole PowerShell expression."""
+    s = text.strip()
+    while (
+        s.startswith("(")
+        and s.endswith(")")
+        and _find_matching_delim(s, 0, "(", ")", "ps") == len(s) - 1
+    ):
+        inner = s[1:-1].strip()
+        if not inner:
+            break
+        s = inner
+    return s
+
+
+def _strip_ps_assignment_prefix(text: str) -> str:
+    """Strip PowerShell assignment LHS ($v = ..., [type]$v += ..., $a, $b = ...) to inspect RHS."""
+    s = text.strip()
+    if "=" not in s or not s.startswith(("$", "[")):
+        return s
+    assign_re = _get_ps_assign_re()
+    for _ in range(8):
+        if "=" not in s or not s.startswith(("$", "[")):
+            break
+        m = assign_re.match(s)
+        if not m:
+            break
+        s = s[m.end() :].strip()
+    return s
 
 
 def _extract_posix_embedded_exprs(text: str) -> list[str]:
@@ -535,6 +588,49 @@ def tokenize_ps(segment: str) -> tuple[list[Token], list[str]]:
                 redirs_in.extend(cmd_redirs)
             break
 
+        # Leading call (&) or dot-source (.) operator, even when spaceless (&'gc', &"rm", &gc, .'gc')
+        at_cmd_pos = (not tokens) or all((not t.quoted) and t.value in ("&", ".") for t in tokens)
+        if at_cmd_pos:
+            if segment[i] == "&":
+                tokens.append(Token("&", "&", False, ""))
+                i += 1
+                continue
+            if (
+                segment[i] == "."
+                and i + 1 < n
+                and segment[i + 1] in (" ", "\t", "'", '"', "(", "{", "$", "&")
+            ):
+                tokens.append(Token(".", ".", False, ""))
+                i += 1
+                continue
+
+        # Output redirection: >, >>, 2>, 2>>, 2>&1, *>&1, etc.
+        if (
+            segment[i] == ">"
+            or (
+                segment[i] in ("1", "2", "3", "4", "5", "6", "*")
+                and i + 1 < n
+                and segment[i + 1] == ">"
+            )
+        ):
+            if segment[i] != ">":
+                i += 1
+            if i < n and segment[i] == ">":
+                i += 1
+            if i < n and segment[i] == ">":
+                i += 1
+            if i < n and segment[i] == "&":
+                i += 1
+                while i < n and segment[i].isdigit():
+                    i += 1
+                continue
+            while i < n and segment[i] in (" ", "\t"):
+                i += 1
+            if i < n:
+                _, next_i, _, _ = _read_ps_token(segment, i)
+                i = next_i
+            continue
+
         # Redirection operator
         if segment[i] == "<":
             i += 1
@@ -595,7 +691,7 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
                     break
                 inner.append(ch)
                 i += 1
-        if i == n or s[i] in (" ", "\t"):
+        if i == n or s[i] in (" ", "\t", ">", "<"):
             return "".join(inner), i, True, qc
         # Quoted prefix followed directly by more chars (e.g. "a","b") -> parse as composite raw token
         i = q_start
@@ -635,7 +731,7 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
             i += 1
             continue
 
-        if paren_depth == 0 and brace_depth == 0 and ch in (" ", "\t"):
+        if paren_depth == 0 and brace_depth == 0 and ch in (" ", "\t", ">", "<"):
             break
         if ch == "`" and i + 1 < n:
             nxt = s[i + 1]
@@ -683,7 +779,7 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
 
 
 def split_ps_comma_items(tok: Token) -> list[Token]:
-    """Split a PowerShell token on unquoted commas (e.g. a,b or "a","b")."""
+    """Split a PowerShell token on top-level unquoted commas (preserving (...) and {...})."""
     if tok.quoted:
         return [tok]
     raw = tok.raw
@@ -694,6 +790,8 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
     cur: list[str] = []
     in_sq = False
     in_dq = False
+    paren_depth = 0
+    brace_depth = 0
     n = len(raw)
     i = 0
     while i < n:
@@ -716,6 +814,10 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
                 continue
             cur.append(ch)
             if ch == '"':
+                if i + 1 < n and raw[i + 1] == '"':
+                    cur.append('"')
+                    i += 2
+                    continue
                 in_dq = False
             i += 1
             continue
@@ -735,7 +837,27 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
             cur.append(ch)
             i += 1
             continue
-        if ch == ",":
+        if ch == "(":
+            paren_depth += 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "," and paren_depth == 0 and brace_depth == 0:
             parts.append("".join(cur))
             cur = []
             i += 1
@@ -752,6 +874,194 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
         val, _, quoted, qchar = _read_ps_token(ps, 0)
         result.append(Token(val, ps, quoted, qchar))
     return result
+
+
+def _split_ps_expr_items(body: str, split_semicolon: bool = False) -> list[str]:
+    """Split PS array/group inner body on top-level commas (and optionally ; / newlines)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    paren_depth = 0
+    brace_depth = 0
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if in_sq:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and body[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "`" and i + 1 < n:
+                cur.append(ch)
+                cur.append(body[i + 1])
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == '"':
+                if i + 1 < n and body[i + 1] == '"':
+                    cur.append('"')
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if ch == "`" and i + 1 < n:
+            cur.append(ch)
+            cur.append(body[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            cur.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and brace_depth == 0:
+            if ch == "," or (split_semicolon and ch in (";", "\n", "\r")):
+                s = "".join(cur).strip()
+                if s:
+                    parts.append(s)
+                cur = []
+                i += 1
+                continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unwrap_ps_expr_item(raw_item: str, depth: int = 0) -> list[Token]:
+    """Unwrap an item inside PowerShell expression mode ((...) or @(...)).
+
+    Returns literal/variable Tokens when statically resolvable; dynamic expressions
+    stay wrapped with leading '(' and quoted=False so downstream marks them unresolved.
+    """
+    s = raw_item.strip()
+    if not s:
+        return []
+    if depth > 4:
+        return [Token(f"({s})", s, False, "")]
+
+    # Quoted string literal covering the entire item
+    if s[0] in ("'", '"'):
+        val, end_i, quoted, qchar = _read_ps_token(s, 0)
+        if quoted and end_i == len(s):
+            return [Token(val, s, True, qchar)]
+
+    # Array subexpression @(...)
+    if (
+        s.startswith("@(")
+        and s.endswith(")")
+        and _find_matching_delim(s, 1, "(", ")", "ps") == len(s) - 1
+    ):
+        inner = s[2:-1].strip()
+        if not inner:
+            return []
+        pieces = _split_ps_expr_items(inner, split_semicolon=True)
+        out: list[Token] = []
+        for piece in pieces:
+            out.extend(_unwrap_ps_expr_item(piece, depth + 1))
+        return out
+
+    # Parenthesized grouping (...)
+    if (
+        s.startswith("(")
+        and s.endswith(")")
+        and _find_matching_delim(s, 0, "(", ")", "ps") == len(s) - 1
+    ):
+        inner = s[1:-1].strip()
+        if not inner:
+            return [Token(s, s, False, "")]
+        pieces = _split_ps_expr_items(inner, split_semicolon=False)
+        if len(pieces) > 1:
+            out = []
+            for piece in pieces:
+                out.extend(_unwrap_ps_expr_item(piece, depth + 1))
+            return out
+        return _unwrap_ps_expr_item(inner, depth + 1)
+
+    # Static string concatenation like 'C:\' + 'Outside'
+    if "+" in s:
+        collapsed = _collapse_static_ps_concat(s)
+        if collapsed != s:
+            return [Token(collapsed, s, True, "'")]
+
+    # Pure variable reference ($env:TEMP expands; $dir stays unresolved)
+    if s.startswith("$") and _get_ps_pure_var_re().match(s):
+        return [Token(s, s, False, "")]
+
+    # Dynamic PS expression (e.g. Get-Foo, Join-Path a b) -> unresolved marker
+    return [Token(f"({s})", s, False, "")]
+
+
+def expand_ps_target_tokens(tok: Token) -> list[Token]:
+    """Expand a PowerShell target argument token across commas, (...) groups, and @(...) arrays."""
+    out: list[Token] = []
+    for sub in split_ps_comma_items(tok):
+        if sub.quoted:
+            out.append(sub)
+            continue
+        raw = sub.raw.strip()
+        if (
+            raw.startswith("@(")
+            and raw.endswith(")")
+            and _find_matching_delim(raw, 1, "(", ")", "ps") == len(raw) - 1
+        ) or (
+            raw.startswith("(")
+            and raw.endswith(")")
+            and _find_matching_delim(raw, 0, "(", ")", "ps") == len(raw) - 1
+        ):
+            out.extend(_unwrap_ps_expr_item(raw, 0))
+        else:
+            out.append(sub)
+    return out
+
+
+def split_ps_colon_value(tok: Token) -> Token | None:
+    """Extract the raw argument Token after ':' in a colon-bound PS parameter (e.g. -Pa:'a','b')."""
+    raw = tok.raw
+    colon_idx = raw.find(":")
+    if colon_idx == -1:
+        return None
+    raw_val = raw[colon_idx + 1 :]
+    if not raw_val:
+        return None
+    val, _, quoted, qchar = _read_ps_token(raw_val, 0)
+    return Token(val, raw_val, quoted, qchar)
 
 
 def _split_cmd_raw_segments(text: str) -> list[tuple[str, bool]]:
@@ -816,11 +1126,9 @@ def _split_cmd_raw_segments(text: str) -> list[tuple[str, bool]]:
     return out
 
 
-_CMD_MULTI_SWITCH_RE = re.compile(r"^(?:/[A-Za-z0-9:+-]{1,12}){2,}$")
-
-
 def _split_cmd_compact_switches(tokens: list[Token]) -> list[Token]:
     """Expand spaceless cmd switches like rd/s/q or /s/q into separate tokens."""
+    global _CMD_MULTI_SWITCH_RE
     if not tokens:
         return tokens
     out: list[Token] = []
@@ -845,12 +1153,15 @@ def _split_cmd_compact_switches(tokens: list[Token]) -> list[Token]:
                     continue
             out.append(tok)
         else:
-            if v.startswith("/") and _CMD_MULTI_SWITCH_RE.match(v):
-                parts = [p for p in v.split("/") if p]
-                for sw in parts:
-                    s = "/" + sw
-                    out.append(Token(s, s, False, ""))
-                continue
+            if v.startswith("/") and v.count("/") >= 2:
+                if _CMD_MULTI_SWITCH_RE is None:
+                    _CMD_MULTI_SWITCH_RE = re.compile(r"^(?:/[A-Za-z0-9:+-]{1,12}){2,}$")
+                if _CMD_MULTI_SWITCH_RE.match(v):
+                    parts = [p for p in v.split("/") if p]
+                    for sw in parts:
+                        s = "/" + sw
+                        out.append(Token(s, s, False, ""))
+                    continue
             out.append(tok)
     return out
 
@@ -878,7 +1189,10 @@ def tokenize_cmd(segment: str) -> tuple[list[Token], list[str]]:
             i += 1
             continue
 
-        if s[i] == "<":
+        # Input redirection: < or 0< (or [0-9]<)
+        if s[i] == "<" or (s[i].isdigit() and i + 1 < n and s[i + 1] == "<"):
+            if s[i].isdigit():
+                i += 1
             i += 1
             while i < n and s[i] in (" ", "\t"):
                 i += 1
@@ -886,6 +1200,25 @@ def tokenize_cmd(segment: str) -> tuple[list[Token], list[str]]:
                 t_val, next_i, _ = _read_cmd_token(s, i)
                 if t_val:
                     redirs_in.append(t_val)
+                i = next_i
+            continue
+
+        # Output redirection: >, >>, [0-9]>, [0-9]>>, >&[0-9], [0-9]>&[0-9]
+        if s[i] == ">" or (s[i].isdigit() and i + 1 < n and s[i + 1] == ">"):
+            if s[i].isdigit():
+                i += 1
+            i += 1
+            if i < n and s[i] == ">":
+                i += 1
+            if i < n and s[i] == "&":
+                i += 1
+                while i < n and s[i].isdigit():
+                    i += 1
+                continue
+            while i < n and s[i] in (" ", "\t"):
+                i += 1
+            if i < n:
+                _, next_i, _ = _read_cmd_token(s, i)
                 i = next_i
             continue
 
@@ -914,10 +1247,10 @@ def _read_cmd_token(s: str, start: int) -> tuple[str, int, bool]:
                 break
             buf.append(ch)
             i += 1
-        if i == n or s[i] in (" ", "\t"):
+        if i == n or s[i] in (" ", "\t", "<", ">"):
             return "".join(buf), i, True
         # Continue reading unquoted suffix if attached
-        while i < n and s[i] not in (" ", "\t", "<"):
+        while i < n and s[i] not in (" ", "\t", "<", ">"):
             if s[i] == "^" and i + 1 < n:
                 buf.append(s[i + 1])
                 i += 2
@@ -940,7 +1273,7 @@ def _read_cmd_token(s: str, start: int) -> tuple[str, int, bool]:
             buf.append(ch)
             i += 1
             continue
-        if ch in (" ", "\t", "<"):
+        if ch in (" ", "\t", "<", ">"):
             break
         if ch == '"':
             # If we already accumulated a spaceless switch prefix like rd/s/q or /q, break before quote
@@ -1057,7 +1390,9 @@ def tokenize_posix(segment: str) -> tuple[list[Token], list[str]]:
         if i >= n:
             break
 
-        if segment[i] == "<":
+        if segment[i] == "<" or (segment[i].isdigit() and i + 1 < n and segment[i + 1] == "<"):
+            if segment[i].isdigit():
+                i += 1
             i += 1
             while i < n and segment[i] in (" ", "\t"):
                 i += 1
@@ -1065,6 +1400,24 @@ def tokenize_posix(segment: str) -> tuple[list[Token], list[str]]:
                 t_val, next_i, _, _ = _read_posix_token(segment, i)
                 if t_val:
                     redirs_in.append(t_val)
+                i = next_i
+            continue
+
+        if segment[i] == ">" or (segment[i].isdigit() and i + 1 < n and segment[i + 1] == ">"):
+            if segment[i].isdigit():
+                i += 1
+            i += 1
+            if i < n and segment[i] == ">":
+                i += 1
+            if i < n and segment[i] == "&":
+                i += 1
+                while i < n and (segment[i].isdigit() or segment[i] == "-"):
+                    i += 1
+                continue
+            while i < n and segment[i] in (" ", "\t"):
+                i += 1
+            if i < n:
+                _, next_i, _, _ = _read_posix_token(segment, i)
                 i = next_i
             continue
 
@@ -1106,7 +1459,7 @@ def _read_posix_token(s: str, start: int) -> tuple[str, int, bool, str]:
                     break
                 inner.append(ch)
                 i += 1
-        if i == n or s[i] in (" ", "\t"):
+        if i == n or s[i] in (" ", "\t", "<", ">"):
             return "".join(inner), i, True, qc
         i = q_start
 
@@ -1136,7 +1489,7 @@ def _read_posix_token(s: str, start: int) -> tuple[str, int, bool, str]:
             i += 1
             continue
 
-        if ch in (" ", "\t", "<"):
+        if ch in (" ", "\t", "<", ">"):
             break
         if ch == "\\" and i + 1 < n:
             if s[i + 1] != "\n":
@@ -1190,9 +1543,12 @@ def _is_ps_file_flag(raw_flag: str) -> bool:
 
 def _decode_ps_encoded_command(b64_text: str) -> str | None:
     """Decode PowerShell Base64 UTF-16LE encoded command; return None on any error."""
+    global _B64_CHARS_RE
     if not b64_text or not b64_text.strip():
         return None
     s = "".join(b64_text.split())
+    if _B64_CHARS_RE is None:
+        _B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
     if not s or not _B64_CHARS_RE.match(s):
         return None
     if len(s) % 4 == 1:
@@ -1308,6 +1664,16 @@ def _extract_first_str_literal(code: str, open_paren_pos: int, lang: str) -> tup
 
 
 def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> None:
+    global _PY_DELETE_CALL_RE, _PY_PATHLIB_DEL_RE
+    if _PY_DELETE_CALL_RE is None:
+        _PY_DELETE_CALL_RE = re.compile(
+            r"(?:shutil\s*\.\s*rmtree|\brmtree|os\s*\.\s*(?:remove|unlink|rmdir|removedirs))"
+            r"\s*\(",
+        )
+    if _PY_PATHLIB_DEL_RE is None:
+        _PY_PATHLIB_DEL_RE = re.compile(
+            r"(?:pathlib\s*\.\s*)?Path\s*\(([^)]*)\)\s*\.\s*(?:unlink|rmdir)\s*\("
+        )
     targets: list[str] = []
     unresolved = False
     found = False
@@ -1334,6 +1700,13 @@ def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, 
 
 
 def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> None:
+    global _NODE_DELETE_CALL_RE
+    if _NODE_DELETE_CALL_RE is None:
+        _NODE_DELETE_CALL_RE = re.compile(
+            r"(?:(?:require\s*\([^)]*\)(?:\s*\.\s*promises)?|fs|fsPromises|promises)\s*\.\s*"
+            r"(?:rmSync|rm|rmdirSync|rmdir|unlinkSync|unlink)|"
+            r"\b(?:rmSync|rmdirSync|unlinkSync|rimrafSync|rimraf))\s*\("
+        )
     targets: list[str] = []
     unresolved = False
     found = False
@@ -1351,27 +1724,86 @@ def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, pl
 
 
 def _record_depth_exceeded(text: str, plan: ExpandedPlan) -> None:
+    global _HIGH_RISK_DELETE_RE, _HIGH_RISK_OTHER_RE
+    if _HIGH_RISK_DELETE_RE is None:
+        _HIGH_RISK_DELETE_RE = re.compile(
+            r"(?i)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|rmtree|rmsync|rimraf|robocopy|"
+            r"unlink|unlinksync|rmdirsync|removedirs)\b"
+        )
+    if _HIGH_RISK_OTHER_RE is None:
+        _HIGH_RISK_OTHER_RE = re.compile(
+            r"(?i)(?:\b(?:format-volume|clear-disk|initialize-disk|diskpart|format|"
+            r"git|docker|psql|mysql|sqlite3|sqlcmd|duckdb|mongosh|clickhouse|invoke-sqlcmd|"
+            r"get-content|select-string|format-hex|certutil|findstr|copy-item|cat|type|"
+            r"drop\s+(?:database|schema|table)|truncate)\b|"
+            r"\.env\b|id_rsa|id_ed25519|id_ecdsa|oauth|credentials|readall)"
+        )
     if _HIGH_RISK_DELETE_RE.search(text):
         plan.depth_exceeded_delete = True
     elif _HIGH_RISK_OTHER_RE.search(text):
         plan.uncheckable_notes.append("nested command depth exceeded on high-risk payload")
 
 
-def _extract_cli_json_commands(raw_str: str) -> tuple[list[tuple[str, str | None]], bool]:
-    """Extract (cmd, cwd_override) pairs from an agy-fast CLI JSON argument."""
+def _is_abs_cwd(p: str) -> bool:
+    if not p:
+        return False
+    return _is_abs_drive(p) or winpath.is_unc(p)
+
+
+def _combine_cwd(parent_cwd: str | None, child_cwd: str | None) -> str | None:
+    """Resolve child_cwd relative to parent_cwd without discarding parent_cwd."""
+    if child_cwd is None:
+        return parent_cwd
+    c = child_cwd.strip()
+    if not c:
+        return parent_cwd
+    if (
+        _is_abs_cwd(c)
+        or winpath.has_unexpanded_vars(c)
+        or winpath.is_drive_relative(c)
+        or winpath.is_device_path(c)
+    ):
+        return c
+    if parent_cwd:
+        p = parent_cwd.strip()
+        if p:
+            if (
+                winpath.has_unexpanded_vars(p)
+                or winpath.is_drive_relative(p)
+                or winpath.is_device_path(p)
+            ):
+                return p
+            import ntpath
+
+            return ntpath.join(p, c)
+    return c
+
+
+def _extract_cli_json_commands(
+    raw_str: str,
+    *,
+    allow_raw_cmd: bool = True,
+) -> tuple[list[tuple[str, str | None]], str | None, bool]:
+    """Extract ((cmd, item_cwd) pairs, json_top_cwd, saw_uncheckable) from an agy-fast CLI arg."""
     s = raw_str.strip()
     if not s:
-        return [], False
+        return [], None, False
+    import json
+
     try:
         parsed = json.loads(s)
     except ValueError:
-        return [(s, None)], False
+        if allow_raw_cmd:
+            return [(s, None)], None, False
+        if winpath.has_unexpanded_vars(s):
+            return [], None, True
+        return [], None, True
 
     out: list[tuple[str, str | None]] = []
     if isinstance(parsed, str):
         if parsed.strip():
             out.append((parsed, None))
-        return out, False
+        return out, None, False
     if isinstance(parsed, list):
         for item in parsed:
             if isinstance(item, str) and item.strip():
@@ -1380,57 +1812,68 @@ def _extract_cli_json_commands(raw_str: str) -> tuple[list[tuple[str, str | None
                 c = item.get("command")
                 if isinstance(c, str) and c.strip():
                     cw = item.get("cwd") or item.get("Cwd")
-                    out.append((c, cw if isinstance(cw, str) and cw.strip() else None))
+                    out.append((c, cw.strip() if isinstance(cw, str) and cw.strip() else None))
                 elif c is not None and not isinstance(c, bool):
-                    return out, True
+                    return out, None, True
             elif item is not None and not isinstance(item, bool):
-                return out, True
-        return out, False
+                return out, None, True
+        return out, None, False
     if isinstance(parsed, dict):
         base_cwd = parsed.get("cwd") or parsed.get("Cwd")
-        base_cwd_s = base_cwd if isinstance(base_cwd, str) and base_cwd.strip() else None
+        base_cwd_s = base_cwd.strip() if isinstance(base_cwd, str) and base_cwd.strip() else None
+        saw_unchk = False
         if "commands" in parsed:
             cmds_val = parsed["commands"]
             if isinstance(cmds_val, str):
-                sub, unchk = _extract_cli_json_commands(cmds_val)
+                sub, sub_top, unchk = _extract_cli_json_commands(cmds_val, allow_raw_cmd=False)
                 for c, cw in sub:
-                    out.append((c, cw or base_cwd_s))
-                return out, unchk
-            if isinstance(cmds_val, list):
+                    out.append((c, _combine_cwd(sub_top, cw)))
+                if unchk:
+                    saw_unchk = True
+            elif isinstance(cmds_val, list):
                 for item in cmds_val:
                     if isinstance(item, str) and item.strip():
-                        out.append((item, base_cwd_s))
+                        out.append((item, None))
                     elif isinstance(item, dict):
                         c = item.get("command")
                         if isinstance(c, str) and c.strip():
                             cw = item.get("cwd") or item.get("Cwd")
-                            eff = cw if isinstance(cw, str) and cw.strip() else base_cwd_s
-                            out.append((c, eff))
+                            item_cw = cw.strip() if isinstance(cw, str) and cw.strip() else None
+                            out.append((c, item_cw))
                         elif c is not None and not isinstance(c, bool):
-                            return out, True
+                            saw_unchk = True
+                    elif item is not None and not isinstance(item, bool):
+                        saw_unchk = True
+            elif cmds_val is not None and not isinstance(cmds_val, bool):
+                saw_unchk = True
         if "verify" in parsed:
             v = parsed["verify"]
             if isinstance(v, str) and v.strip():
-                out.append((v, base_cwd_s))
+                out.append((v, None))
             elif isinstance(v, dict):
                 c = v.get("command")
                 if isinstance(c, str) and c.strip():
                     cw = v.get("cwd") or v.get("Cwd")
-                    eff = cw if isinstance(cw, str) and cw.strip() else base_cwd_s
-                    out.append((c, eff))
+                    item_cw = cw.strip() if isinstance(cw, str) and cw.strip() else None
+                    out.append((c, item_cw))
+                elif c is not None and not isinstance(c, bool):
+                    saw_unchk = True
+            elif v is not None and not isinstance(v, bool):
+                saw_unchk = True
         if "command" in parsed and isinstance(parsed["command"], str) and parsed["command"].strip():
-            out.append((parsed["command"], base_cwd_s))
-        return out, False
-    return [], True
+            out.append((parsed["command"], None))
+        return out, base_cwd_s, saw_unchk
+    return [], None, True
 
 
 def _try_expand_agy_fast_cli(
-    tokens: list[Token],
+    seg: CommandSegment,
     depth: int,
-    parent_cwd: str | None,
     plan: ExpandedPlan,
 ) -> bool:
-    """Detect and expand `node ...mcp-server.mjs --cli check|checks|run_checks|apply_edits ...`."""
+    """Detect and expand `node ...mcp-server.mjs --cli check|checks|run_checks|edit|apply_edits ...`."""
+    tokens = seg.tokens
+    parent_cwd = seg.cwd_override
     cli_idx = -1
     has_mcp_script = False
     for idx, tok in enumerate(tokens[1:], 1):
@@ -1444,14 +1887,21 @@ def _try_expand_agy_fast_cli(
         return False
 
     subcmd = tokens[cli_idx + 1].value.lower()
-    if subcmd not in ("check", "checks", "run_checks", "apply_edits"):
+    is_check = subcmd in ("check", "checks", "run_checks")
+    is_edit = subcmd in ("edit", "apply_edits")
+    if not (is_check or is_edit):
         return False
 
     rest = tokens[cli_idx + 2 :]
-    local_cwd: str | None = parent_cwd
+    cli_cwd: str | None = None
+    json_top_cwd: str | None = None
     extracted: list[tuple[str, str | None]] = []
+    saw_json = False
     saw_from_file = False
+    saw_stdin = False
+    saw_help = False
     saw_uncheckable = False
+    has_positionals = False
 
     i = 0
     positional_only = False
@@ -1463,61 +1913,144 @@ def _try_expand_agy_fast_cli(
             i += 1
             continue
         if not positional_only and tv.startswith("-"):
+            if tl in ("--help", "-h"):
+                saw_help = True
+                i += 1
+                continue
             if tl in ("--cwd", "-c") and i + 1 < len(rest):
-                local_cwd = rest[i + 1].value.strip() or local_cwd
+                val = rest[i + 1].value.strip()
+                if val:
+                    cli_cwd = val
                 i += 2
                 continue
             if tl.startswith("--cwd="):
-                local_cwd = tv.split("=", 1)[1].strip() or local_cwd
+                val = tv.split("=", 1)[1].strip()
+                if val:
+                    cli_cwd = val
                 i += 1
                 continue
-            if tl in ("--from-file", "--file") or tl.startswith("--from-file="):
+            if tl == "--stdin":
+                saw_stdin = True
+                i += 1
+                continue
+            if tl in ("--from-file", "--file") or tl.startswith(("--from-file=", "--file=")):
                 saw_from_file = True
                 i += 2 if "=" not in tl and i + 1 < len(rest) else 1
                 continue
-            if tl in ("--json", "--input", "--args", "--commands", "--command", "--cmd", "--verify"):
+            if tl == "--verify":
                 if i + 1 < len(rest):
-                    items, unchk = _extract_cli_json_commands(rest[i + 1].value)
+                    vval = rest[i + 1].value.strip()
+                    if vval:
+                        if vval.startswith("{"):
+                            items, _, unchk = _extract_cli_json_commands(vval, allow_raw_cmd=True)
+                            extracted.extend(items)
+                            if unchk:
+                                saw_uncheckable = True
+                        else:
+                            extracted.append((vval, None))
+                    i += 2
+                    continue
+            if tl.startswith("--verify="):
+                vval = tv.split("=", 1)[1].strip()
+                if vval:
+                    if vval.startswith("{"):
+                        items, _, unchk = _extract_cli_json_commands(vval, allow_raw_cmd=True)
+                        extracted.extend(items)
+                        if unchk:
+                            saw_uncheckable = True
+                    else:
+                        extracted.append((vval, None))
+                i += 1
+                continue
+            if tl in ("--json", "--input", "--args", "--commands", "--command", "--cmd"):
+                if i + 1 < len(rest):
+                    allow_raw = tl in ("--command", "--cmd")
+                    if tl in ("--json", "--input", "--args"):
+                        saw_json = True
+                    items, j_cwd, unchk = _extract_cli_json_commands(
+                        rest[i + 1].value, allow_raw_cmd=allow_raw
+                    )
+                    if j_cwd:
+                        json_top_cwd = j_cwd
                     extracted.extend(items)
                     if unchk:
                         saw_uncheckable = True
                     i += 2
                     continue
-            if any(tl.startswith(p) for p in ("--json=", "--input=", "--args=", "--commands=", "--command=", "--cmd=", "--verify=")):
+            if any(
+                tl.startswith(p)
+                for p in ("--json=", "--input=", "--args=", "--commands=", "--command=", "--cmd=")
+            ):
                 val = tv.split("=", 1)[1]
-                items, unchk = _extract_cli_json_commands(val)
+                allow_raw = tl.startswith(("--command=", "--cmd="))
+                if tl.startswith(("--json=", "--input=", "--args=")):
+                    saw_json = True
+                items, j_cwd, unchk = _extract_cli_json_commands(val, allow_raw_cmd=allow_raw)
+                if j_cwd:
+                    json_top_cwd = j_cwd
                 extracted.extend(items)
                 if unchk:
                     saw_uncheckable = True
                 i += 1
                 continue
-            if tl in ("--timeout", "--max-output", "--format"):
+            if tl in (
+                "--timeout",
+                "--max-output",
+                "--format",
+                "--max-chars",
+                "--output-mode",
+                "--concurrency",
+                "--verify-timeout",
+                "--max-verify-chars",
+            ):
                 i += 2 if i + 1 < len(rest) else 1
                 continue
-            # Boolean flag like --compact, --verbose, --fail-fast
+            # Boolean flag like --compact, --full, --best-effort, --dry-run, --diff, --verbose
             i += 1
             continue
 
-        if subcmd in ("check", "checks", "run_checks"):
-            items, unchk = _extract_cli_json_commands(tv)
+        if is_check:
+            has_positionals = True
+            items, j_cwd, unchk = _extract_cli_json_commands(tv, allow_raw_cmd=True)
+            if j_cwd:
+                json_top_cwd = j_cwd
             extracted.extend(items)
             if unchk:
                 saw_uncheckable = True
         i += 1
 
-    if saw_from_file and subcmd in ("check", "checks", "run_checks"):
-        plan.uncheckable_notes.append("agy-fast CLI check reads commands from external file")
+    if saw_help:
+        return True
+
+    if saw_from_file:
+        plan.uncheckable_notes.append("agy-fast CLI reads executable payload from external file")
+    if saw_stdin:
+        plan.uncheckable_notes.append("agy-fast CLI reads executable payload from stdin")
+    if (
+        (seg.has_pipe_in or bool(seg.redirs_in))
+        and not saw_json
+        and not saw_from_file
+        and not saw_stdin
+        and (is_edit or not has_positionals)
+    ):
+        plan.uncheckable_notes.append("agy-fast CLI reads executable payload from implicit stdin")
     if saw_uncheckable:
-        plan.uncheckable_notes.append("agy-fast CLI check contains uninspectable command entry")
+        plan.uncheckable_notes.append("agy-fast CLI contains uninspectable command entry")
+
+    # Priority matching mcp-server.mjs: CLI --cwd overrides JSON top-level cwd;
+    # relative top/item cwds resolve hierarchically against their parent cwd.
+    raw_top = cli_cwd if cli_cwd is not None else json_top_cwd
+    top_cwd = _combine_cwd(parent_cwd, raw_top)
 
     for cmd_text, item_cwd in extracted:
-        eff_cwd = item_cwd or local_cwd
+        eff_cwd = _combine_cwd(top_cwd, item_cwd)
+        child_after_cd = False if (eff_cwd and _is_abs_cwd(eff_cwd)) else seg.after_cd
         if depth >= MAX_NEST_DEPTH:
             _record_depth_exceeded(cmd_text, plan)
             continue
         # agy-fast commands may run under PowerShell or cmd -> expand under BOTH lexers
-        _expand_into(cmd_text, "ps", depth + 1, eff_cwd, plan)
-        _expand_into(cmd_text, "cmd", depth + 1, eff_cwd, plan)
+        _expand_into(cmd_text, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+        _expand_into(cmd_text, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
 
     return True
 
@@ -1606,6 +2139,17 @@ def _quote_for_shell(val: str, target_shell: str) -> str:
     return val
 
 
+def _match_ps_wd_flag(raw_flag: str) -> tuple[bool, str | None]:
+    """Match PowerShell -WorkingDirectory / -wd flag (optional :value)."""
+    if not raw_flag or raw_flag[0] not in ("-", "/"):
+        return False, None
+    name, sep, val = raw_flag[1:].partition(":")
+    nl = name.lower()
+    if nl == "wd" or (len(nl) >= 2 and nl.startswith("wo") and "workingdirectory".startswith(nl)):
+        return True, (val if sep else None)
+    return False, None
+
+
 def _expand_wrapper_segment(
     seg: CommandSegment,
     depth: int,
@@ -1636,7 +2180,9 @@ def _expand_wrapper_segment(
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner, plan)
                     else:
-                        _expand_into(inner, "cmd", depth + 1, seg.cwd_override, plan)
+                        _expand_into(
+                            inner, "cmd", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
+                        )
                 return
         return
 
@@ -1644,9 +2190,25 @@ def _expand_wrapper_segment(
     if cmd in ("powershell", "pwsh"):
         i = 0
         saw_file = False
+        wd_override: str | None = None
         while i < len(args):
             tv = args[i].value
             tl = tv.lower()
+            is_wd, inline_wd = _match_ps_wd_flag(tv)
+            if is_wd:
+                if inline_wd is not None:
+                    wd_override = inline_wd.strip() or wd_override
+                    i += 1
+                elif i + 1 < len(args):
+                    wd_override = args[i + 1].value.strip() or wd_override
+                    i += 2
+                else:
+                    i += 1
+                continue
+
+            eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
+            child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+
             if _is_ps_encoded_flag(tv):
                 if i + 1 >= len(args):
                     plan.uncheckable_notes.append("encoded PowerShell command missing payload")
@@ -1658,7 +2220,7 @@ def _expand_wrapper_segment(
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(decoded, plan)
                 else:
-                    _expand_into(decoded, "ps", depth + 1, seg.cwd_override, plan)
+                    _expand_into(decoded, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
             if _is_ps_command_flag(tv):
@@ -1666,13 +2228,18 @@ def _expand_wrapper_segment(
                 if not rem:
                     return
                 if len(rem) == 1 and rem[0].value == "-":
+                    plan.uncheckable_notes.append("PowerShell -Command reads executable script from stdin")
                     return
                 inner = rem[0].value if len(rem) == 1 else " ".join(t.raw for t in rem)
-                if inner.strip():
+                inner_s = inner.strip()
+                if inner_s:
+                    if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
+                        plan.uncheckable_notes.append("PowerShell -Command variable payload cannot be inspected")
+                        return
                     if depth >= MAX_NEST_DEPTH:
-                        _record_depth_exceeded(inner, plan)
+                        _record_depth_exceeded(inner_s, plan)
                     else:
-                        _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan)
+                        _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
             if _is_ps_file_flag(tv):
@@ -1681,9 +2248,9 @@ def _expand_wrapper_segment(
                 continue
 
             if tv.startswith(("-", "/")):
-                flag_name = tl[1:]
+                flag_name = tl[1:].partition(":")[0]
                 # Flags taking a value
-                if flag_name in (
+                if ":" not in tl and flag_name in (
                     "ep",
                     "ex",
                     "exe",
@@ -1695,8 +2262,6 @@ def _expand_wrapper_segment(
                     "if",
                     "outputformat",
                     "of",
-                    "workingdirectory",
-                    "wd",
                     "configurationname",
                     "configurationfile",
                     "settingsfile",
@@ -1714,12 +2279,19 @@ def _expand_wrapper_segment(
                 if len(rem) == 1 and rem[0].value.lower().endswith(".ps1"):
                     return
                 inner = rem[0].value if len(rem) == 1 else " ".join(t.raw for t in rem)
-                if inner.strip():
+                inner_s = inner.strip()
+                if inner_s:
+                    if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
+                        plan.uncheckable_notes.append("PowerShell variable payload cannot be inspected")
+                        return
                     if depth >= MAX_NEST_DEPTH:
-                        _record_depth_exceeded(inner, plan)
+                        _record_depth_exceeded(inner_s, plan)
                     else:
-                        _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan)
+                        _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             return
+
+        if not saw_file and (seg.has_pipe_in or bool(seg.redirs_in)):
+            plan.uncheckable_notes.append("PowerShell reads executable commands from piped stdin")
         return
 
     # 3. bash / sh / dash / zsh / git-bash / wsl
@@ -1736,20 +2308,31 @@ def _expand_wrapper_segment(
                         if depth >= MAX_NEST_DEPTH:
                             _record_depth_exceeded(inner, plan)
                         else:
-                            _expand_into(inner, "posix", depth + 1, seg.cwd_override, plan)
+                            _expand_into(
+                                inner, "posix", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
+                            )
                 return
             i += 1
         return
 
     if cmd == "wsl":
         i = 0
+        wd_override = None
         while i < len(args):
             tv = args[i].value
             tl = tv.lower()
             if tv == "--":
                 i += 1
                 break
-            if tl in ("-d", "--distribution", "-u", "--user", "--cd", "--shell-type"):
+            if tl == "--cd" and i + 1 < len(args):
+                wd_override = args[i + 1].value.strip() or wd_override
+                i += 2
+                continue
+            if tl.startswith("--cd="):
+                wd_override = tv.split("=", 1)[1].strip() or wd_override
+                i += 1
+                continue
+            if tl in ("-d", "--distribution", "-u", "--user", "--shell-type"):
                 i += 2
                 continue
             if tl in ("-e", "--exec"):
@@ -1762,32 +2345,42 @@ def _expand_wrapper_segment(
         rem = args[i:]
         if rem:
             inner = " ".join(t.raw for t in rem)
+            eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
+            child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                _expand_into(inner, "posix", depth + 1, seg.cwd_override, plan)
+                _expand_into(inner, "posix", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
     # 4. Invoke-Expression / iex (PowerShell)
     if cmd in ("invoke-expression", "iex") and seg.shell == "ps":
-        expr_parts: list[str] = []
+        expr_toks: list[Token] = []
         i = 0
         while i < len(args):
             tl = args[i].value.lower()
-            if tl in ("-command", "-c"):
+            if tl in ("-command", "-c") and not args[i].quoted:
                 i += 1
                 continue
             if args[i].value.startswith("-") and not args[i].quoted:
                 i += 1
                 continue
-            expr_parts.append(args[i].value)
+            expr_toks.append(args[i])
             i += 1
+        if not expr_toks:
+            if seg.has_pipe_in or seg.redirs_in:
+                plan.uncheckable_notes.append("Invoke-Expression piped payload cannot be statically inspected")
+            return
+        expr_parts = [t.value for t in expr_toks]
         inner = _collapse_static_ps_concat(" ".join(expr_parts).strip())
+        if len(expr_toks) == 1 and not expr_toks[0].quoted and inner.startswith("$") and _get_ps_pure_var_re().match(inner):
+            plan.uncheckable_notes.append("Invoke-Expression variable payload cannot be statically inspected")
+            return
         if inner:
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan)
+                _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
         return
 
     # 5. Start-Process / saps / start
@@ -1795,51 +2388,88 @@ def _expand_wrapper_segment(
         if seg.shell == "ps":
             fp = ""
             arg_vals: list[str] = []
+            wd_override = None
             i = 0
             while i < len(args):
-                tv = args[i].value
+                tok = args[i]
+                tv = tok.value
                 tl = tv.lower()
-                if not args[i].quoted and tl.startswith("-") and (
-                    tl == "-fp"
-                    or (len(tl) >= 3 and "-filepath".startswith(tl))
-                ):
-                    if i + 1 < len(args):
-                        fp = args[i + 1].value
-                        i += 2
-                        continue
-                if not args[i].quoted and tl.startswith("-") and (
-                    tl in ("-args", "-arg")
-                    or (len(tl) >= 4 and "-argumentlist".startswith(tl))
-                ):
-                    i += 1
-                    expect_next = False
-                    while i < len(args):
-                        cur_tok = args[i]
-                        if (
-                            not expect_next
-                            and not cur_tok.quoted
-                            and cur_tok.value.lower() in _PS_START_PROCESS_FLAGS
-                        ):
-                            break
-                        if cur_tok.raw.strip() == ",":
-                            expect_next = True
+                if not tok.quoted and tl.startswith("-"):
+                    name_part, colon_sep, _ = tl[1:].partition(":")
+                    flag_key = "-" + name_part
+                    if flag_key == "-fp" or (len(flag_key) >= 3 and "-filepath".startswith(flag_key)):
+                        if colon_sep:
+                            val_tok = split_ps_colon_value(tok)
+                            if val_tok is not None:
+                                expanded_fp = expand_ps_target_tokens(val_tok)
+                                if expanded_fp:
+                                    fp = expanded_fp[0].value
                             i += 1
                             continue
-                        expect_next = (not cur_tok.quoted) and cur_tok.raw.rstrip().endswith(",")
-                        for sub_t in split_ps_comma_items(cur_tok):
-                            arg_vals.append(sub_t.value)
-                        i += 1
-                    continue
-                if not args[i].quoted and tl.startswith("-"):
-                    if tl in ("-workingdirectory", "-wd", "-verb", "-windowstyle", "-credential"):
+                        if i + 1 < len(args):
+                            expanded_fp = expand_ps_target_tokens(args[i + 1])
+                            fp = expanded_fp[0].value if expanded_fp else args[i + 1].value
+                            i += 2
+                            continue
+                    if flag_key in ("-args", "-arg") or (
+                        len(flag_key) >= 4 and "-argumentlist".startswith(flag_key)
+                    ):
+                        if colon_sep:
+                            val_tok = split_ps_colon_value(tok)
+                            if val_tok is not None:
+                                for sub_t in expand_ps_target_tokens(val_tok):
+                                    arg_vals.append(sub_t.value)
+                            i += 1
+                            expect_next = val_tok is not None and (not val_tok.quoted) and val_tok.raw.rstrip().endswith(",")
+                            if not expect_next:
+                                continue
+                        else:
+                            i += 1
+                            expect_next = False
+                        while i < len(args):
+                            cur_tok = args[i]
+                            cur_flag = cur_tok.value.lower().partition(":")[0]
+                            if (
+                                not expect_next
+                                and not cur_tok.quoted
+                                and cur_flag in _PS_START_PROCESS_FLAGS
+                            ):
+                                break
+                            if cur_tok.raw.strip() == ",":
+                                expect_next = True
+                                i += 1
+                                continue
+                            expect_next = (not cur_tok.quoted) and cur_tok.raw.rstrip().endswith(",")
+                            for sub_t in expand_ps_target_tokens(cur_tok):
+                                arg_vals.append(sub_t.value)
+                            i += 1
+                        continue
+                    if flag_key == "-wd" or (
+                        len(flag_key) >= 3
+                        and flag_key.startswith("-wo")
+                        and "-workingdirectory".startswith(flag_key)
+                    ):
+                        if colon_sep:
+                            val_tok = split_ps_colon_value(tok)
+                            if val_tok is not None and val_tok.value.strip():
+                                wd_override = val_tok.value.strip()
+                            i += 1
+                        elif i + 1 < len(args):
+                            wd_override = args[i + 1].value.strip() or wd_override
+                            i += 2
+                        else:
+                            i += 1
+                        continue
+                    if not colon_sep and flag_key in ("-verb", "-windowstyle", "-credential"):
                         i += 2
                     else:
                         i += 1
                     continue
                 if not fp:
-                    fp = tv
+                    expanded_fp = expand_ps_target_tokens(tok)
+                    fp = expanded_fp[0].value if expanded_fp else tv
                 else:
-                    for sub_t in split_ps_comma_items(args[i]):
+                    for sub_t in expand_ps_target_tokens(tok):
                         arg_vals.append(sub_t.value)
                 i += 1
             if fp:
@@ -1849,20 +2479,35 @@ def _expand_wrapper_segment(
                     if fp_norm == "cmd"
                     else ("posix" if fp_norm in ("bash", "sh", "wsl") else "ps")
                 )
-                quoted_args = [_quote_for_shell(a, sub_sh) for a in arg_vals]
-                joined = _quote_for_shell(fp, sub_sh) + (
-                    " " + " ".join(quoted_args) if quoted_args else ""
-                )
+                # Win32 Start-Process passes a single ArgumentList string directly as the child
+                # command-line arguments (not as one quoted argv[1] token).
+                if len(arg_vals) == 1:
+                    joined = _quote_for_shell(fp, sub_sh) + (
+                        " " + arg_vals[0] if arg_vals[0].strip() else ""
+                    )
+                else:
+                    quoted_args = [_quote_for_shell(a, sub_sh) for a in arg_vals]
+                    joined = _quote_for_shell(fp, sub_sh) + (
+                        " " + " ".join(quoted_args) if quoted_args else ""
+                    )
+                eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
+                child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
-                    _expand_into(joined, sub_sh, depth + 1, seg.cwd_override, plan)
+                    _expand_into(joined, sub_sh, depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         else:
-            # cmd start [/B] [/WAIT] ["title"] exe args...
+            # cmd start [/B] [/WAIT] [/D path] ["title"] exe args...
             i = 0
             skipped_title = False
+            wd_override = None
             while i < len(args):
                 tv = args[i].value
+                tl = tv.lower()
+                if tl == "/d" and i + 1 < len(args):
+                    wd_override = args[i + 1].value.strip() or wd_override
+                    i += 2
+                    continue
                 if tv.startswith("/"):
                     i += 1
                     continue
@@ -1874,15 +2519,17 @@ def _expand_wrapper_segment(
             rem = args[i:]
             if rem:
                 joined = " ".join(t.raw for t in rem)
+                eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
+                child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
-                    _expand_into(joined, "cmd", depth + 1, seg.cwd_override, plan)
+                    _expand_into(joined, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
     # 6. node / bun / deno: agy-fast CLI check or inline -e / --eval
     if cmd in ("node", "bun", "deno"):
-        if _try_expand_agy_fast_cli(seg.tokens, depth, seg.cwd_override, plan):
+        if _try_expand_agy_fast_cli(seg, depth, plan):
             return
         i = 0
         while i < len(args):
@@ -1917,37 +2564,62 @@ def _expand_into(
     depth: int,
     cwd_override: str | None,
     plan: ExpandedPlan,
-) -> None:
+    after_cd: bool = False,
+) -> bool:
     if not text or not text.strip():
-        return
+        return after_cd
 
-    plan.raw_texts.append((text, shell, cwd_override))
+    work_text = _strip_ps_outer_parens(text) if shell == "ps" else text
+    plan.raw_texts.append((work_text, shell, cwd_override))
 
-    # Extract embedded subexpressions/script blocks
     if shell == "ps":
-        embedded = _extract_ps_embedded_exprs(text)
-        raw_segs = _split_ps_raw_segments(text)
+        raw_segs = _split_ps_raw_segments(work_text)
     elif shell == "cmd":
-        embedded = []
-        raw_segs = _split_cmd_raw_segments(text)
+        raw_segs = _split_cmd_raw_segments(work_text)
     else:
-        embedded = _extract_posix_embedded_exprs(text)
-        raw_segs = _split_posix_raw_segments(text)
+        raw_segs = _split_posix_raw_segments(work_text)
 
-    for sub_expr in embedded:
-        if depth >= MAX_NEST_DEPTH:
-            _record_depth_exceeded(sub_expr, plan)
-        else:
-            _expand_into(sub_expr, shell, depth + 1, cwd_override, plan)
-
-    cd_seen = False
+    cd_seen = after_cd
     prev_raw = ""
     for raw_seg, has_pipe_in in raw_segs:
+        # Extract embedded subexpressions/groupings/script blocks per segment so after_cd propagates accurately
         if shell == "ps":
-            toks, redirs_in = tokenize_ps(raw_seg)
+            embedded = _extract_ps_embedded_exprs(raw_seg)
+        elif shell == "posix":
+            embedded = _extract_posix_embedded_exprs(raw_seg)
+        else:
+            embedded = []
+
+        for sub_expr in embedded:
+            if depth >= MAX_NEST_DEPTH:
+                _record_depth_exceeded(sub_expr, plan)
+            else:
+                sub_cd = _expand_into(
+                    sub_expr, shell, depth + 1, cwd_override, plan, after_cd=cd_seen
+                )
+                # PowerShell (...) / $(...) / &{...} execute in the same process working directory
+                if shell == "ps" and sub_cd:
+                    cd_seen = True
+
+        if shell == "ps":
+            eff_seg = _strip_ps_assignment_prefix(raw_seg)
+            toks, redirs_in = tokenize_ps(eff_seg)
             # Strip leading PowerShell call (&) and dot-source (.) operators
+            had_call_op = False
             while toks and not toks[0].quoted and toks[0].value in ("&", "."):
+                had_call_op = True
                 toks = toks[1:]
+            # Unwrap static expression/concatenation command names after &/. like &('gc') or &('g'+'c')
+            if (
+                had_call_op
+                and toks
+                and not toks[0].quoted
+                and toks[0].raw.startswith("(")
+                and toks[0].raw.endswith(")")
+            ):
+                unwrapped_cmd = _unwrap_ps_expr_item(toks[0].raw, 0)
+                if len(unwrapped_cmd) == 1 and unwrapped_cmd[0].quoted:
+                    toks = [unwrapped_cmd[0]] + toks[1:]
         elif shell == "cmd":
             toks, redirs_in = tokenize_cmd(raw_seg)
         else:
@@ -1981,7 +2653,7 @@ def _expand_into(
             cname = normalize_cmd_name(toks[0].value)
             if shell == "ps" and cname in _PS_CD_CMDS:
                 cd_seen = True
-            elif shell == "cmd" and (cname in _CMD_CD_CMDS or _CMD_DRIVE_SWITCH_RE.match(toks[0].value)):
+            elif shell == "cmd" and (cname in _CMD_CD_CMDS or _is_cmd_drive_switch(toks[0].value)):
                 cd_seen = True
             elif shell == "posix" and cname in _POSIX_CD_CMDS:
                 cd_seen = True
@@ -1990,10 +2662,12 @@ def _expand_into(
 
         prev_raw = raw_seg
 
+    return cd_seen
+
 
 def expand_command(text: str, shell: str = "ps", max_depth: int = MAX_NEST_DEPTH) -> ExpandedPlan:
     """Lex and recursively expand a command string under the specified shell ('ps', 'cmd', 'posix')."""
     plan = ExpandedPlan()
     start_depth = MAX_NEST_DEPTH - max_depth if max_depth < MAX_NEST_DEPTH else 0
-    _expand_into(text, shell, start_depth, None, plan)
+    _expand_into(text, shell, start_depth, None, plan, after_cd=False)
     return plan

@@ -184,6 +184,29 @@ class TestGuardSecret(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
 
+    def test_ps_grouping_assign_call_colon_cmd_redir_and_literal_comment_exclusions(self) -> None:
+        for cmd in (
+            "(Get-Content -Raw .env)",
+            "$val = gc .env; Write-Output $val",
+            "&'gc' .env",
+            "&('gc') .env",
+            "gc -Path:'.env','visible.txt'",
+            'cmd /c "type .env>out.txt"',
+            'cmd /c "type .env>>out.txt"',
+            'cmd /c "type .env 2>&1"',
+        ):
+            self._assert_secret_deny(cmd)
+
+        for safe_cmd in (
+            """echo '[IO.File]::ReadAllText(".env")'""",
+            """echo "[IO.File]::ReadAllText('.env')" """,
+            '# [IO.File]::ReadAllText(".env")',
+            '<# [IO.File]::ReadAllText(".env") #>',
+            "echo '${.env}'",
+            "# ${.env}",
+        ):
+            self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
+
 
 if __name__ == "__main__":
     unittest.main()

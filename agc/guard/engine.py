@@ -1,20 +1,17 @@
 """PreToolUse deterministic guardrail engine.
 
-Hot-path safe: only imports json, os, re, agc.common.{env,failopen}, and agc.guard.*.
-Rule modules and paths are lazily imported only when matching command families appear.
+Hot-path safe: only imports json and os at top level; extract, lexer, rule modules,
+paths, and agc.common.{env,failopen} are lazily imported only when needed.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 
-from agc.common import env as agc_env
-from agc.common import failopen
-from agc.guard import extract
-
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_MAX_CMD_BYTES = 32 * 1024
+_SAFE_NAME_RE = None
 
 _DECISION_RANK = {
     "deny": 2,
@@ -41,6 +38,8 @@ _UNCHK_NOTE = "executable tool payload or encoded command could not be fully ins
 _DELETE_TRIGGER_CMDS = frozenset(
     {"remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "robocopy"}
 )
+_GIT_DANGEROUS_SUBCMDS = frozenset({"push", "reset", "clean", "checkout", "restore"})
+
 _VCS_SQL_TRIGGER_CMDS = frozenset(
     {
         "format-volume",
@@ -100,9 +99,104 @@ _SECRET_TRIGGER_CMDS = frozenset(
         "copy",
     }
 )
+_WRAPPER_CMDS = frozenset(
+    {
+        "cmd",
+        "powershell",
+        "pwsh",
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "git-bash",
+        "wsl",
+        "invoke-expression",
+        "iex",
+        "start-process",
+        "saps",
+        "start",
+        "node",
+        "bun",
+        "deno",
+        "python",
+        "python3",
+        "py",
+        "pythonw",
+    }
+)
+_CD_CMDS = frozenset(
+    {"cd", "chdir", "sl", "set-location", "pushd", "push-location", "popd", "pop-location"}
+)
+_ALL_INTERESTING_CMDS = (
+    _DELETE_TRIGGER_CMDS
+    | _VCS_SQL_TRIGGER_CMDS
+    | _SECRET_TRIGGER_CMDS
+    | _WRAPPER_CMDS
+    | _CD_CMDS
+)
+_UNSAFE_FAST_CHARS = frozenset(";|&<>(){}`$%^\r\n'\"=:@#[]~")
+
+
+def _is_provably_safe_simple_ps_command(cmd_text: str) -> bool:
+    """Return True iff cmd_text is provably a single safe command needing no lexer/rule imports."""
+    s = cmd_text.strip()
+    if not s:
+        return True
+    if any(ch in _UNSAFE_FAST_CHARS for ch in s):
+        return False
+    parts = s.split()
+    if not parts:
+        return True
+    raw0 = parts[0]
+    if raw0 == "." or "/" in raw0 or "\\" in raw0:
+        return False
+    low = raw0.lower()
+    for ext in (".exe", ".cmd", ".bat", ".com"):
+        if low.endswith(ext) and len(low) > len(ext):
+            low = low[: -len(ext)]
+            break
+    if low not in _ALL_INTERESTING_CMDS:
+        return True
+    if low == "git":
+        if len(parts) == 1:
+            return True
+        arg1 = parts[1]
+        if not arg1.startswith("-") and arg1.lower() not in _GIT_DANGEROUS_SUBCMDS:
+            return True
+    return False
+
+
+def _try_fast_passthrough(payload: dict) -> bool:
+    """Return True if payload is a provably-safe run_command or non-guarded tool."""
+    tool_name = payload.get("toolName") or payload.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return False
+    tlow = tool_name.strip().lower()
+    if tlow != "run_command":
+        return False
+    raw_args = payload.get("toolInput")
+    if raw_args is None:
+        raw_args = payload.get("tool_input")
+    if not isinstance(raw_args, dict):
+        return False
+    cmd_val = None
+    for k in ("CommandLine", "commandLine", "command_line", "command", "cmd"):
+        if k in raw_args:
+            cmd_val = raw_args[k]
+            break
+    if not isinstance(cmd_val, str):
+        return False
+    if len(cmd_val.encode("utf-8", "replace")) > _MAX_CMD_BYTES:
+        return False
+    return _is_provably_safe_simple_ps_command(cmd_val)
 
 
 def _sanitize_key(k: object) -> str:
+    global _SAFE_NAME_RE
+    if _SAFE_NAME_RE is None:
+        import re
+
+        _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]")
     s = str(k)[:64]
     return _SAFE_NAME_RE.sub("_", s)
 
@@ -120,15 +214,18 @@ def _schema_summary(obj: object) -> dict[str, str]:
 
 def _maybe_log_debug_payload(payload: dict, tool_name: str, environ: dict[str, str]) -> None:
     """Append whitelisted tool name, key names, and value types (never values) if configured."""
-    log_path = agc_env.str_env("AGC_DEBUG_PAYLOAD_LOG", "", environ)
+    raw_log = environ.get("AGC_DEBUG_PAYLOAD_LOG")
+    log_path = raw_log.strip() if isinstance(raw_log, str) else ""
     if not log_path:
         return
+    from agc.common import env as agc_env
+
     try:
         agc_env.assert_not_real_root(log_path, environ)
     except RuntimeError:
         return
 
-    safe_tool = _SAFE_NAME_RE.sub("_", (tool_name or "")[:80])
+    safe_tool = _sanitize_key((tool_name or "")[:80])
     arg_obj: object = None
     for k in ("toolInput", "tool_input", "arguments", "args", "input"):
         if k in payload:
@@ -184,11 +281,13 @@ def _pick_best(
 
 
 def _evaluate_unit(
-    unit: extract.CommandUnit,
-    extracted: extract.ExtractResult,
+    unit,
+    extracted,
     safe_roots_cache: list[list[str] | None],
     environ: dict[str, str],
 ) -> tuple[str, str, int, str] | None:
+    if unit.origin == "run_command" and _is_provably_safe_simple_ps_command(unit.text):
+        return None
     from agc.guard import lexer
 
     shells = ("ps", "cmd") if unit.origin == "agy_fast" else ("ps",)
@@ -213,7 +312,13 @@ def _evaluate_unit(
             if cname in _DELETE_TRIGGER_CMDS:
                 need_delete = True
             if cname in _VCS_SQL_TRIGGER_CMDS:
-                need_vcs_sql = True
+                if cname == "git":
+                    if len(seg.tokens) >= 2:
+                        arg1 = seg.tokens[1].value
+                        if arg1.startswith("-") or arg1.lower() in _GIT_DANGEROUS_SUBCMDS:
+                            need_vcs_sql = True
+                else:
+                    need_vcs_sql = True
             if cname in _SECRET_TRIGGER_CMDS:
                 need_secret = True
 
@@ -260,6 +365,9 @@ def _evaluate_unit(
 
 
 def _evaluate_payload(payload: dict, environ: dict[str, str]) -> str | None:
+    from agc.common import failopen
+    from agc.guard import extract
+
     extracted = extract.extract_commands(payload, environ)
     _maybe_log_debug_payload(payload, extracted.tool_name, environ)
 
@@ -290,20 +398,25 @@ def main(stdin_text: str, environ: dict[str, str] | None = None) -> str | None:
     """
     try:
         env = dict(os.environ) if environ is None else environ
-        if agc_env.bool_env("AGC_DISABLE_GUARD", False, env):
-            return failopen.emit_pretool_passthrough()
+        raw_dis = env.get("AGC_DISABLE_GUARD")
+        if isinstance(raw_dis, str) and raw_dis.strip().lower() in _TRUTHY:
+            return None
 
         if not isinstance(stdin_text, str) or not stdin_text.strip():
-            return failopen.emit_pretool_passthrough()
+            return None
 
         try:
             payload = json.loads(stdin_text)
         except ValueError:
-            return failopen.emit_pretool_passthrough()
+            return None
 
         if not isinstance(payload, dict):
-            return failopen.emit_pretool_passthrough()
+            return None
+
+        raw_log = env.get("AGC_DEBUG_PAYLOAD_LOG")
+        if not (isinstance(raw_log, str) and raw_log.strip()) and _try_fast_passthrough(payload):
+            return None
 
         return _evaluate_payload(payload, env)
     except Exception:
-        return failopen.emit_pretool_passthrough()
+        return None

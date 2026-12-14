@@ -184,6 +184,47 @@ class TestGuardContract(IsolatedTestCase):
         self.assertEqual(proc2.stderr, "")
 
     def test_hot_path_import_whitelist(self) -> None:
+        # 1. Minimal-import verification on safe `git status` passthrough path
+        probe_git_status = "\n".join(
+            [
+                "import json, os, sys",
+                f"sys.path.insert(0, {REPO_ROOT!r})",
+                "from agc.guard import engine",
+                "env = dict(os.environ)",
+                f"ws = {self.workspace_dir!r}",
+                "res = engine.main(json.dumps({'toolName':'run_command','toolInput':{'CommandLine':'git status'},'cwd':ws,'workspacePaths':[ws]}), env)",
+                "assert res is None, repr(res)",
+                "print(json.dumps(sorted(sys.modules.keys())))",
+            ]
+        )
+        proc_git = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe_git_status],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self.temp_dir,
+            env=self.test_env,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(proc_git.returncode, 0, proc_git.stderr.decode("utf-8", "replace"))
+        loaded_git = set(json.loads(proc_git.stdout.decode("utf-8")))
+        git_disallowed = (
+            *_FORBIDDEN_HOT_MODULES,
+            "ctypes",
+            "base64",
+            "agc.guard.paths",
+            "agc.guard.lexer",
+            "agc.guard.extract",
+            "agc.guard.rules_delete",
+            "agc.guard.rules_secret",
+            "agc.guard.rules_vcs_sql",
+        )
+        for mod in git_disallowed:
+            self.assertNotIn(mod, loaded_git, f"Unnecessary module imported on git status hot path: {mod}")
+            sub_hits = [m for m in loaded_git if m.startswith(mod + ".")]
+            self.assertEqual(sub_hits, [], f"Unnecessary submodules imported on git status hot path: {sub_hits}")
+
+        # 2. Full rule-trigger sweep: forbidden heavy modules must NEVER be imported
         probe = "\n".join(
             [
                 "import json, os, sys",
@@ -223,50 +264,81 @@ class TestGuardContract(IsolatedTestCase):
             }
         ).encode("utf-8")
 
-        samples_ms: list[float] = []
-        for _ in range(30):
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                [sys.executable, "-I", "-B", _PRE_TOOL_SCRIPT],
-                input=payload_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=self.temp_dir,
-                env=self.test_env,
-                timeout=10.0,
-                check=False,
+        def _measure(
+            args: list[str] | str,
+            *,
+            cwd: str,
+            samples: int = 30,
+        ) -> tuple[float, float, float, float]:
+            times_ms: list[float] = []
+            for _ in range(samples):
+                t0 = time.perf_counter()
+                proc = subprocess.run(
+                    args,
+                    input=payload_bytes,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=cwd,
+                    env=self.test_env,
+                    timeout=10.0,
+                    check=False,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.stderr, b"")
+                times_ms.append(elapsed_ms)
+            times_ms.sort()
+            n = len(times_ms)
+            return (
+                times_ms[0],
+                times_ms[n // 2],
+                times_ms[int(n * 0.95)],
+                times_ms[-1],
             )
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertEqual(proc.returncode, 0)
-            self.assertEqual(proc.stdout, b"")
-            self.assertEqual(proc.stderr, b"")
-            samples_ms.append(elapsed_ms)
 
-        samples_ms.sort()
-        p50 = samples_ms[len(samples_ms) // 2]
-        p95 = samples_ms[int(len(samples_ms) * 0.95)]
-        # CI budget <= 400 ms (local target <= 150 ms)
-        self.assertLessEqual(
-            p95,
-            400.0,
-            f"Cold start p95 exceeded CI budget: p50={p50:.1f}ms, p95={p95:.1f}ms",
+        # Path 1: Direct `python -I -B hooks\pre_tool.py` (30 samples)
+        d_min, d_p50, d_p95, d_max = _measure(
+            [sys.executable, "-I", "-B", _PRE_TOOL_SCRIPT],
+            cwd=self.temp_dir,
+            samples=30,
+        )
+        d_warn = " [WARN > local target 150ms]" if d_p95 > 150.0 else ""
+        print(
+            f"[cold-start] direct python -I -B (n=30): "
+            f"min={d_min:.1f}ms p50={d_p50:.1f}ms p95={d_p95:.1f}ms max={d_max:.1f}ms"
+            f" (local<=150ms, ci<=400ms){d_warn}",
+            flush=True,
         )
 
-        # Also verify cmd /s /c invocation matching hooks.json host execution shape
+        # Path 2: `cmd /s /c ""python" -I -B hooks\pre_tool.py"` matching hooks.json host execution (30 samples)
         cmd_line = f'cmd /s /c ""{sys.executable}" -I -B hooks\\pre_tool.py"'
-        proc_cmd = subprocess.run(
+        c_min, c_p50, c_p95, c_max = _measure(
             cmd_line,
-            input=payload_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             cwd=REPO_ROOT,
-            env=self.test_env,
-            timeout=10.0,
-            check=False,
+            samples=30,
         )
-        self.assertEqual(proc_cmd.returncode, 0, proc_cmd.stderr.decode("utf-8", "replace"))
-        self.assertEqual(proc_cmd.stdout, b"")
-        self.assertEqual(proc_cmd.stderr, b"")
+        c_warn = " [WARN > local target 180ms]" if c_p95 > 180.0 else ""
+        print(
+            f"[cold-start] cmd /s /c (n=30): "
+            f"min={c_min:.1f}ms p50={c_p50:.1f}ms p95={c_p95:.1f}ms max={c_max:.1f}ms"
+            f" (local<=180ms, ci<=400ms){c_warn}",
+            flush=True,
+        )
+
+        # Honest CI budget enforcement on both startup paths (local target <= 150/180ms, CI <= 400ms)
+        self.assertLessEqual(
+            d_p95,
+            400.0,
+            f"Direct python -I -B cold start p95 exceeded CI budget: "
+            f"min={d_min:.1f}ms p50={d_p50:.1f}ms p95={d_p95:.1f}ms max={d_max:.1f}ms",
+        )
+        self.assertLessEqual(
+            c_p95,
+            400.0,
+            f"cmd /s /c cold start p95 exceeded CI budget: "
+            f"min={c_min:.1f}ms p50={c_p50:.1f}ms p95={c_p95:.1f}ms max={c_max:.1f}ms",
+        )
 
 
 if __name__ == "__main__":

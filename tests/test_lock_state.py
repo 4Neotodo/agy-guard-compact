@@ -374,6 +374,88 @@ class TestLockAndState(IsolatedTestCase):
         )
         self.assertFalse(blocked_cwd)
 
+    def test_reentrant_global_lock_same_thread_and_cross_thread_and_cross_process(self) -> None:
+        import threading
+
+        self.assertIs(lock_mod.GlobalLock, lock_mod.FileLock)
+        lock_path = os.path.join(self.state_dir, "reentrant.lock")
+
+        probe_code = (
+            "import sys\n"
+            f"sys.path.insert(0, {REPO_ROOT!r})\n"
+            "from agc.compact.lock import GlobalLock\n"
+            f"with GlobalLock({lock_path!r}) as gl:\n"
+            "    sys.exit(0 if gl.acquired else 3)\n"
+        )
+
+        def _subprocess_can_acquire() -> bool:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(self.test_env),
+                timeout=10.0,
+                check=False,
+            )
+            return proc.returncode == 0
+
+        with lock_mod.GlobalLock(lock_path, environ=self.test_env) as outer:
+            self.assertTrue(outer.acquired)
+            # Same-thread reentrant acquisition MUST succeed via refcount
+            with lock_mod.GlobalLock(lock_path, environ=self.test_env) as inner:
+                self.assertTrue(inner.acquired)
+                # Another thread in the same process MUST NOT acquire while held
+                other_thread_res: list[bool] = []
+
+                def _try_other_thread() -> None:
+                    with lock_mod.GlobalLock(lock_path, environ=self.test_env) as t_lock:
+                        other_thread_res.append(t_lock.acquired)
+
+                th = threading.Thread(target=_try_other_thread)
+                th.start()
+                th.join(timeout=5.0)
+                self.assertEqual(other_thread_res, [False])
+                # Cross-process contention MUST fail while held
+                self.assertFalse(_subprocess_can_acquire())
+
+            # After inner exits, outer STILL holds the OS lock -> subprocess MUST still fail
+            self.assertFalse(_subprocess_can_acquire())
+
+        # After outer exits (refcount == 0), subprocess MUST cleanly acquire
+        self.assertTrue(_subprocess_can_acquire())
+
+    def test_reset_at_schema_validation_for_state_and_channels(self) -> None:
+        import json
+
+        st_path = state_mod.state_file_path(self.test_env)
+        ch_path = state_mod.channels_file_path(self.test_env)
+
+        st_ok = state_mod.default_state()
+        st_ok["resetAt"] = 1_820_000_000.5
+        state_mod.save_state(st_ok, self.test_env)
+        self.assertEqual(state_mod.load_state(self.test_env)["resetAt"], 1_820_000_000.5)
+
+        ch_ok = state_mod.default_channels()
+        ch_ok["resetAt"] = 1_820_000_000.5
+        state_mod.save_channels(ch_ok, self.test_env)
+        self.assertEqual(state_mod.load_channels(self.test_env)["resetAt"], 1_820_000_000.5)
+
+        for bad_val in (0, -5.0, True, "bad", []):
+            st_bad = state_mod.default_state()
+            st_bad["resetAt"] = bad_val
+            with open(st_path, "w", encoding="utf-8") as sf:
+                json.dump(st_bad, sf)
+            with self.assertRaises(state_mod.StateCorruptError):
+                state_mod.load_state(self.test_env)
+
+            ch_bad = state_mod.default_channels()
+            ch_bad["resetAt"] = bad_val
+            with open(ch_path, "w", encoding="utf-8") as cf:
+                json.dump(ch_bad, cf)
+            with self.assertRaises(state_mod.ChannelsCorruptError):
+                state_mod.load_channels(self.test_env)
+
 
 if __name__ == "__main__":
     unittest.main()

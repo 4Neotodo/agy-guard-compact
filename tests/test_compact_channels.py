@@ -326,6 +326,7 @@ class TestCompactChannels(IsolatedTestCase):
             env_overrides.update(extra_env)
         env = self.make_env(**env_overrides)
         st = state if state is not None else state_mod.default_state()
+        state_mod.save_state(st, env)
         ch = channels_data if channels_data is not None else self._enabled_channels(app_dir=app_dir)
         state_mod.save_channels(ch, env)
         target = channels.CompactionTarget(
@@ -342,7 +343,7 @@ class TestCompactChannels(IsolatedTestCase):
             plugin_root=self.plugin_dir,
         )
         return (
-            channels.execute_compaction_transaction(
+            channels._execute_compaction_transaction(
                 state=st,
                 target=target,
                 environ=env,
@@ -664,7 +665,7 @@ class TestCompactChannels(IsolatedTestCase):
         st_pre = state_mod.default_state()
         with mock.patch.object(
             channels.AcpClient,
-            "session_prompt_compact",
+            "_session_prompt_compact",
             side_effect=channels.AcpTimeoutError("acp_timeout:session/prompt", write_started=False),
         ):
             res_pre, st_pre = self._run_tx(mode="ok", state=st_pre)
@@ -677,7 +678,7 @@ class TestCompactChannels(IsolatedTestCase):
         st_started = state_mod.default_state()
         with mock.patch.object(
             channels.AcpClient,
-            "session_prompt_compact",
+            "_session_prompt_compact",
             side_effect=channels.AcpTimeoutError("acp_timeout:session/prompt", write_started=True),
         ):
             res_started, st_started = self._run_tx(mode="ok", state=st_started)
@@ -761,8 +762,9 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertFalse(g_mis.ok)
         self.assertEqual(g_mis.reason, "target_binding_mismatch")
 
-        # 3c. AcpClient raw write & request methods are private (R3B)
-        for forbidden_pub in ("request", "send_json", "write_json", "raw_request"):
+        # 3c. AcpClient raw write, request & prompt methods are private (R3B/R4A)
+        self.assertFalse(hasattr(channels, "execute_compaction_transaction"))
+        for forbidden_pub in ("request", "send_json", "write_json", "raw_request", "session_prompt_compact"):
             self.assertFalse(hasattr(channels.AcpClient, forbidden_pub))
 
         # 4. Version upgrade right during persist(prompt_sent) -> 0 bytes written to stdin, clean rollback to pending_manual
@@ -776,6 +778,7 @@ class TestCompactChannels(IsolatedTestCase):
             AGC_VERIFY_TIMEOUT_SEC="0.5",
             PLUGIN_ROOT=plugin_dir,
         )
+        state_mod.save_state(st_ver, env_ver)
         state_mod.save_channels(self._enabled_channels(agy_version="1.5.30"), env_ver)
         ver_state = {"v": "1.5.30"}
         stdin_writes: list[bytes] = []
@@ -826,7 +829,7 @@ class TestCompactChannels(IsolatedTestCase):
             mock.patch.object(channels.AcpClient, "start", autospec=True, side_effect=wrapped_start),
             mock.patch("agc.compact.discover.get_agy_version", side_effect=lambda *_a, **_kw: ver_state["v"]),
         ):
-            res_upg = channels.execute_compaction_transaction(
+            res_upg = channels._execute_compaction_transaction(
                 state=st_ver,
                 target=bound_target,
                 environ=env_ver,
@@ -850,6 +853,81 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertIsNone(disk_st["inFlight"])
         self.assertEqual(disk_st["compacted"]["antigravity-cli:cid-1"]["status"], "pending_manual")
         self.assertEqual(disk_st["compacted"]["antigravity-cli:cid-1"]["detail"], "agy_version_mismatch")
+
+    def test_r4a_r4c_writer_invariants_8field_binding_and_no_callback(self) -> None:
+        import inspect
+
+        # R4A public surface narrowed
+        self.assertFalse(hasattr(channels, "execute_compaction_transaction"))
+        self.assertFalse(hasattr(channels.AcpClient, "session_prompt_compact"))
+        pub_client = sorted(m for m in dir(channels.AcpClient) if not m.startswith("_"))
+        self.assertEqual(pub_client, ["close", "initialize", "session_load", "start"])
+
+        # R4C on_before_write completely removed from all write/request methods
+        for fn in (
+            channels.AcpClient._send_json,
+            channels.AcpClient._request,
+            channels.AcpClient._session_prompt_compact,
+        ):
+            self.assertNotIn("on_before_write", inspect.signature(fn).parameters)
+
+        # R4C 8-field strict target/job matching (including prefixSha256 & stopTs None symmetry)
+        now = 2_100_000.0
+        base_size = self._write_base_transcript()
+        base_sha = store.compute_file_prefix_sha256(self.tx_path, base_size)
+        self.assertIsNotNone(base_sha)
+        target = channels.CompactionTarget(
+            cid="cid-1",
+            app_dir="antigravity-cli",
+            channel="acp",
+            store_root=os.path.join(self.gemini_dir, "antigravity-cli"),
+            transcript_path=self.tx_path,
+            cwd=self.workspace_dir,
+            baseline_step_index=3,
+            baseline_file_size=base_size,
+            baseline_prefix_sha256=str(base_sha),
+            tokens=450000,
+            plugin_root=self.plugin_dir,
+            stop_ts=now - 10.0,
+        )
+        ok_match, _ = channels._targets_strictly_match(target, target.to_gate_job())
+        self.assertTrue(ok_match)
+
+        bad_sha = ("0" if str(base_sha)[0] != "0" else "1") * 64
+        j_bad_sha = target.to_gate_job()
+        j_bad_sha["prefixSha256"] = bad_sha
+        self.assertFalse(channels._targets_strictly_match(target, j_bad_sha)[0])
+
+        j_no_stop = target.to_gate_job()
+        j_no_stop.pop("stopTs", None)
+        self.assertFalse(channels._targets_strictly_match(target, j_no_stop)[0])
+
+        target_no_stop = channels.CompactionTarget(
+            cid="cid-1",
+            app_dir="antigravity-cli",
+            channel="acp",
+            store_root=os.path.join(self.gemini_dir, "antigravity-cli"),
+            transcript_path=self.tx_path,
+            cwd=self.workspace_dir,
+            baseline_step_index=3,
+            baseline_file_size=base_size,
+            baseline_prefix_sha256=str(base_sha),
+            tokens=450000,
+            plugin_root=self.plugin_dir,
+            stop_ts=None,
+        )
+        self.assertFalse(channels._targets_strictly_match(target_no_stop, target.to_gate_job())[0])
+
+        # R4B resetAt check downgrades pre-reset channel record to pending_manual
+        st_rst = state_mod.default_state()
+        st_rst["resetAt"] = 1_800_000_000.0
+        ch_old = self._enabled_channels()
+        ch_old["channels"]["antigravity-cli"]["verifiedAt"] = "2026-01-01T00:00:00Z"
+        eff_st, eff_rsn, _ = channels.resolve_channel_eligibility(
+            "antigravity-cli", "acp", st_rst, ch_old, self.test_env
+        )
+        self.assertEqual(eff_st, "pending_manual")
+        self.assertIn("reset", eff_rsn)
 
 
 if __name__ == "__main__":

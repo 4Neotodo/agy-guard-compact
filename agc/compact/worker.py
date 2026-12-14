@@ -254,6 +254,8 @@ def run_job(
                 "transcriptPath": transcript_path,
                 "lastStepIndex": job_step_idx,
                 "fileSize": job_file_size,
+                "prefixSha256": job_prefix_sha,
+                "stopTs": stop_ts,
             },
         }
 
@@ -319,7 +321,8 @@ def run_job(
             plugin_root=plugin_root,
             stop_ts=stop_ts,
         )
-        channels.execute_compaction_transaction(
+        gate_ctx["expected_target"] = bound_target
+        channels._execute_compaction_transaction(
             state=state,
             target=bound_target,
             environ=env,

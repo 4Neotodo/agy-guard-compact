@@ -373,6 +373,8 @@ def run_scan(
                         "transcriptPath": matched_job.transcript_path,
                         "lastStepIndex": tx_base_step,
                         "fileSize": tx_base_size,
+                        "prefixSha256": baseline_prefix_sha,
+                        "stopTs": matched_job.stop_ts,
                     },
                 }
             else:
@@ -412,6 +414,8 @@ def run_scan(
                         "transcriptPath": tx_path,
                         "lastStepIndex": tx_base_step,
                         "fileSize": tx_base_size,
+                        "prefixSha256": baseline_prefix_sha,
+                        "stopTs": None,
                     },
                 }
 
@@ -507,7 +511,8 @@ def run_scan(
                 plugin_root=root,
                 stop_ts=cand_stop_ts,
             )
-            channels.execute_compaction_transaction(
+            gate_ctx["expected_target"] = bound_target
+            channels._execute_compaction_transaction(
                 state=state,
                 target=bound_target,
                 environ=env,

@@ -367,6 +367,10 @@ def validate_state_schema(data: Any, *, mutate_defaults: bool = False) -> dict[s
     if mutate_defaults:
         acp.setdefault("reason", "")
 
+    if "resetAt" in data and data["resetAt"] is not None:
+        if not _is_finite_positive_number(data["resetAt"]):
+            raise StateCorruptError("state.json 'resetAt' must be a finite positive number or null")
+
     return data
 
 
@@ -655,6 +659,9 @@ def load_channels(environ: dict[str, str] | None = None) -> dict[str, Any]:
         raw["baselines"] = {}
     elif not isinstance(baselines, dict):
         raise ChannelsCorruptError("channels.json 'baselines' must be an object")
+    if "resetAt" in raw and raw["resetAt"] is not None:
+        if not _is_finite_positive_number(raw["resetAt"]):
+            raise ChannelsCorruptError("channels.json 'resetAt' must be a finite positive number or null")
     raw.setdefault("version", CHANNELS_VERSION)
     return raw
 

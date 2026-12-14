@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import ntpath
 import os
 import secrets
@@ -31,7 +32,7 @@ from agc.compact import channels, discover, enabled, lock as lock_mod, state as 
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _emit_json(obj: dict[str, Any]) -> None:
@@ -159,6 +160,7 @@ def _verify_m1_evidence(
     ls_ver: str | None,
     baseline_rec: dict[str, Any] | None,
     expected_delta_types: list[str],
+    effective_reset_at: float | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Strictly validate one-time M1 baseline binding, continuity, and post-baseline delta."""
     if not store.is_valid_conversation_id(cid):
@@ -220,6 +222,8 @@ def _verify_m1_evidence(
     base_idx = baseline_rec.get("baselineLastStepIndex")
     base_size = baseline_rec.get("baselineFileSize")
     base_sha = baseline_rec.get("baselinePrefixSha256")
+    rec_at = baseline_rec.get("recordedAt")
+    base_rec_ts = store.parse_timestamp(rec_at) if isinstance(rec_at, str) and rec_at.strip() else None
     if (
         not isinstance(base_idx, int)
         or isinstance(base_idx, bool)
@@ -228,8 +232,18 @@ def _verify_m1_evidence(
         or isinstance(base_size, bool)
         or base_size <= 0
         or not _is_valid_sha256_hex(base_sha)
+        or base_rec_ts is None
+        or not math.isfinite(base_rec_ts)
+        or base_rec_ts <= 0.0
     ):
         return False, "Invalid baseline continuity metadata", {}
+
+    if effective_reset_at is not None and base_rec_ts <= effective_reset_at:
+        return (
+            False,
+            "One-time M1 baseline predates state corrupt reset; record a fresh baseline",
+            {},
+        )
 
     res = store.read_steps_after(
         tx_path,
@@ -269,6 +283,7 @@ def _verify_m1_evidence(
             "baselineStepIndex": base_idx,
             "baselineFileSize": base_size,
             "baselinePrefixSha256": str(base_sha).strip().lower(),
+            "baselineRecordedAt": str(rec_at).strip(),
             "verifiedStepIndex": verified_step_idx,
         },
     )
@@ -340,6 +355,22 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             _emit_json({"ok": False, "error": "Global lock is busy"})
             return 1
         ch_data = state_mod.load_channels(env)
+        st_for_reset: dict[str, Any] | None = None
+        if os.path.exists(state_mod.state_file_path(env)):
+            try:
+                st_for_reset = state_mod.load_state(env)
+            except state_mod.StateCorruptError:
+                st_for_reset = None
+        prev_ch_entry = ch_data.get("channels", {}).get(app_dir)
+        ok_rst, effective_reset_at = channels._extract_effective_reset_at(
+            st_for_reset,
+            ch_data,
+            prev_ch_entry if isinstance(prev_ch_entry, dict) else None,
+        )
+        if not ok_rst:
+            _emit_json({"ok": False, "error": "Invalid resetAt timestamp in persisted state/channels"})
+            return 2
+
         baseline_key = state_mod.make_compacted_key(app_dir, cid)
         baseline_rec = ch_data.get("baselines", {}).get(baseline_key)
         ok_m1, m1_reason, evidence = _verify_m1_evidence(
@@ -352,6 +383,7 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             ls_ver=ls_ver,
             baseline_rec=baseline_rec,
             expected_delta_types=expected_types,
+            effective_reset_at=effective_reset_at,
         )
         if not ok_m1:
             _emit_json({"ok": False, "error": m1_reason})
@@ -366,6 +398,7 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             "lsVersion": ls_ver,
             "host": host,
             "verifiedAt": now_iso,
+            "baselineRecordedAt": evidence["baselineRecordedAt"],
             "verifiedConversation": cid,
             "baselineStepIndex": evidence["baselineStepIndex"],
             "baselineFileSize": evidence["baselineFileSize"],
@@ -448,38 +481,106 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
             return 1
 
         if args.reset_corrupt:
-            st_path = state_mod.state_file_path(env)
-            backup_path: str | None = None
-            if os.path.exists(st_path):
-                ts_sec = int(datetime.now(timezone.utc).timestamp())
-                backup_path = f"{st_path}.corrupt.{ts_sec}"
-                if os.path.exists(backup_path):
-                    backup_path = f"{st_path}.corrupt.{ts_sec}.{secrets.token_hex(4)}"
-                os.replace(st_path, backup_path)
-            fresh = state_mod.default_state()
-            state_mod.save_state(fresh, env)
-
-            # Keep channels disabled in channels.json and consume any stale baselines
-            # so re-enabling requires redoing a full M1 baseline verification (R3H).
+            reset_ts = time.time()
             ch_path = state_mod.channels_file_path(env)
-            if os.path.exists(ch_path):
-                try:
-                    ch_data = state_mod.load_channels(env)
-                    changed = False
-                    for _, ch_rec in ch_data.get("channels", {}).items():
-                        if isinstance(ch_rec, dict) and ch_rec.get("enabled") is not False:
-                            ch_rec["enabled"] = False
-                            ch_rec["disabledReason"] = "state_corrupt_reset"
-                            changed = True
-                    for _, base_rec in ch_data.get("baselines", {}).items():
-                        if isinstance(base_rec, dict) and base_rec.get("consumed") is not True:
+
+            # Step 1: Durably disable all channels, clear/consume stale baselines, and persist
+            # resetAt in channels.json FIRST, then immediately re-read from disk to verify.
+            # If ANY step fails, abort non-zero WITHOUT backing up, clearing, or touching state.json!
+            try:
+                if os.path.exists(ch_path):
+                    try:
+                        ch_data = state_mod.load_channels(env)
+                    except state_mod.ChannelsCorruptError:
+                        ch_data = state_mod.default_channels()
+                else:
+                    ch_data = state_mod.default_channels()
+
+                ch_data["resetAt"] = reset_ts
+                channels_map = ch_data.get("channels")
+                if not isinstance(channels_map, dict):
+                    channels_map = {}
+                    ch_data["channels"] = channels_map
+                for app_k, ch_rec in list(channels_map.items()):
+                    if isinstance(ch_rec, dict):
+                        ch_rec["enabled"] = False
+                        ch_rec["disabledReason"] = "state_corrupt_reset"
+                        ch_rec["resetAt"] = reset_ts
+                    else:
+                        channels_map[app_k] = {
+                            "channel": "acp",
+                            "appDir": str(app_k),
+                            "enabled": False,
+                            "disabledReason": "state_corrupt_reset",
+                            "resetAt": reset_ts,
+                        }
+
+                baselines_map = ch_data.get("baselines")
+                if isinstance(baselines_map, dict):
+                    for _, base_rec in baselines_map.items():
+                        if isinstance(base_rec, dict):
                             base_rec["consumed"] = True
                             base_rec["consumedReason"] = "state_corrupt_reset"
-                            changed = True
-                    if changed:
-                        state_mod.save_channels(ch_data, env)
-                except state_mod.ChannelsCorruptError:
-                    pass
+                ch_data["baselines"] = {}
+
+                state_mod.save_channels(ch_data, env)
+
+                # Immediately re-read channels.json from disk and verify durable disable + resetAt
+                verified_ch = state_mod.load_channels(env)
+                v_reset_at = verified_ch.get("resetAt")
+                if (
+                    not isinstance(v_reset_at, (int, float))
+                    or isinstance(v_reset_at, bool)
+                    or not math.isfinite(float(v_reset_at))
+                    or float(v_reset_at) <= 0.0
+                    or abs(float(v_reset_at) - reset_ts) > 1e-3
+                ):
+                    raise RuntimeError("channels.json resetAt missing or mismatched after write")
+                v_channels = verified_ch.get("channels")
+                if not isinstance(v_channels, dict):
+                    raise RuntimeError("channels.json channels map invalid after write")
+                for app_k, ch_rec in v_channels.items():
+                    if not isinstance(ch_rec, dict) or ch_rec.get("enabled") is not False:
+                        raise RuntimeError(
+                            f"channels.json channel {app_k!r} remained enabled after disable write"
+                        )
+                if verified_ch.get("baselines"):
+                    raise RuntimeError("channels.json stale baselines remained after clear write")
+            except (OSError, state_mod.ChannelsCorruptError, RuntimeError) as exc:
+                _emit_json(
+                    {
+                        "ok": False,
+                        "resetCorrupt": False,
+                        "error": f"Refusing to reset state.json because disabling channels.json failed: {exc}",
+                    }
+                )
+                return 1
+
+            # Step 2: Only AFTER Step 1 succeeded and re-read verification passed, back up corrupt
+            # state.json and write clean state.json carrying resetAt.
+            st_path = state_mod.state_file_path(env)
+            backup_path: str | None = None
+            try:
+                if os.path.exists(st_path):
+                    ts_sec = int(datetime.now(timezone.utc).timestamp())
+                    backup_path = f"{st_path}.corrupt.{ts_sec}"
+                    if os.path.exists(backup_path):
+                        backup_path = f"{st_path}.corrupt.{ts_sec}.{secrets.token_hex(4)}"
+                    os.replace(st_path, backup_path)
+                fresh = state_mod.default_state()
+                fresh["resetAt"] = reset_ts
+                state_mod.save_state(fresh, env)
+            except OSError as exc:
+                _emit_json(
+                    {
+                        "ok": False,
+                        "resetCorrupt": False,
+                        "channelsDisabled": True,
+                        "resetAt": reset_ts,
+                        "error": f"Channels disabled, but resetting state.json failed: {exc}",
+                    }
+                )
+                return 1
 
             _emit_json(
                 {
@@ -489,6 +590,7 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
                     "dedupCleared": True,
                     "channelsDisabled": True,
                     "requiresM1Baseline": True,
+                    "resetAt": reset_ts,
                 }
             )
             return 0

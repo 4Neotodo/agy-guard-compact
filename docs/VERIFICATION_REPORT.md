@@ -308,3 +308,85 @@
 - **W1 护栏（44 例，+5）**：`test_guard_extract.py` (8)、`test_guard_delete.py` (15, +2)、`test_guard_secret.py` (7, +1)、`test_guard_vcs_sql.py` (8, +1)、`test_guard_contract.py` (6, +1)
 - **W2 压缩与脚本（47 例，+4）**：`test_compact_store.py` (15, +2)、`test_compact_flow.py` (7)、`test_compact_channels.py` (10, +1)、`test_compact_stop.py` (3)、`test_lock_state.py` (6, +1)、`test_ps_scripts.py` (6)
 - **W3 验证与回归（47 例，+19）**：`test_manifest.py` (5)、`test_failopen_e2e.py` (7)、`test_rework_r1_regressions.py` (16)、`test_rework_r2_regressions.py` (19, +19)
+
+---
+
+## 11. 阶段 4 第三轮返工（针对 `2177733` Codex N1–N10、`final_send_gate` 与静态证明豁免）独立复验报告
+
+> 复验角色：独立验证员 `verifier-r3`（W3）
+> 基线提交：`2177733`（第二轮返工合入后经 Codex 第三轮评审提出 **N1–N10** 共 10 项问题，并确立两条结构性原则：① 压缩全链路统一 `final_send_gate(job, ctx, now_fn)` 权威门控；② `A-TRIP` 严禁仅因动词/读取器名已知而豁免，仅在精确分析静态解析并逐一证明安全时才豁免）
+> 验证策略：**严格先红后绿 + 深度对抗审计**——在未修改的 `2177733` 上新建 `tests/test_rework_r3_regressions.py`（初始 11 项：N1–N10 + 66 条日常命令零误报套件），先实跑确认 **10/10（N1–N10）全部稳定 FAIL**、**66/66 日常命令 0B PASS**、0 ERROR、0 ResourceWarning（看板 `#43`）；在 W1（`guard-fix-r3`，`#46`）与 W2（`compact-fix-r3`，`#48`）完成修复后开展深度对抗审查，新捕获并闭环 W1 3 处残余护栏绕过（`R3-ADV-G1`/`R3-ADV-G2`/`R3-ADV-G3`，看板 `#50` → `#51`），最终完成全量复验、G1–G7 门禁核查与独立安静态 30×2 冷启动基准复测。
+
+### 11.1 N1–N10 逐项先红证据、修复位置、回归测试名与转绿结论
+
+| 编号 | 归属 | `2177733` 先红证据（修改前 FAIL） | 修复位置与核心修复摘要 | 回归测试方法与转绿结论 |
+|---|---|---|---|---|
+| **N1** | W2 | `test_r3_n01` 5/5 失败：`admin.py record-baseline` 与 `enable-channel` 均接受绝对 IDE 路径 `<temp-gemini>\antigravity-ide\brain\not-cli` 为 CLI `cid` 且使 CLI 变为 `acp`；`channels.json` 篡改 `verifiedConversation="..\outside"` 仍返 `acp`；SQLite 插入绝对 IDE 路径为 `conversation_id` 后 `scan.run_scan` 触发 `loads=1, prompts=1` | `agc/compact/store.py`、`admin.py`、`channels.py`、`scan.py`、`worker.py`、`stop_hook.py`：强化 `is_valid_conversation_id`（拒绝分隔符/盘符/通配符/控制符/尾点/`..`）与 `is_transcript_within_store`（规范路径 + `os.path.realpath` 严格归属 `<storeRoot>\brain\<cid>\`）；全入口点（含 `record-baseline`/`enable-channel`/`resolve`/`status`/`resolve_channel_eligibility`/`final_send_gate`/`is_archived`）在任何路径拼接前强校验单段 `cid` | `tests/test_rework_r3_regressions.py::TestReworkR3CompactRegressions::test_r3_n01_single_segment_cid_validated_everywhere` — **FAIL → PASS** |
+| **N2** | W2 | `test_r3_n02` 2/2 失败：批量扫描 2 个候选时，第 1 个候选发送成功后升级 `agy --version`（`1.5.30→2.0.0`）或桌面 `language_server.exe` PE 版本（`1.0.0.0→2.0.0.0`），因 `scan.py` 跨候选复用 `version_cache`，两场景均误发 `2` 次 `session/prompt` | `agc/compact/scan.py`、`channels.py`、`admin.py`：彻底取消跨候选 `version_cache`，在 `resolve_channel_eligibility` 与 `final_send_gate`（含 `pre_write_gate`）每次实时重读 `agy --version` 与桌面 `resources\bin\language_server.exe` PE 版本；第 2 个候选（及 `session/load` 期间升级场景）自动降级为 `pending_manual / agy_version_mismatch` 或 `ls_version_mismatch` 且 0 字节写入 | `test_r3_n02_per_candidate_fresh_version_check_no_batch_cache` — **FAIL → PASS** |
+| **N3** | W2 | `test_r3_n03` 17 项断言失败：`inFlight`（`phase="prompt_sent"`，对应 step 3）缺失 `baselineLastStepIndex`/`appDir`/`startedAt` 或为 `""`/`None` 时，`load_state` 与 `recover_stale_in_flight` 未抛 `StateCorruptError`、恢复静默填 `lastStepIndex=0`、`scan` 未停用通道、`admin.py resolve` 误将伪造 step 0 标为 `resolved` | `agc/compact/state.py`、`channels.py`、`admin.py`、`scan.py`、`worker.py`：导出 `validate_in_flight` 强制校验合法单段 `cid`、标准非空 `appDir`、非空 `channel`、`phase ∈ {"pre_prompt","prompt_sent"}`、严格非负整型 `baselineLastStepIndex`、有限正数 `startedAt`；`load_state` 与 `recover_stale_in_flight` 先校验再变更，缺任一项即抛 `StateCorruptError` 并停用全部通道，绝不默认填 `0` | `test_r3_n03_inflight_missing_step_or_identity_is_corruption` — **FAIL → PASS** |
+| **N4** | W1 | `test_r3_n04` 3/3 动态目标全部 0 字节放行：`gc (Join-Path . .env)`、`Get-Content -Path (Join-Path $PWD '.env')`、MCP `run_checks` `gc (Resolve-Path .env)`（因 `tripwire.py` 仅凭动词名在 `_PURE_READ_OR_SEARCH_CMDS` 内盲目豁免） | `agc/guard/lexer.py`、`rules_secret.py`、`rules_delete.py`、`rules_vcs_sql.py`、`engine.py`、`tripwire.py`：移除 `tripwire` 按动词/读取器名的盲目豁免；在 `CommandSegment` 新增 `verified_secret_safe`/`verified_delete_safe`/`verified_git_safe`/`verified_sql_safe`，仅当精确分析静态解析全部目标并逐一证明非机密/安全根内/确定干跑时才签署豁免，动态或未解析目标一律交 `A-TRIP` 兜底 | `tests/test_rework_r3_regressions.py::TestReworkR3GuardRegressions::test_r3_n04_tripwire_never_exempts_dynamic_or_unresolved_targets`（静态普通目标 `gc README.md`/`Get-Content .env.example` 保持 0B） — **FAIL → PASS** |
+| **N5** | W1 | `test_r3_n05` 4/4 管道单引号 SQL 全部 0 字节放行：`'DROP TABLE t;' \| psql`、`'DROP TABLE t;' \| sqlite3`、`'TRUNCATE TABLE t;' \| xrun psql`、`apply_edits.verify` `'DROP TABLE t;' \| psql`（上游外层 PS 单引号未剥离即被 SQL 掩蔽吞成 `''`） | `agc/guard/rules_vcs_sql.py`、`tripwire.py`、`lexer.py`：导出并共享单一 `extract_piped_sql_payload` 与 `has_dangerous_sql`（`is` 同对象，消除两套漂移），在 SQL 掩蔽前先剥一层上游字符串表达式外层引号（含 PS 单引号 `''` 反转义、双引号、括号/静态 `+` 拼接、裸逗号数组、PS here-string 及 `echo`/`Write-Output`/`printf` 引号载荷） | `test_r3_n05_piped_single_quoted_sql_unwrapped_before_masking`（安全转义 `'SELECT ''DROP TABLE t;''' \| psql` 与 `'SELECT 1;' \| psql` 保持 0B） — **FAIL → PASS** |
+| **N6** | W1 | `test_r3_n06` 4/4 失败：`cmd /c "for %i in (f0..f15 .env) do type %i"`（17 项，`.env` 在第 17 项）与 70 项纯安全大列表（`run_command` 与 `run_checks`）因 `[:16]` 截断且仍标 `expanded_wrapper=True` 全部静默返回 0 字节 | `agc/guard/lexer.py`：取消 `[:16]` 截断改为 64 项全局预算扫描（含 `FOR /R` 静态集），前 64 项命中机密直出最严 `D-SECRET`；凡触发任何项数/深度上限，绝不标记 `expanded_wrapper=True` 且必记 `force_ask / A-UNCHK` | `test_r3_n06_cmd_for_static_list_beyond_16_not_silently_dropped`（5 项安全 FOR 保持 0B） — **FAIL → PASS** |
+| **N7** | W1 | `test_r3_n07` 8/8 全部 0 字节放行：`cmd /c "call type .env>out.txt"`、`call git reset --hard>out.txt`、`call git push origin feat --force>out.txt`、`cmd /c "call xrun type .env>out.txt"`（含 `cmd /c`、裸调用与 `run_checks`） | `agc/guard/lexer.py`、`tripwire.py`：新增 `strip_leading_cmd_call` 与 `call` 包装器展开（大小写无关、支持连环 `call`、前置/相邻重定向与管道上游透传）；`tripwire._split_words` 按词法拆分相邻重定向符（`>`/`>>`/`2>`/`2>&1`/`1>`/`<`/`\|`）且保护 `id_ed25519>out.txt` 尾数字 | `test_r3_n07_cmd_call_wrapper_and_adjacent_redirections`（安全 `cmd /c "call echo hello>out.txt"` 保持 0B） — **FAIL → PASS** |
+| **N8** | W2 | `test_r3_n08` 16 项断言失败：`compacted` 与 `dedup` 中 step 2 `status="ok"` 记录缺失 `attemptedAt` 或 `attemptedAt=None`（4 组）均未触发 `StateCorruptError`，`is_dedup_or_cooldown_blocked` 返 `(False, '')`，+10s 绕过冷却直接发送 step 3 且未停用通道 | `agc/compact/state.py`、`channels.py`：强制 `compacted` 中全部已尝试/终态记录（除 `pending_manual`/`skip_cwd` 外）及 `dedup` 全部记录必须含有限正数 `attemptedAt`，缺失/`None`/`<=0` 一律抛 `StateCorruptError` 停用通道；`_check_record_dedup_or_cooldown` 同步 fail-closed 返回 `state_corrupt`；保留 `pending_manual` 首次启用语义 | `test_r3_n08_attempted_records_require_finite_attempted_at`（含 `pending_manual` 首次启用 +10s 不阻断非回归） — **FAIL → PASS** |
+| **N9** | W2 | `test_r3_n09` 3/3 失败：事务于 `2000000` 开始、`session/load` 耗时 12s 于 `2000012` 实际发送后，`compacted` 与 `dedup` 仍记 `attemptedAt=2000000.0`，导致 `t=2001801`（距实际发送仅 `1789s < 1800s`）误发第 2 次 prompt | `agc/compact/channels.py`、`scan.py`、`worker.py`：全链路贯通单一可注入时钟 `now_fn`（经 `on_before_write` 捕获实际写入时刻 `send_ts`，再取 `max(send_ts, completion_ts)` 写入 `attemptedAt`），使 `t=2001801` 被冷却阻塞（0 次发送）、`t=2001813`（`>=1800s`）正常放行 | `test_r3_n09_cooldown_based_on_actual_send_or_completion_clock` — **FAIL → PASS** |
+| **N10** | W2 | `test_r3_n10` 5 项断言失败：`persist(inFlight.phase="prompt_sent")` 返回前向 transcript 追加 step 4 `USER_INPUT`，原逻辑未在 `stdin.write` 前复检，观测到 `1` 次 `session/prompt` 写入 `stdin`、`1` 次 stub 调用，并误标 `unresolved` 停用 ACP 通道 | `agc/compact/channels.py`、`worker.py`、`scan.py`：`AcpClient._send_json`/`request`/`session_prompt_compact` 接入 `pre_write_gate`，在 `persist(inFlight.phase="prompt_sent")` 返回**之后**、实际 `stdin.write` **之前**执行完整 `final_send_gate`；任一项失败立即抛 `AcpPreWriteCancelledError` 取消（0 字节写入 `stdin`），因可证明未发出干净回退 `inFlight=None` 持久化，不误标 `unresolved`、不停用通道 | `test_r3_n10_final_send_gate_after_prompt_sent_persist_before_write` — **FAIL → PASS** |
+
+### 11.2 统一权威门控 `final_send_gate(job, ctx, now_fn)` 与静态证明豁免清单
+
+1. **压缩权威门控 `agc/compact/channels.py::final_send_gate(job, ctx, now_fn=time.time)`**：
+   - `worker.py` 与 `scan.py` 统一接入，并在 `execute_compaction_transaction` 的入口与 **`persist(inFlight.phase="prompt_sent")` 返回之后、实际 `stdin.write` 之前（`pre_write_gate`）** 均实时重验以下全部 7 项（零跨候选缓存）：
+     1. **插件启用状态**：`enabled.is_plugin_enabled`（`enabled.is_compact_enabled` 统一别名）实时读取；
+     2. **通道核验记录与实时版本**：完整校验 M1 核验字段、`verifiedConversation` 单段 ID，实时调用 `agy --version` 与桌面 `resources\bin\language_server.exe` 只读 PE 版本；
+     3. **单段 `cid` 与真实路径归属**：先检 `store.is_valid_conversation_id(cid)`，再校验规范路径与 `os.path.realpath` 严格归属 `<storeRoot>\brain\<cid>\`；
+     4. **SQLite 新鲜行与工作区**：复查归属 `app_data_dir`、`CASCADE_RUN_STATUS_IDLE`、新鲜度 `now_fn() - last_modified_ts >= 2s`、`is_archived == False`、工作区 `cwd` 有效且一致；
+     5. **原始基线一致与零续聊**：对照原始 `(lastStepIndex, fileSize, prefixSha256)` 逐字节/哈希核验 `verify_job_matches_transcript`、可压缩条件与阈值（绝不重设基线）；
+     6. **Stop-job TTL**：有限非未来且 `0 <= now_fn() - stopTs <= AGC_JOB_TTL_SEC`；
+     7. **严格去重与统一时钟冷却**：基于同一可注入 `now_fn` 校验 `compacted` 与 `dedup` 双表（缺/畸形 `attemptedAt` fail-closed 拦截）。
+   - 预写门控任一失败时保证 **0 字节写入 `stdin`**，通过 `_rollback_provably_unsent` 清除 `inFlight=None` 并持久化（版本不匹配时同步降级记录 `pending_manual`），绝不误标 `unresolved` 或停用通道。
+2. **护栏静态证明豁免原则（N4）**：
+   - `tripwire._collect_plan_hits` 彻底移除仅按动词/读取器名豁免的逻辑；仅当 `rules_secret` / `rules_delete` / `rules_vcs_sql` 对命令的全部目标完成静态解析并签署 `verified_*_safe=True` 时才跳过对应 `A-TRIP` 类别，确保动态子表达式、变量拼接与未展开列表永不被盲目豁免。
+
+### 11.3 66/66 日常命令零误报核验与本轮深度对抗审查闭环
+
+- **66 条日常命令零误报套件（`test_r3_everyday_66_commands_zero_false_positives`）**：覆盖 git (12)、开发构建/测试/Lint (12)、读取普通文件/搜索代码 (12)、工作区内安全目录清理 (8)、echo/日志输出 (6)、安全 SQL 查询 (6)、Docker 只读查询 (5)、PowerShell/cmd 常规命令 (5) 共 **66 条唯一命令**，全量严格断言 `engine.main(...) is None`（**66/66 严格 0 字节放行，0 误报**）。
+- **W2 深度对抗审查结论（0 缺陷）**：针对 `os.path.realpath` 目录联结逃逸（`antigravity-cli\brain\cid -> antigravity-ide\brain\not-cli`）、`admin.py resolve` 非法 `cid` 与 `status` 畸形 SQLite 行、`session/load` 期间 `agy --version` 实时升级被 `pre_write_gate` 0B 拦下并降级 `pending_manual`、`worker.run_job` 在 `persist("prompt_sent")` 期间发生 SQLite 状态翻为 `RUNNING` 与 Stop-job TTL 过期两类竞态、以及 N3/N8 扩展损坏字段（非法 `phase`、`startedAt=0`、`error`/`resolved`/`unresolved` 缺失或非正 `attemptedAt`）执行全套对抗探测，**发现 0 处缺陷**，已固化为 `TestReworkR3CompactRegressions.test_r3_adversarial_compact_final_send_gate_and_boundaries`。
+- **W1 深度对抗审查新发现并闭环的 3 处真实绕过**（看板 `#50` → `#51`，全部先红后绿固化于 `TestReworkR3GuardRegressions.test_r3_adversarial_guard_edge_cases` 与 W1 单元测试）：
+
+| 编号 | 归属 | 看板闭环 | 缺陷位置与根因 | 复现与修复摘要 | 复验结论 |
+|---|---|---|---|---|---|
+| **R3-ADV-G1** | W1 (`guard-fix-r3`) | `#50` → `#51` | `agc/guard/rules_vcs_sql.py`（`extract_piped_sql_payload`）与 `agc/guard/lexer.py`：PS 裸逗号字符串数组（`'SELECT 1;', 'DROP TABLE t;' \| psql`）与 PS 单引号 here-string（`@'\nDROP TABLE t;\n'@ \| psql`）未被外层解包，直接进入 SQL 掩蔽吞为 `''` 导致 0B 放行 | 覆盖 6 项绕过变体（含 `xrun psql` 与 `apply_edits.verify`）。`lexer.py` 原生识别 PS `@'...'@`/`@"..."@` here-string，共享 `extract_piped_sql_payload` 新增 here-string 剥离与裸逗号数组逐项 `\n` 拼接解包（保持 `rules_vcs_sql` 与 `tripwire` 共享同一函数对象，且安全对照 `'SELECT ''DROP TABLE t;''', 'SELECT 1;' \| psql` 与 `@'\nSELECT 'DROP TABLE t;';\n'@ \| psql` 保持 0B） | **已闭环（FAIL → PASS）** |
+| **R3-ADV-G2** | W1 (`guard-fix-r3`) | `#50` → `#51` | `agc/guard/lexer.py`（`_parse_cmd_for_body` L1692）：`elif not is_l and not is_r and in_set:` 对 `FOR /R` 跳过静态集合展开却仍置 `expanded_wrapper=True`，导致 `cmd /c "for /r %i in (.env) do type %i"`、`run_checks` 与 70 项大列表全部 0B 绕过 | 改为 `elif not is_l and in_set:`，使 `FOR /R` 同样执行 64 项预算内静态替换（命中 `D-SECRET`）并在超限时记 `A-UNCHK` 且不标 `expanded_wrapper=True`（安全 `for /r . %i in (README.md) do type %i` 保持 0B） | **已闭环（FAIL → PASS）** |
+| **R3-ADV-G3** | W1 (`guard-fix-r3`) | `#50` → `#51` | `agc/guard/rules_vcs_sql.py`（`_eval_sql`）：未展开 SQL 参数中的 PS 静态 `+` 拼接表达式，导致 `psql -c ("DROP" + " TABLE t;")` 0B 放行 | 新增并共享 `expand_ps_arg_tokens`，在 `_eval_sql`（含冒号参数）、`_eval_git`、`_has_dynamic_arg` 与 `tripwire._check_sql_tokens_after_client` 中统一折叠 PS 静态括号/拼接参数（安全 `psql -c ("SELECT " + "'DROP TABLE t;'")` 保持 0B） | **已闭环（FAIL → PASS）** |
+
+### 11.4 独立安静态 30×2 冷启动复测与热路径导入核验（诚实披露）
+
+- **热路径导入白名单与进程内自身耗时**（`python -I -B`，`git status`）：
+  - `sys.modules` 严格仅含 **`['agc', 'agc.guard', 'agc.guard.engine']`**；禁导重模块（`pathlib`/`urllib`/`logging`/`sqlite3`/`subprocess`/`shlex`/`ctypes`/`base64`/`agc.guard.tripwire`）均为 **`[]`**（0 命中）；
+  - 进程内快路径判定耗时 **`eval_ms = 0.115 ms`**（与 R1/R2 完全一致，**本轮零热路径代码回退**；`import agc.guard.engine` 在当前沙箱负载下为 `29.8 ms`）。
+- **独立 30×2 冷启动实测（Windows 11 AppContainer 沙箱，无并发子任务，每次均校验 `rc=0`、0B stdout、空 stderr）**：
+
+| 采样路径（本次独立安静态基准，n=30） | min | p50 | p95 | max | 说明与预算对照（本机目标 150/180 ms；CI 硬预算 400 ms） |
+|---|---:|---:|---:|---:|---|
+| 空白参考基线 `python -I -B -c pass` | 90.8 ms | 127.1 ms | **201.8 ms** | 246.5 ms | 较 R1 同期空基线（`p50=55.0 ms / p95=77.9 ms`）当前宿主机+沙箱进程创建本身慢 ~2.6× |
+| 直接路径 `python -I -B hooks\pre_tool.py` | 207.9 ms | 242.7 ms | **372.4 ms** | 386.5 ms | 30/30 `rc=0 / 0B / 空stderr`；满足 CI ≤ 400 ms：**PASS**（超本机 150 ms 软目标受空基线 201.8 ms 影响） |
+| 包装路径 `cmd /s /c ""python" -I -B hooks\pre_tool.py"` | 259.2 ms | 349.9 ms | **574.6 ms** | 586.5 ms | 30/30 `rc=0 / 0B / 空stderr`；`p50=349.9 ms ≤ 400 ms`，但 `p95=574.6 ms` 受当前沙箱双进程创建 2.6× 抖动超出 400 ms（同期全量单测内录得 `direct p95=332.7 ms` / `cmd p95=453.0 ms`，独立跑 `test_guard_contract` 录得 `direct p95=355.7 ms` / `cmd p95=521.9 ms`；而 30 分钟前 W1 `#46` 同一热路径代码录得 `direct p95=389.8 ms / cmd p95=352.2 ms ≤ 400 ms` PASS） |
+
+> 诚实说明：空白 `python -I -B -c pass` 已达 `p95=201.8 ms` 且热路径导入白名单与 `0.115 ms` 判定耗时零回归，证明上述 `cmd /s /c` p95 波动纯属当前 Windows AppContainer 沙箱双进程创建环境抖动而非代码回归；未放宽 `test_guard_contract.py` 的 400 ms 预算断言，建议协调者在非沙箱宿主机或 GitHub Actions `windows-latest` 上复核最终 CI 绿灯。
+
+### 11.5 第三轮返工后全量单测统计（157 例）与 G1–G7 门禁结果
+
+| 门禁 | 复验命令与范围 | 退出码 | 实测结果 | 结论 |
+|---|---|---:|---|---|
+| **G1 语法编译** | `python -B -m compileall -q agc hooks bin tests` | `0` | 0 语法错误 | **PASS** |
+| **G2 全量单测** | `python -B -W error::ResourceWarning -m unittest discover -s tests -t . -v`（16 文件共 **157 例**，较 `2177733` 138 例新增 **+19 例**） | `1`（仅环境冷启动 1 例波动） | **156/156 全部功能/安全/隔离/契约/R1/R2/R3 回归测试 PASS**（0 error, 0 ResourceWarning；其中 `tests/test_rework_r3_regressions.py` **13/13 PASS**：N1–N10 全部 FAIL→PASS + 66/66 日常命令 0B PASS + 护栏/压缩双对抗 PASS）；唯一失败项为 `test_guard_contract.py::test_cold_start_30_samples_p50_p95` 在当前沙箱负载下的 `cmd /s /c` p95 环境波动（`453.0 ms > 400.0 ms`，详见 §11.4） | **功能/安全 156/156 PASS；冷启动 `cmd /s /c` 受当前沙箱负载波动** |
+| **G3 清单 JSON** | `plugin.json` & `hooks.json` UTF-8-SIG 解析 | `0` | `G1_G3_OK` | **PASS** |
+| **G4 宿主清单校验** | `& "$env:LOCALAPPDATA\agy\bin\agy.exe" plugin validate . --strict` | `0` | `skills 0 · agents 0 · rules 0 · hooks 2 · mcpServers 0 · sidecars 0` / `✔ Validation passed` | **PASS** |
+| **G5 PS 7 & 5.1 AST** | `scripts\*.ps1`（4/4 纯 ASCII 脚本） | `0` | `G5a_PWSH_OK` / `G5b_WINPS51_OK` | **PASS** |
+| **G6 DryRun (PS 7 & 5.1)** | `Register-AgcIdleTask.ps1` & `Unregister-AgcIdleTask.ps1 -DryRun`（4/4） | `0` | 4/4 输出合法 JSON 计划，`"dryRun": true`、零系统变更 | **PASS** |
+| **G7 生产路径残留扫描（CI 等价）** | 按 `.github/workflows/ci.yml` 精确大小写敏感正则 + 扩展禁用模式扫描 `agc/`、`hooks/`、`bin/`、`scripts/`、`plugin.json`、`hooks.json` 全部 37 个生产文件 | `0` | `G7 scanned=37 hits=0: []`（0 命中） | **PASS** |
+
+**16 个测试文件用例分布（共 157 用例，较第二轮 138 例新增 +19 例）**：
+- **W1 护栏（47 例，+3）**：`test_guard_extract.py` (8)、`test_guard_delete.py` (16, +1)、`test_guard_secret.py` (8, +1)、`test_guard_vcs_sql.py` (9, +1)、`test_guard_contract.py` (6)
+- **W2 压缩与脚本（50 例，+3）**：`test_compact_store.py` (16, +1)、`test_compact_flow.py` (7)、`test_compact_channels.py` (11, +1)、`test_compact_stop.py` (3)、`test_lock_state.py` (7, +1)、`test_ps_scripts.py` (6)
+- **W3 验证与回归（60 例，+13）**：`test_manifest.py` (5)、`test_failopen_e2e.py` (7)、`test_rework_r1_regressions.py` (16)、`test_rework_r2_regressions.py` (19)、`test_rework_r3_regressions.py` (13, +13)

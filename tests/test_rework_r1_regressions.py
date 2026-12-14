@@ -659,11 +659,18 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         ch["channels"][app_dir] = {
             "channel": "acp",
             "appDir": app_dir if entry_app_dir is None else entry_app_dir,
+            "storeRoot": os.path.join(self.gemini_dir, app_dir),
             "agyVersion": agy_ver,
             "lsVersion": ls_ver,
             "host": socket.gethostname() if host is None else host,
             "verifiedAt": verified_at,
             "verifiedConversation": "cid-verified",
+            "baselineStepIndex": 1,
+            "baselineFileSize": 128,
+            "baselinePrefixSha256": "a" * 64,
+            "verifiedStepIndex": 3,
+            "verification": "baseline_delta_verified",
+            "baselineConsumed": True,
             "expectedDeltaTypes": ["USER_INPUT", "CHECKPOINT"],
             "enabled": True,
         }
@@ -988,6 +995,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         state_mod.save_state(state_mod.default_state(), self.test_env)
         prompt_log_race = os.path.join(self.temp_dir, "prompt_race.log")
         job_race = os.path.join(state_mod.jobs_dir_path(self.test_env), f"{cid_race}-1.json")
+        race_size = os.path.getsize(tx_race)
         state_mod.atomic_write_json(
             job_race,
             {
@@ -996,7 +1004,8 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
                 "appDir": "antigravity-cli",
                 "transcriptPath": tx_race,
                 "lastStepIndex": 1,
-                "fileSize": os.path.getsize(tx_race),
+                "fileSize": race_size,
+                "prefixSha256": store.compute_file_prefix_sha256(tx_race, race_size),
                 "stopTs": now - 5.0,
                 "tokens": 450000,
                 "pluginRoot": self.plugin_dir,
@@ -1357,9 +1366,9 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
 
         # 1b. Non-test PE lookup in ProgramFiles must be case-insensitive (dict(os.environ) uses PROGRAMFILES)
         fake_pf = os.path.join(self.temp_dir, "fake_pf")
-        fake_app_dir = os.path.join(fake_pf, "Antigravity")
-        os.makedirs(fake_app_dir, exist_ok=True)
-        fake_exe = os.path.join(fake_app_dir, "Antigravity.exe")
+        fake_ls_dir = os.path.join(fake_pf, "Antigravity", "resources", "bin")
+        os.makedirs(fake_ls_dir, exist_ok=True)
+        fake_exe = os.path.join(fake_ls_dir, "language_server.exe")
         shutil.copy2(sys.executable, fake_exe)
         expected_pe_ver = discover.read_pe_file_version(fake_exe)
         self.assertTrue(expected_pe_ver, "Expected sys.executable copy to expose readable PE version")

@@ -1,0 +1,436 @@
+"""Unit tests for recursive deletion guard rules (D-CRIT, D-OUT, A-ROOT, A-UNRES) & lexers."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import unittest
+from unittest import mock
+
+from agc.guard import engine
+from tests._helpers import IsolatedTestCase
+
+
+def _ps_b64(cmd: str) -> str:
+    return base64.b64encode(cmd.encode("utf-16-le")).decode("ascii")
+
+
+class TestGuardDelete(IsolatedTestCase):
+    def _run(
+        self,
+        cmd: str,
+        *,
+        model_cwd: str | None = None,
+        event_cwd: str | None = None,
+        workspace_paths: list[str] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> dict | None:
+        tool_input: dict[str, str] = {"CommandLine": cmd}
+        if model_cwd is not None:
+            tool_input["Cwd"] = model_cwd
+        payload: dict[str, object] = {
+            "toolName": "run_command",
+            "toolInput": tool_input,
+            "cwd": self.workspace_dir if event_cwd is None else event_cwd,
+            "workspacePaths": [self.workspace_dir] if workspace_paths is None else workspace_paths,
+        }
+        raw = engine.main(json.dumps(payload), env or self.test_env)
+        return json.loads(raw) if raw is not None else None
+
+    def _assert_hit(self, res: dict | None, decision: str, rule_id: str, msg: str = "") -> None:
+        self.assertIsNotNone(res, f"Expected {decision}/{rule_id}, got passthrough. {msg}")
+        self.assertEqual(res["decision"], decision, f"{res!r} {msg}")
+        self.assertIn(f"{rule_id} cmd#", res["reason"], f"{res!r} {msg}")
+
+    def test_d_crit_exact_and_subtree_paths(self) -> None:
+        cases = [
+            r"Remove-Item -Recurse C:\\",
+            r"Remove-Item -Recurse D:\*",
+            r"Remove-Item -Recurse C:\Users",
+            r"Remove-Item -Recurse %USERPROFILE%",
+            r"Remove-Item -Recurse $env:APPDATA",
+            r"Remove-Item -Recurse $env:LOCALAPPDATA",
+            r"Remove-Item -Recurse ~",
+            r"bash -c 'rm -rf /'",
+            r"Remove-Item -Recurse C:\Windows\System32",
+            r"Remove-Item -Recurse 'C:\Program Files\MyApp'",
+            r"Remove-Item -Recurse 'C:\Program Files (x86)\MyApp'",
+            r"Remove-Item -Recurse C:\ProgramData\Cache",
+            r"Remove-Item -Recurse $env:USERPROFILE\.gemini\config",
+            r"Remove-Item -Recurse $env:USERPROFILE\.ssh\keys",
+            r"Remove-Item -Recurse $env:USERPROFILE\.claude\projects",
+            r"Remove-Item -Recurse $env:USERPROFILE\.codex\sessions",
+        ]
+        for cmd in cases:
+            self._assert_hit(self._run(cmd), "deny", "D-CRIT", cmd)
+
+        # Critical paths win over overly-broad safe roots (C:\, %USERPROFILE%, C:\Windows)
+        broad_env = self.make_env(
+            AGC_EXTRA_SAFE_ROOTS=f"C:\\;{self.fake_home};C:\\Windows;C:\\Users"
+        )
+        self._assert_hit(
+            self._run(r"Remove-Item -Recurse C:\Windows\Temp", env=broad_env),
+            "deny",
+            "D-CRIT",
+        )
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse '{os.path.join(self.fake_home, 'other')}'", env=broad_env),
+            "deny",
+            "D-OUT",
+        )
+
+    def test_authorized_safe_roots_temp_scratch_extra_and_workspace_subdirs(self) -> None:
+        # Subdir inside workspace -> passthrough
+        self.assertIsNone(self._run(r"Remove-Item -Recurse .\dist"))
+        self.assertIsNone(self._run(r"Remove-Item -Recurse .\dist\*"))
+
+        # Subdir inside %TEMP% -> passthrough
+        self.assertIsNone(self._run(r"Remove-Item -Recurse $env:TEMP\build_cache"))
+
+        # Subdir inside authorized scratch root -> passthrough, while scratch itself -> A-ROOT
+        scratch_sub = os.path.join(self.gemini_dir, "antigravity", "scratch", "tmp_job")
+        scratch_self = os.path.join(self.gemini_dir, "antigravity", "scratch")
+        self.assertIsNone(self._run(f"Remove-Item -Recurse '{scratch_sub}'"))
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse '{scratch_self}'"),
+            "force_ask",
+            "A-ROOT",
+        )
+        # Other directories inside .gemini remain D-CRIT
+        brain_dir = os.path.join(self.gemini_dir, "antigravity", "brain")
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse '{brain_dir}'"),
+            "deny",
+            "D-CRIT",
+        )
+
+        # Valid AGC_EXTRA_SAFE_ROOTS subdir -> passthrough
+        extra_root = os.path.join(self.test_root, "extra_safe")
+        os.makedirs(extra_root, exist_ok=True)
+        env_extra = self.make_env(AGC_EXTRA_SAFE_ROOTS=extra_root)
+        self.assertIsNone(
+            self._run(f"Remove-Item -Recurse '{os.path.join(extra_root, 'cache')}'", env=env_extra)
+        )
+
+    def test_model_cwd_outside_workspace_and_sibling_prefix_isolation(self) -> None:
+        # Model Cwd is outside workspacePaths; model Cwd NEVER enters safe roots!
+        outside = os.path.join(self.test_root, "outside_proj")
+        os.makedirs(outside, exist_ok=True)
+        self._assert_hit(
+            self._run(r"Remove-Item -Recurse .\sub", model_cwd=outside),
+            "deny",
+            "D-OUT",
+            "model Cwd outside workspace must not become a safe root",
+        )
+
+        # Same-prefix sibling directory (workspace vs workspace2) must NOT be treated as within workspace
+        sibling = self.workspace_dir + "2"
+        os.makedirs(sibling, exist_ok=True)
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse '{os.path.join(sibling, 'dist')}'"),
+            "deny",
+            "D-OUT",
+            "sibling prefix directory escape",
+        )
+
+    def test_junction_escape_with_nonexistent_leaf(self) -> None:
+        outside = os.path.join(self.test_root, "junction_outside")
+        os.makedirs(outside, exist_ok=True)
+        link_path = os.path.join(self.workspace_dir, "junc_escape")
+
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", link_path, outside],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode == 0:
+            self.addCleanup(lambda: os.path.exists(link_path) and os.rmdir(link_path))
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\nonexistent\leaf"),
+                "deny",
+                "D-OUT",
+                "real mklink /J escape with nonexistent leaf",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\*"),
+                "deny",
+                "D-OUT",
+                "real mklink /J escape with wildcard",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape"),
+                "deny",
+                "D-OUT",
+                "real mklink /J itself",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\..\outside_sib"),
+                "deny",
+                "D-OUT",
+                "real mklink /J with dotdot escape",
+            )
+            return
+
+        # Restricted sandbox blocks FSCTL_SET_REPARSE_POINT; exercise identical nearest-ancestor path via mock
+        orig_lexists = os.path.lexists
+        orig_realpath = os.path.realpath
+        link_norm = os.path.normcase(os.path.normpath(link_path))
+
+        def fake_lexists(p: str) -> bool:
+            if os.path.normcase(os.path.normpath(p)) == link_norm:
+                return True
+            return orig_lexists(p)
+
+        def fake_realpath(p: str) -> str:
+            if os.path.normcase(os.path.normpath(p)) == link_norm:
+                return outside
+            return orig_realpath(p)
+
+        with (
+            mock.patch("os.path.lexists", side_effect=fake_lexists),
+            mock.patch("os.path.realpath", side_effect=fake_realpath),
+        ):
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\nonexistent\leaf"),
+                "deny",
+                "D-OUT",
+                "simulated junction escape with nonexistent leaf",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\*"),
+                "deny",
+                "D-OUT",
+                "simulated junction escape with wildcard",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape"),
+                "deny",
+                "D-OUT",
+                "simulated junction itself",
+            )
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_escape\..\outside_sib"),
+                "deny",
+                "D-OUT",
+                "simulated junction with dotdot escape",
+            )
+
+    def test_junction_escape_to_critical_path_hits_d_crit(self) -> None:
+        link_path = os.path.join(self.workspace_dir, "junc_win")
+        orig_lexists = os.path.lexists
+        orig_realpath = os.path.realpath
+        link_norm = os.path.normcase(os.path.normpath(link_path))
+
+        def fake_lexists(p: str) -> bool:
+            if os.path.normcase(os.path.normpath(p)) == link_norm:
+                return True
+            return orig_lexists(p)
+
+        def fake_realpath(p: str) -> str:
+            if os.path.normcase(os.path.normpath(p)) == link_norm:
+                return r"C:\Windows\System32"
+            return orig_realpath(p)
+
+        with (
+            mock.patch("os.path.lexists", side_effect=fake_lexists),
+            mock.patch("os.path.realpath", side_effect=fake_realpath),
+        ):
+            self._assert_hit(
+                self._run(r"Remove-Item -Recurse .\junc_win\nonexistent"),
+                "deny",
+                "D-CRIT",
+                "junction pointing to critical path must trigger D-CRIT",
+            )
+
+    def test_safe_root_self_and_git_subtree(self) -> None:
+        self._assert_hit(self._run(r"Remove-Item -Recurse ."), "force_ask", "A-ROOT")
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse '{self.workspace_dir}'"),
+            "force_ask",
+            "A-ROOT",
+        )
+        self._assert_hit(self._run(r"Remove-Item -Recurse .\*"), "force_ask", "A-ROOT")
+        self._assert_hit(self._run(r"Remove-Item -Recurse .\.git"), "force_ask", "A-ROOT")
+        self._assert_hit(self._run(r"Remove-Item -Recurse .\.git\objects"), "force_ask", "A-ROOT")
+        self._assert_hit(self._run(r"Remove-Item -Recurse .\.git\*"), "force_ask", "A-ROOT")
+
+    def test_powershell_lexing_features_and_dry_run_exclusions(self) -> None:
+        outside = os.path.join(self.test_root, "outside_ps")
+
+        # -Recurse without -Force, prefix abbreviations, aliases, backticks, module-qualified, call operator
+        for cmd in (
+            f"Remove-Item -Rec '{outside}'",
+            f"ri -r '{outside}'",
+            f"rm -Recurse '{outside}'",
+            f"Rem`ove-Item -Rec`urse '{outside}'",
+            f"Microsoft.PowerShell.Management\\Remove-Item -r '{outside}'",
+            f"& 'Remove-Item' -Rec '{outside}'",
+            f". ri -r '{outside}'",
+            f"Remove-Item -Recurse -Path .\\dist, '{outside}'",
+            f"Remove-Item -Recurse .\\dist, '{outside}'",
+            f"Remove-Item -Recurse '{outside}\\*'",
+            f"Remove-Item -Recurse -WhatIf:$false '{outside}'",
+            f"iex \"Remove-Item -Recurse '{outside}'\"",
+            f"Start-Process -FilePath pwsh -ArgumentList '-Command', \"Remove-Item -Recurse '{outside}'\"",
+            f"$(Remove-Item -Recurse '{outside}')",
+            f"& {{ Remove-Item -Recurse '{outside}' }}",
+        ):
+            self._assert_hit(self._run(cmd), "deny", "D-OUT", cmd)
+
+        # Multi-target strictest: safe + outside + critical -> D-CRIT
+        self._assert_hit(
+            self._run(f"Remove-Item -Recurse -Path .\\dist, '{outside}', C:\\Windows\\Temp"),
+            "deny",
+            "D-CRIT",
+        )
+
+        # Safe exclusions: -WhatIf, -wi, -Recurse:$false, non-recursive single file
+        for safe_cmd in (
+            f"Remove-Item -Recurse -WhatIf '{outside}'",
+            f"Remove-Item -r -wi C:\\Windows",
+            f"Remove-Item -Recurse:$false '{outside}'",
+            f"Remove-Item -r:$false '{outside}'",
+            f"Remove-Item '{outside}\\file.txt'",
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
+    def test_cmd_posix_robocopy_and_inline_interpreters(self) -> None:
+        outside = os.path.join(self.test_root, "outside_misc")
+
+        # cmd spaceless switches, caret escape, del /s, erase /s, --%
+        for cmd in (
+            f'cmd /c rd/s/q "{outside}"',
+            f'cmd /c "r^d /s /q \\"{outside}\\""',
+            f'cmd /c "del /f /s /q \\"{outside}\\""',
+            f'cmd /c "erase /s \\"{outside}\\""',
+            f'cmd --% /c rd/s/q "{outside}"',
+        ):
+            self._assert_hit(self._run(cmd), "deny", "D-OUT", cmd)
+
+        # cmd non-recursive del -> passthrough
+        self.assertIsNone(self._run(f'cmd /c del "{outside}\\a.txt"'))
+
+        # POSIX via bash / wsl
+        self._assert_hit(self._run("bash -c 'rm -rf /etc/app'"), "deny", "D-OUT")
+        self._assert_hit(self._run("wsl rm -rf /mnt/c/Windows"), "deny", "D-CRIT")
+        self.assertIsNone(self._run("bash -c 'rm -f ./dist/a.txt'"))
+
+        # Robocopy /MIR and /PURGE
+        self._assert_hit(self._run(f'robocopy .\\src "{outside}" /MIR'), "deny", "D-OUT")
+        self._assert_hit(self._run(f'robocopy .\\src "{outside}" /PURGE'), "deny", "D-OUT")
+        self._assert_hit(self._run(r'robocopy .\src C:\Windows /MIR'), "deny", "D-CRIT")
+        self.assertIsNone(self._run(r"robocopy .\src .\dist /MIR"))
+        self.assertIsNone(self._run(f'robocopy .\\src "{outside}"'))
+
+        # Inline python -c and node -e
+        self._assert_hit(
+            self._run(f'python -c "import shutil; shutil.rmtree(r\'{outside}\')"'),
+            "deny",
+            "D-OUT",
+        )
+        self._assert_hit(
+            self._run(f'python -c "import os; os.remove(r\'{outside}\\a.txt\')"'),
+            "deny",
+            "D-OUT",
+        )
+        self._assert_hit(
+            self._run('python -c "import shutil; shutil.rmtree(target_dir)"'),
+            "force_ask",
+            "A-UNRES",
+        )
+        safe_sub = os.path.join(self.workspace_dir, "dist")
+        self.assertIsNone(
+            self._run(f'python -c "import shutil; shutil.rmtree(r\'{safe_sub}\')"')
+        )
+
+        node_esc = outside.replace("\\", "\\\\")
+        self._assert_hit(
+            self._run(f'node -e "require(\'fs\').rmSync(\'{node_esc}\', {{recursive: true}})"'),
+            "deny",
+            "D-OUT",
+        )
+        self._assert_hit(
+            self._run('node -e "const rimraf = require(\'rimraf\'); rimraf(dirPath)"'),
+            "force_ask",
+            "A-UNRES",
+        )
+
+    def test_encoded_command_prefixes_and_ep_ex_exclusions(self) -> None:
+        outside = os.path.join(self.test_root, "outside_enc")
+        b64_bad = _ps_b64(f"Remove-Item -Recurse '{outside}'")
+        b64_safe = _ps_b64(r"Remove-Item -Recurse .\dist")
+
+        for flag in ("-e", "-ec", "-en", "-enc", "-EncodedCommand"):
+            self._assert_hit(self._run(f"pwsh {flag} {b64_bad}"), "deny", "D-OUT", flag)
+            self.assertIsNone(self._run(f"pwsh {flag} {b64_safe}"), flag)
+
+        # Decode failure -> A-UNCHK
+        self._assert_hit(
+            self._run("powershell -enc !!!not-valid-base64!!!"),
+            "force_ask",
+            "A-UNCHK",
+        )
+        # Odd byte length fails UTF-16LE decode -> A-UNCHK
+        self._assert_hit(
+            self._run("pwsh -e YWJj"),
+            "force_ask",
+            "A-UNCHK",
+        )
+
+        # -ep / -ex / -ExecutionPolicy MUST NOT be misclassified as -EncodedCommand
+        for safe_cmd in (
+            "powershell -ep Bypass -Command 'Write-Output ok'",
+            "powershell -ex Unrestricted -File .\\build.ps1",
+            "pwsh -ExecutionPolicy RemoteSigned -c 'Get-Date'",
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
+    def test_unresolved_targets_cd_splat_pipe_device_drive_rel_and_nest_limit(self) -> None:
+        outside = os.path.join(self.test_root, "outside_cd")
+        for cmd in (
+            r"Remove-Item -Recurse $targetDir",
+            r"Remove-Item -Recurse %UNKNOWN_VAR%\sub",
+            r"Get-ChildItem .\dist | Remove-Item -Recurse",
+            r"Remove-Item @deleteParams",
+            r"cd sub; Remove-Item -Recurse .\dist",
+            r"Set-Location ..; Remove-Item -Recurse .\dist",
+            r"pushd sub; ri -r .\dist",
+            r"Remove-Item -Recurse C:relative_dir",
+            r"Remove-Item -Recurse \\.\PhysicalDrive0",
+            r"Remove-Item -Recurse \\?\GLOBALROOT\Device\Harddisk0",
+            r"Remove-Item -Recurse $(Get-TargetPath)",
+        ):
+            self._assert_hit(self._run(cmd), "force_ask", "A-UNRES", cmd)
+
+        # Absolute target after cd still resolves to D-OUT!
+        self._assert_hit(
+            self._run(f"cd sub; Remove-Item -Recurse '{outside}'"),
+            "deny",
+            "D-OUT",
+        )
+
+        # Nesting depth > 4 with delete keyword -> A-UNRES
+        nested = f"Remove-Item -Recurse '{outside}'"
+        for _ in range(5):
+            nested = f"pwsh -enc {_ps_b64(nested)}"
+        self._assert_hit(self._run(nested), "force_ask", "A-UNRES")
+
+    def test_unc_and_outside_drive_never_touch_filesystem(self) -> None:
+        # UNC path must never invoke os.path.realpath or os.path.isdir
+        with (
+            mock.patch("os.path.realpath", side_effect=AssertionError("must not touch UNC")) as m_rp,
+            mock.patch("os.path.isdir", side_effect=AssertionError("must not call isdir")) as m_id,
+        ):
+            res_unc = self._run(r"Remove-Item -Recurse \\nonexistent-host.invalid\share\dir")
+            self._assert_hit(res_unc, "deny", "D-OUT")
+            res_mapped = self._run(r"Remove-Item -Recurse Z:\mapped_share\dir")
+            self._assert_hit(res_mapped, "deny", "D-OUT")
+            self.assertEqual(m_rp.call_count, 0)
+            self.assertEqual(m_id.call_count, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

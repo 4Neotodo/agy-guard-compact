@@ -341,6 +341,150 @@ class TestGuardSecret(IsolatedTestCase):
             self.assertIsNone(self._run(safe_call), safe_call)
             self.assertIsNone(self._run(safe_call, origin_mcp=True), f"mcp {safe_call}")
 
+    def test_r4_r3e_combined_flags_pipeline_and_r3g_cmd_for_modifiers(self) -> None:
+        from agc.guard import lexer, rules_secret
+
+        # R3E: combined short flags with attached -e/-f and unknown flags
+        for cmd in (
+            "rg -nefoo .env README.md",
+            "grep -iefoo .env",
+            "rg -nf.env README.md",
+            "grep -nf.env README.md",
+            "sed -ne'1p' .env",
+            "Get-Item .env | Get-Content",
+            "gi .env | gc",
+            "Get-ChildItem .env | cat",
+            "gci .env | type",
+            "ls .env | Get-Content",
+            "dir .env | gc",
+            "Get-ChildItem -Filter .env | Get-Content",
+            "Get-Item .env | Where-Object { $_ } | Get-Content",
+            "Resolve-Path .env | Get-Content",
+        ):
+            self._assert_secret_deny(cmd)
+
+        for trip_cmd in (
+            "rg -nefoo (Join-Path . .env)",
+            "rg -Zfoo .env",
+            "grep --unknown-opt .env",
+            "Get-Item (Join-Path . .env) | Get-Content",
+            "Get-Item .env | xrun Get-Content",
+            "Get-Item .env | ForEach-Object { Get-Content $_ }",
+        ):
+            res = self._run(trip_cmd)
+            self.assertIsNotNone(res, trip_cmd)
+            self.assertEqual(res["decision"], "force_ask", f"{trip_cmd}: {res!r}")
+            self.assertIn("A-TRIP cmd#1:", res["reason"], f"{trip_cmd}: {res!r}")
+
+        # Positive-proof invariants: empty targets, pipe-in, unknown flags, dynamic args NEVER sign verified_secret_safe
+        for unverified in (
+            "rg -nefoo",
+            "rg -Zfoo README.md",
+            "Get-ChildItem | gc",
+            "Get-Item README.md | Get-Content",
+            "cat $file",
+            "rg -nefoo (Join-Path . README.md)",
+        ):
+            plan = lexer.expand_command(unverified, shell="ps")
+            rules_secret.evaluate(plan, unit_base=self.workspace_dir, environ=self.test_env)
+            reader_segs = [
+                s
+                for s in plan.segments
+                if s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) in ("rg", "gc", "get-content", "cat")
+            ]
+            self.assertTrue(reader_segs, unverified)
+            for rseg in reader_segs:
+                self.assertFalse(rseg.verified_secret_safe, unverified)
+
+        # Safe controls stay 0B
+        for safe_cmd in (
+            "rg -nefoo README.md",
+            "grep -iefoo README.md",
+            "grep -F .env README.md",
+            "Get-Item README.md | Get-Content",
+            "Get-ChildItem .env.example | Get-Content",
+            'Write-Output "ok"',
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
+        # R3G: cmd FOR %~<var> quote-strip substitution vs unreplaced modifiers -> A-UNCHK & expanded_wrapper=False
+        for cmd in (
+            'cmd /c "for /r %i in (.env) do type %~i"',
+            'cmd /c "for %i in (.env) do call type %~i>log"',
+            'cmd /c "for %i in (.env) do type %%~i"',
+            'cmd /c "for %i in (.env) do type %~i & echo %~fi"',
+        ):
+            self._assert_secret_deny(cmd)
+
+        for mod_cmd in (
+            'cmd /c "for %i in (.env) do type %~fi"',
+            'cmd /c "for %i in (.env) do type %~nxi"',
+            'cmd /c "for %i in (.env) do type %~$PATH:i"',
+            'cmd /c "for %f in (.env) do type %~ff"',
+        ):
+            res_m = self._run(mod_cmd)
+            self.assertIsNotNone(res_m, mod_cmd)
+            self.assertEqual(res_m["decision"], "force_ask", f"{mod_cmd}: {res_m!r}")
+            self.assertIn("A-UNCHK cmd#1:", res_m["reason"], f"{mod_cmd}: {res_m!r}")
+            plan_m = lexer.expand_command(mod_cmd, shell="ps")
+            for_segs = [
+                s
+                for s in plan_m.segments
+                if s.shell == "cmd" and s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) == "for"
+            ]
+            self.assertTrue(for_segs, mod_cmd)
+            for fseg in for_segs:
+                self.assertFalse(fseg.expanded_wrapper, mod_cmd)
+
+        self.assertIsNone(self._run('cmd /c "for %i in (README.md) do type %~i"'))
+
+        # R4-ADV-G1: cmd FOR /F native file-reading set (plain & usebackq)
+        for cmd in (
+            'cmd /c "for /f %i in (.env) do echo %i"',
+            """cmd /c 'for /f "delims=" %i in (.env) do echo %i'""",
+            """cmd /c 'for /f "usebackq delims=" %i in (".env") do echo %i'""",
+            """cmd /c 'for /f "usebackq" %i in ("a.txt" ".env") do echo %i'""",
+        ):
+            self._assert_secret_deny(cmd)
+            self._assert_secret_deny(cmd, origin_mcp=True)
+
+        for safe_for_f in (
+            'cmd /c "for /f %i in (README.md) do echo %i"',
+            """cmd /c 'for /f "delims=" %i in (README.md) do echo %i'""",
+            """cmd /c 'for /f "delims=" %i in ("literal .env") do echo %i'""",
+        ):
+            self.assertIsNone(self._run(safe_for_f), safe_for_f)
+
+        # R4-ADV-G2: Same-command variable indirection across PS, cmd, POSIX, and cross-shell $env:
+        for indir_cmd in (
+            "$p='.env'; cat $p",
+            "$p='.env'; Get-Content $p",
+            "$p='.env'; rg foo $p",
+            "$p='.env'; $q=$p; cat $q",
+            "$a='.'; $b='env'; cat \"$a$b\"",
+            "Set-Variable p .env; Get-Content $p",
+            "$c='cat'; $p='.env'; & $c $p",
+            "$env:F='.env'; cmd /c \"type %F%\"",
+            'cmd /c "set F=.env && type %F%"',
+            'cmd /c "set F=.env && for /f %i in (%F%) do echo %i"',
+            'bash -c "p=.env; cat $p"',
+            'bash -c "export p=.env; cat $p"',
+        ):
+            res_i = self._run(indir_cmd)
+            self.assertIsNotNone(res_i, indir_cmd)
+            self.assertIn(res_i["decision"], ("deny", "force_ask"), f"{indir_cmd}: {res_i!r}")
+            self.assertTrue(
+                "D-SECRET cmd#" in res_i["reason"] or "A-TRIP cmd#" in res_i["reason"],
+                f"{indir_cmd}: {res_i!r}",
+            )
+
+        for safe_indir in (
+            "$p='README.md'; cat $p",
+            "$p='.env'; echo $p",
+            "echo 'never read .env'; cat README.md",
+        ):
+            self.assertIsNone(self._run(safe_indir), safe_indir)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ DRIVE_REMOVABLE = 2
 DRIVE_FIXED = 3
 DRIVE_REMOTE = 4
 _CONFIRMED_LOCAL_DRIVE_TYPES = frozenset({DRIVE_REMOVABLE, DRIVE_FIXED})
-_CMD_LOOP_VAR_RE = re.compile(r"%%?(?:~[A-Za-z$]+)?[A-Za-z0-9*]")
+_CMD_LOOP_VAR_RE = re.compile(r"%%?(?:~[A-Za-z0-9_$:]*)?[A-Za-z0-9*]")
 
 
 class TargetAssessment:

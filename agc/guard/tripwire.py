@@ -13,8 +13,10 @@ import re
 
 from agc.guard import lexer
 from agc.guard.rules_vcs_sql import (
+    eval_sql_arg_tokens,
     expand_ps_arg_tokens,
     extract_piped_sql_payload,
+    extract_sql_arg_payloads,
     has_dangerous_sql,
 )
 
@@ -155,11 +157,39 @@ _EXACT_SECRET_NAMES = frozenset(
 _SECRET_EXTS = (".ppk", ".pem", ".key", ".pfx", ".p12")
 
 _BACKTICK_WORD_RE = re.compile(r"`(?=[A-Za-z0-9_./\\-])")
-_SHORT_RM_REC_RE = re.compile(r"^-[rfivdRFIVD]{2,6}$")
+_SHORT_RM_REC_RE = re.compile(r"^-[A-Za-z]{2,8}$")
+_NON_REC_DELETE_PARAMS = frozenset(
+    {
+        "force",
+        "for",
+        "forc",
+        "filter",
+        "erroraction",
+        "errorvariable",
+        "credential",
+        "stream",
+        "verbose",
+        "verb",
+        "confirm",
+        "outbuffer",
+        "progressaction",
+        "whatif",
+        "path",
+        "literalpath",
+        "exclude",
+        "include",
+        "dir",
+        "interactive",
+        "preserve-root",
+    }
+)
 _SHORT_GIT_CLEAN_F_RE = re.compile(r"^-[A-Za-z]*f[A-Za-z]*$")
 _SHORT_GIT_PUSH_FD_RE = re.compile(r"^-[A-Za-z]*[fd][A-Za-z]*$")
 _PURE_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9_-]+$")
 _READALL_RE = re.compile(r"(?i)\bReadAll(?:Text|Lines|Bytes)\b")
+_PS_VAR_SUB_RE = re.compile(r"\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_:]*))")
+_CMD_VAR_SUB_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_()-]*)%|!([A-Za-z_][A-Za-z0-9_]*)!")
+_POSIX_VAR_SUB_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _SEP_CHARS = frozenset(" \t\r\n;|&(){}[],\'\"`")
 _STREAM_NUM_CHARS = frozenset("0123456789*")
 
@@ -363,7 +393,10 @@ def _is_recurse_flag_token(tok: str) -> bool:
                 return False
             return True
         if not sep and _SHORT_RM_REC_RE.match(tok) and ("r" in tok[1:] or "R" in tok[1:]):
-            return True
+            if name not in _NON_REC_DELETE_PARAMS and not any(
+                p.startswith(name) and len(name) >= 3 for p in _NON_REC_DELETE_PARAMS
+            ):
+                return True
         return False
     if tl.startswith("/"):
         parts = [p for p in tl.split("/") if p]
@@ -433,19 +466,45 @@ def _split_words(norm_text: str) -> list[str]:
     return out
 
 
-def _check_cat1_secret(norm_text: str, words: list[str]) -> bool:
+_PIPE_DIRECT_FILE_READERS = frozenset({"gc", "get-content", "cat", "type", "xargs"})
+
+
+def _check_cat1_secret(
+    norm_text: str,
+    words: list[str],
+    *,
+    has_pipe_in: bool = False,
+    prev_raw: str = "",
+    pipe_prev_raws: list[str] | None = None,
+) -> bool:
     has_verb = bool(_READALL_RE.search(norm_text))
-    if not has_verb:
-        for w in words:
-            base = _strip_cmd_basename(w)
-            if base in _TRIP_SECRET_VERBS:
-                has_verb = True
-                break
+    has_direct_pipe_reader = False
+    for w in words:
+        base = _strip_cmd_basename(w)
+        if base in _TRIP_SECRET_VERBS:
+            has_verb = True
+        if base in _PIPE_DIRECT_FILE_READERS:
+            has_direct_pipe_reader = True
     if not has_verb:
         return False
     for w in words:
         if _is_tripwire_secret_path(w):
             return True
+    if has_pipe_in:
+        upstreams = pipe_prev_raws if pipe_prev_raws else ([prev_raw] if prev_raw else [])
+        for up in upstreams:
+            up_norm = normalize_for_tripwire(up)
+            up_words = _split_words(up_norm)
+            if not up_words:
+                continue
+            up_head = _strip_cmd_basename(up_words[0])
+            # Ignore pure print commands piped into text filters (e.g. echo "note .env" | grep foo)
+            # unless downstream is a direct file-path reader (Get-Content/gc/cat/type/xargs).
+            if up_head in _SAFE_PRINT_CMDS and not has_direct_pipe_reader:
+                continue
+            for w in up_words:
+                if _is_tripwire_secret_path(w):
+                    return True
     return False
 
 
@@ -546,38 +605,7 @@ def _check_sql_tokens_after_client(toks: list[lexer.Token], shell: str = "ps") -
             break
     if sql_idx == -1:
         return False
-    for tok in toks[sql_idx + 1 :]:
-        v = tok.value
-        if not v:
-            continue
-        if v.startswith("-") and not tok.quoted:
-            if _PURE_CLI_FLAG_RE.match(v):
-                continue
-            if "=" in v:
-                _, _, rhs = v.partition("=")
-                if rhs and has_dangerous_sql(rhs):
-                    return True
-            if ":" in v:
-                if shell == "ps":
-                    val_tok = lexer.split_ps_colon_value(tok)
-                    if val_tok is not None:
-                        for sub in expand_ps_arg_tokens(val_tok, "ps"):
-                            if sub.value and has_dangerous_sql(sub.value):
-                                return True
-                else:
-                    _, _, rhs = v.partition(":")
-                    if rhs and has_dangerous_sql(rhs):
-                        return True
-            if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
-                if has_dangerous_sql(v[2:]):
-                    return True
-            if has_dangerous_sql(v):
-                return True
-            continue
-        for sub in expand_ps_arg_tokens(tok, shell):
-            if sub.value and has_dangerous_sql(sub.value):
-                return True
-    return False
+    return eval_sql_arg_tokens(toks[sql_idx + 1 :], shell=shell)
 
 
 def _check_cat5_sql(
@@ -619,6 +647,7 @@ def _scan_text_and_tokens(
     *,
     has_pipe_in: bool = False,
     prev_raw: str = "",
+    pipe_prev_raws: list[str] | None = None,
     shell: str = "ps",
 ) -> set[int]:
     norm = _strip_tripwire_call_prefix(normalize_for_tripwire(raw_text), shell)
@@ -629,7 +658,13 @@ def _scan_text_and_tokens(
         return set()
 
     hits: set[int] = set()
-    if 1 not in covered and _check_cat1_secret(norm, words):
+    if 1 not in covered and _check_cat1_secret(
+        norm,
+        words,
+        has_pipe_in=has_pipe_in,
+        prev_raw=prev_raw,
+        pipe_prev_raws=pipe_prev_raws,
+    ):
         hits.add(1)
     if 2 not in covered and _check_cat2_delete(words):
         hits.add(2)
@@ -681,7 +716,7 @@ _PURE_READ_OR_SEARCH_CMDS = frozenset(
     }
 )
 _GIT_INJECTABLE_FLAGS = frozenset(
-    {"-c", "--config-env", "--exec", "--receive-pack", "--upload-pack"}
+    {"-c", "--config-env", "--exec", "--exec-path", "--receive-pack", "--upload-pack"}
 )
 
 
@@ -695,7 +730,7 @@ def _git_has_injectable_flag(tokens: list[lexer.Token]) -> bool:
             return True
         if v.startswith("-c") and len(v) > 2:
             return True
-        if vl.startswith(("--config-env=", "--exec=", "--receive-pack=", "--upload-pack=")):
+        if vl.startswith(("--config-env=", "--exec=", "--exec-path=", "--receive-pack=", "--upload-pack=")):
             return True
     return False
 
@@ -727,6 +762,140 @@ def _has_cmd_unquoted_ps_syntax(raw: str) -> bool:
     return False
 
 
+def _expand_str_with_env_map(
+    text: str, shell: str, env_map: dict[tuple[str, str], str]
+) -> tuple[str, bool]:
+    """Expand same-command assigned variables from env_map inside text for tripwire scanning."""
+    if not text or not env_map:
+        return text, False
+    changed = False
+
+    if shell == "ps":
+        def _repl_ps(m: re.Match[str]) -> str:
+            nonlocal changed
+            nm = (m.group(1) or m.group(2) or "").lower()
+            val = env_map.get(("ps", nm))
+            if val is None and nm.startswith("env:"):
+                val = env_map.get(("cmd", nm[4:]))
+            if val is not None:
+                changed = True
+                return val
+            return m.group(0)
+
+        return _PS_VAR_SUB_RE.sub(_repl_ps, text), changed
+
+    if shell == "cmd":
+        def _repl_cmd(m: re.Match[str]) -> str:
+            nonlocal changed
+            nm = (m.group(1) or m.group(2) or "").lower()
+            val = env_map.get(("cmd", nm))
+            if val is None:
+                val = env_map.get(("ps", "env:" + nm))
+            if val is not None:
+                changed = True
+                return val
+            return m.group(0)
+
+        return _CMD_VAR_SUB_RE.sub(_repl_cmd, text), changed
+
+    # posix
+    def _repl_posix(m: re.Match[str]) -> str:
+        nonlocal changed
+        nm = m.group(1) or m.group(2) or ""
+        val = env_map.get(("posix", nm))
+        if val is None:
+            val = env_map.get(("ps", "env:" + nm.lower()))
+        if val is not None:
+            changed = True
+            return val
+        return m.group(0)
+
+    return _POSIX_VAR_SUB_RE.sub(_repl_posix, text), changed
+
+
+def _unwrap_assigned_rhs(shell: str, raw_rhs: str, env_map: dict[tuple[str, str], str]) -> str:
+    """Resolve one shell quote layer (and chained same-command vars) of an assigned variable RHS."""
+    s = raw_rhs.strip()
+    if not s:
+        return ""
+    if shell == "ps":
+        if s.startswith("@"):
+            hs = lexer._find_ps_herestring_end(s, 0)
+            if hs is not None and hs[2] == len(s):
+                body = s[hs[0] : hs[1]]
+                if not hs[3]:
+                    body, _ = _expand_str_with_env_map(body, "ps", env_map)
+                return body
+        if s[0] in lexer.PS_QUOTE_CHARS:
+            val, end_i, quoted, qchar = lexer._read_ps_token(s, 0)
+            if quoted and end_i == len(s):
+                if qchar == '"':
+                    val, _ = _expand_str_with_env_map(val, "ps", env_map)
+                return val
+        if "+" in s:
+            collapsed = lexer._collapse_static_ps_concat(s)
+            if collapsed != s:
+                collapsed, _ = _expand_str_with_env_map(collapsed, "ps", env_map)
+                return collapsed
+        val, _ = _expand_str_with_env_map(s, "ps", env_map)
+        return val
+    if shell == "cmd":
+        val, _ = _expand_str_with_env_map(s, "cmd", env_map)
+        return val
+    val, _ = _expand_str_with_env_map(s, "posix", env_map)
+    return val
+
+
+def _update_env_map_from_seg(seg: lexer.CommandSegment, env_map: dict[tuple[str, str], str]) -> None:
+    if not seg.assigned_vars:
+        return
+    for var_name, raw_rhs in seg.assigned_vars:
+        resolved = _unwrap_assigned_rhs(seg.shell, raw_rhs, env_map)
+        if seg.shell == "ps":
+            nl = var_name.lower()
+            env_map[("ps", nl)] = resolved
+            if nl.startswith("env:") and len(nl) > 4:
+                env_map[("cmd", nl[4:])] = resolved
+                env_map[("posix", var_name[4:])] = resolved
+        elif seg.shell == "cmd":
+            env_map[("cmd", var_name.lower())] = resolved
+        else:
+            env_map[("posix", var_name)] = resolved
+
+
+def _resolve_seg_with_env_map(
+    seg: lexer.CommandSegment,
+    env_map: dict[tuple[str, str], str],
+) -> tuple[str, list[lexer.Token], list[str], bool]:
+    """Substitute same-command assigned variables into an unverified segment's tokens & redirs."""
+    if not env_map:
+        return seg.raw, seg.tokens, seg.redirs_in, False
+    any_changed = False
+    new_toks: list[lexer.Token] = []
+    for tok in seg.tokens:
+        if seg.shell in ("ps", "posix") and tok.quote_char == "'":
+            new_toks.append(tok)
+            continue
+        sub_val, chg = _expand_str_with_env_map(tok.value, seg.shell, env_map)
+        if chg:
+            any_changed = True
+            new_toks.append(lexer.Token(sub_val, sub_val, True, '"'))
+        else:
+            new_toks.append(tok)
+
+    new_redirs: list[str] = []
+    for r in seg.redirs_in:
+        sr, chg = _expand_str_with_env_map(r, seg.shell, env_map)
+        if chg:
+            any_changed = True
+        new_redirs.append(sr)
+
+    if not any_changed:
+        return seg.raw, seg.tokens, seg.redirs_in, False
+    resolved_raw = " ".join(t.value for t in new_toks)
+    return resolved_raw, new_toks, new_redirs, True
+
+
 def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegment, set[int]]]:
     """Return list of (segment, hit_categories) for every uncovered segment triggering A-TRIP.
 
@@ -736,7 +905,9 @@ def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegm
     verified safe.
     """
     hits: list[tuple[lexer.CommandSegment, set[int]]] = []
+    env_map: dict[tuple[str, str], str] = {}
     for seg in plan.segments:
+        _update_env_map_from_seg(seg, env_map)
         if seg.expanded_wrapper:
             continue
         cmd = lexer.normalize_cmd_name(seg.tokens[0].value) if seg.tokens else ""
@@ -767,8 +938,31 @@ def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegm
             covered,
             has_pipe_in=seg.has_pipe_in,
             prev_raw=seg.prev_raw,
+            pipe_prev_raws=seg.pipe_prev_raws,
             shell=seg.shell,
         )
+        # Same-command variable indirection: if an unverified consumer segment references a variable
+        # assigned earlier in the same command, substitute assigned values and re-scan.
+        if not seg_hits and env_map and (
+            any(lexer.is_dynamic_token(t, seg.shell) for t in seg.tokens)
+            or any(
+                lexer.is_dynamic_token(lexer.Token(r, r, False, ""), seg.shell)
+                for r in seg.redirs_in
+            )
+        ):
+            res_raw, res_toks, res_redirs, changed = _resolve_seg_with_env_map(seg, env_map)
+            if changed:
+                seg_hits = _scan_text_and_tokens(
+                    res_raw,
+                    res_toks,
+                    covered,
+                    has_pipe_in=seg.has_pipe_in,
+                    prev_raw=seg.prev_raw,
+                    pipe_prev_raws=seg.pipe_prev_raws,
+                    shell=seg.shell,
+                )
+                if 1 not in covered and any(_is_tripwire_secret_path(r) for r in res_redirs):
+                    seg_hits.add(1)
         if seg_hits:
             hits.append((seg, seg_hits))
     return hits

@@ -641,6 +641,46 @@ class TestGuardDelete(IsolatedTestCase):
             "A-TRIP",
         )
 
+    def test_r4_positive_proof_whitelist_delete_invariants(self) -> None:
+        from agc.guard import lexer, paths, rules_delete
+
+        # Unknown option on recursive delete MUST NOT sign verified_delete_safe=True -> hits A-TRIP
+        self._assert_hit(
+            self._run(r"Remove-Item -Recurse -UnknownFlag .\dist"),
+            "force_ask",
+            "A-TRIP",
+        )
+        # Piped input into recursive delete MUST NOT sign verified_delete_safe=True -> hits A-TRIP
+        self._assert_hit(
+            self._run(r"Get-ChildItem .\dist | Remove-Item -Recurse .\dist"),
+            "force_ask",
+            "A-TRIP",
+        )
+        # Dynamic variable in non-recursive delete MUST NOT sign verified_delete_safe=True
+        plan_dyn = lexer.expand_command(r"$f='-Recurse'; Remove-Item $f C:\Outside", shell="ps")
+        safe_roots = paths.compute_safe_roots([self.workspace_dir], self.workspace_dir, self.test_env)
+        rules_delete.evaluate(
+            plan_dyn,
+            unit_base=self.workspace_dir,
+            unit_unknown=False,
+            safe_roots=safe_roots,
+            environ=self.test_env,
+        )
+        ri_segs = [
+            s for s in plan_dyn.segments if s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) == "remove-item"
+        ]
+        self.assertTrue(ri_segs)
+        self.assertFalse(ri_segs[0].verified_delete_safe)
+
+        # R4-ADV-G2 & R4-ADV-G3: variable-indirected recursive flag & rm unknown short bundle with r/R
+        self._assert_hit(self._run(r"$f='-Recurse'; Remove-Item $f C:\Outside"), "force_ask", "A-TRIP")
+        self._assert_hit(self._run(r"rm -rZ C:\Outside"), "deny", "D-OUT")
+        self._assert_hit(self._run(r"rm -rx C:\Outside"), "deny", "D-OUT")
+        self._assert_hit(self._run(r"xrun rm -rZ C:\Outside"), "force_ask", "A-TRIP")
+        # Known PS non-recursive params containing 'r' (-Force, -ErrorAction) must remain 0B
+        self.assertIsNone(self._run(r"Remove-Item -Force .\temp_report.txt"))
+        self.assertIsNone(self._run(r"rm -rf .\dist"))
+
 
 if __name__ == "__main__":
     unittest.main()

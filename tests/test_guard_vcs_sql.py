@@ -296,6 +296,81 @@ class TestGuardVcsSql(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_adv), safe_adv)
 
+    def test_r4_r3d_dynamic_git_docker_and_r3f_sql_subexpressions(self) -> None:
+        from agc.guard import lexer, rules_vcs_sql, tripwire
+
+        # Shared R3F SQL arg extractor identity (zero drift between rules_vcs_sql & tripwire)
+        self.assertIs(tripwire.extract_sql_arg_payloads, rules_vcs_sql.extract_sql_arg_payloads)
+        self.assertIs(tripwire.eval_sql_arg_tokens, rules_vcs_sql.eval_sql_arg_tokens)
+
+        # R3D: dynamic tokens / unknown options before git/docker subcommand
+        for cmd, rule_id in (
+            ("$opts='--no-pager'; git $opts reset --hard", "A-GITD"),
+            ("$opts='--no-pager'; git $opts push origin feat --force", "A-PUSHF"),
+            ("$opts='--no-pager'; git $opts clean -fd", "A-GITD"),
+            ("$opts='-C'; git $opts repo push origin main", "A-PUSHM"),
+            ("$opts='-C'; git $opts repo checkout -- .", "A-GITD"),
+            ("git ${opts} reset --hard", "A-GITD"),
+            ("git (echo --no-pager) reset --hard", "A-GITD"),
+            ("git --unknown-global-flag reset --hard", "A-GITD"),
+            ('cmd /c "git %OPTS% reset --hard"', "A-GITD"),
+            ("$opts='--debug'; docker $opts system prune", "A-DOCK"),
+            ("$opts='-f a.yml'; docker $opts compose down -v", "A-DOCK"),
+        ):
+            self._assert_hit(cmd, "force_ask", rule_id)
+
+        # Positive-proof invariant: dynamic/unknown git args NEVER sign verified_git_safe=True
+        for unverified_git in (
+            "git $opts status",
+            "git ${opts} log",
+            "git --unknown-global status",
+            "git push --unknown-push-flag origin feat",
+        ):
+            plan = lexer.expand_command(unverified_git, shell="ps")
+            rules_vcs_sql.evaluate(plan)
+            git_segs = [s for s in plan.segments if s.tokens and lexer.normalize_cmd_name(s.tokens[0].value) == "git"]
+            self.assertTrue(git_segs)
+            self.assertFalse(git_segs[0].verified_git_safe, unverified_git)
+
+        # R3F: SQL payloads inside shell subexpressions unwrapped before SQL literal masking
+        for cmd in (
+            "psql -c (Write-Output 'DROP TABLE t;')",
+            "psql -c (echo 'DROP TABLE t;')",
+            "psql -c $(Write-Output 'DROP TABLE t;')",
+            '''psql -c "$(Write-Output 'DROP TABLE t;')"''',
+            "psql -c (return 'DROP TABLE t;')",
+            "Invoke-Sqlcmd -Query:(Write-Output 'DROP TABLE t;')",
+            "mysql -e (Write-Output 'TRUNCATE TABLE logs;')",
+        ):
+            self._assert_hit(cmd, "force_ask", "A-SQL")
+
+        for cmd in (
+            "xrun psql -c (Write-Output 'DROP TABLE t;')",
+            "xrun psql -c (echo 'DROP TABLE t;')",
+            "xrun psql -c $(Write-Output 'DROP TABLE t;')",
+        ):
+            self._assert_hit(cmd, "force_ask", "A-TRIP")
+
+        for safe_sql in (
+            "psql -c (Write-Output 'SELECT 1;')",
+            """psql -c (Write-Output "SELECT 'DROP TABLE t;'")""",
+            """psql -c (echo "SELECT 'DROP TABLE t;'")""",
+            """xrun psql -c (Write-Output "SELECT 'DROP TABLE t;'")""",
+            "psql -c (Write-Output 'SELECT ''DROP TABLE t;''')",
+            """$q="SELECT 'DROP TABLE t;'"; psql -c $q""",
+            "$msg='hello'; git commit -m $msg",
+        ):
+            self.assertIsNone(self._run(safe_sql), safe_sql)
+
+        # R4-ADV-G2: same-command variable indirection for git & SQL
+        for cmd in (
+            "$f='--force'; git push origin feat $f",
+            "$a='--hard'; git reset $a",
+            "$q='DROP TABLE t;'; psql -c $q",
+            'cmd /c "set Q=DROP TABLE t; && psql -c %Q%"',
+        ):
+            self._assert_hit(cmd, "force_ask", "A-TRIP")
+
 
 if __name__ == "__main__":
     unittest.main()

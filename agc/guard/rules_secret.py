@@ -53,6 +53,24 @@ _SLS_LIKE = frozenset({"sls", "select-string"})
 _SED_LIKE = frozenset({"sed"})
 _AWK_LIKE = frozenset({"awk", "gawk", "mawk", "nawk"})
 
+_PS_GC_BOOL_FLAGS = frozenset(
+    {
+        "-raw",
+        "-wait",
+        "-force",
+        "-asbytestream",
+        "-nonewline",
+        "-verbose",
+        "-vb",
+        "-debug",
+        "-db",
+        "-whatif",
+        "-wi",
+        "-confirm",
+        "-cf",
+        "-usetransaction",
+    }
+)
 _PS_GC_VALUE_FLAGS = frozenset(
     {
         "-totalcount",
@@ -72,30 +90,96 @@ _PS_GC_VALUE_FLAGS = frozenset(
         "-ea",
         "-warningaction",
         "-wa",
+        "-informationaction",
+        "-infa",
         "-outvariable",
         "-ov",
         "-errorvariable",
         "-ev",
+        "-warningvariable",
+        "-wv",
+        "-informationvariable",
+        "-iv",
+        "-outbuffer",
+        "-ob",
+        "-pipelinevariable",
+        "-pv",
+        "-progressaction",
     }
 )
 
-# Per-command value-taking flags for direct readers: (case_sensitive_short, lowercase_long)
-_DIRECT_VAL_FLAGS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "cat": (frozenset(), _PS_GC_VALUE_FLAGS),
-    "gc": (frozenset(), _PS_GC_VALUE_FLAGS),
-    "get-content": (frozenset(), _PS_GC_VALUE_FLAGS),
-    "type": (frozenset(), _PS_GC_VALUE_FLAGS),
-    "head": (frozenset({"-n", "-c"}), frozenset({"--lines", "--bytes"})),
+# Per-command closed known-flag tables for direct readers:
+# (short_bool_chars, short_val_chars, long_bool_lower, long_val_lower)
+_DIRECT_FLAGS_BY_CMD: dict[
+    str, tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]
+] = {
+    "cat": (
+        frozenset("AbeEnstTuv"),
+        frozenset(),
+        _PS_GC_BOOL_FLAGS
+        | frozenset(
+            {
+                "--show-all",
+                "--number-nonblank",
+                "--show-ends",
+                "--number",
+                "--squeeze-blank",
+                "--show-tabs",
+                "--show-nonprinting",
+                "--help",
+                "--version",
+            }
+        ),
+        _PS_GC_VALUE_FLAGS,
+    ),
+    "gc": (frozenset(), frozenset(), _PS_GC_BOOL_FLAGS, _PS_GC_VALUE_FLAGS),
+    "get-content": (frozenset(), frozenset(), _PS_GC_BOOL_FLAGS, _PS_GC_VALUE_FLAGS),
+    "type": (frozenset(), frozenset(), _PS_GC_BOOL_FLAGS, _PS_GC_VALUE_FLAGS),
+    "head": (
+        frozenset("qvz"),
+        frozenset("nc"),
+        frozenset({"--quiet", "--silent", "--verbose", "--zero-terminated", "--help", "--version"}),
+        frozenset({"--lines", "--bytes"}),
+    ),
     "tail": (
-        frozenset({"-n", "-c", "-s"}),
+        frozenset("fFqvz"),
+        frozenset("ncs"),
+        frozenset(
+            {
+                "--follow",
+                "--retry",
+                "--quiet",
+                "--silent",
+                "--verbose",
+                "--zero-terminated",
+                "--help",
+                "--version",
+            }
+        ),
         frozenset({"--lines", "--bytes", "--sleep-interval", "--pid", "--max-unchanged-stats"}),
     ),
     "strings": (
-        frozenset({"-n", "-t", "-e", "-s", "-w"}),
+        frozenset("afov"),
+        frozenset("ntesw"),
+        frozenset({"--all", "--print-file-name", "--help", "--version"}),
         frozenset({"--bytes", "--radix", "--encoding", "--output-separator"}),
     ),
     "bat": (
-        frozenset({"-l", "-r", "-H", "-m", "-L"}),
+        frozenset("npAuSdhV"),
+        frozenset("lrHmL"),
+        frozenset(
+            {
+                "--number",
+                "--plain",
+                "--show-all",
+                "--unbuffered",
+                "--diff",
+                "--list-languages",
+                "--list-themes",
+                "--help",
+                "--version",
+            }
+        ),
         frozenset(
             {
                 "--language",
@@ -114,7 +198,9 @@ _DIRECT_VAL_FLAGS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         ),
     ),
     "nl": (
-        frozenset({"-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"}),
+        frozenset("p"),
+        frozenset("bdfhilnsvw"),
+        frozenset({"--no-renumber", "--help", "--version"}),
         frozenset(
             {
                 "--body-numbering",
@@ -130,14 +216,185 @@ _DIRECT_VAL_FLAGS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
             }
         ),
     ),
-    "format-hex": (frozenset(), frozenset({"-count", "-offset", "-encoding", "-inputobject"})),
-    "fhx": (frozenset(), frozenset({"-count", "-offset", "-encoding", "-inputobject"})),
-    "less": (frozenset({"-p", "-P", "-x", "-j", "-z", "-b", "-h", "-o", "-O", "-T"}), frozenset()),
-    "more": (frozenset(), frozenset()),
+    "format-hex": (
+        frozenset(),
+        frozenset(),
+        frozenset({"-raw", "-verbose", "-vb", "-debug", "-db"}),
+        frozenset(
+            {
+                "-count",
+                "-offset",
+                "-encoding",
+                "-inputobject",
+                "-erroraction",
+                "-ea",
+                "-warningaction",
+                "-wa",
+            }
+        ),
+    ),
+    "fhx": (
+        frozenset(),
+        frozenset(),
+        frozenset({"-raw", "-verbose", "-vb", "-debug", "-db"}),
+        frozenset(
+            {
+                "-count",
+                "-offset",
+                "-encoding",
+                "-inputobject",
+                "-erroraction",
+                "-ea",
+                "-warningaction",
+                "-wa",
+            }
+        ),
+    ),
+    "less": (
+        frozenset("cCeEfFgGiImMnNqQrRsSuUwWX"),
+        frozenset("pPxjzbhToO"),
+        frozenset({"--quiet", "--silent", "--raw-control-chars", "--quit-if-one-screen", "--no-init", "--help", "--version"}),
+        frozenset({"--pattern", "--prompt", "--tabs"}),
+    ),
+    "more": (
+        frozenset("dlfpscu"),
+        frozenset(),
+        frozenset({"--help", "--version"}),
+        frozenset(),
+    ),
 }
 
-_GREP_SHORT_VALUE_FLAGS = frozenset({"-A", "-B", "-C", "-m", "-g", "-t", "-T", "-j"})
-_GREP_LONG_VALUE_FLAGS = frozenset(
+# Separate closed option tables for grep/egrep/fgrep vs rg/ripgrep (arity differs e.g. -r, -E, -d)
+_GNU_GREP_SHORT_BOOL = frozenset("EFGPivwxclLoqsHhnbrRaIZUzV")
+_GNU_GREP_SHORT_VAL = frozenset("ABCmdD")
+_GNU_GREP_LONG_BOOL = frozenset(
+    {
+        "--extended-regexp",
+        "--fixed-strings",
+        "--basic-regexp",
+        "--perl-regexp",
+        "--ignore-case",
+        "--no-ignore-case",
+        "--word-regexp",
+        "--line-regexp",
+        "--invert-match",
+        "--count",
+        "--files-without-match",
+        "--files-with-matches",
+        "--only-matching",
+        "--quiet",
+        "--silent",
+        "--no-messages",
+        "--with-filename",
+        "--no-filename",
+        "--line-number",
+        "--byte-offset",
+        "--initial-tab",
+        "--null",
+        "--recursive",
+        "--dereference-recursive",
+        "--text",
+        "--null-data",
+        "--line-buffered",
+        "--mmap",
+        "--color",
+        "--colour",
+        "--help",
+        "--version",
+    }
+)
+_GNU_GREP_LONG_VAL = frozenset(
+    {
+        "--max-count",
+        "--after-context",
+        "--before-context",
+        "--context",
+        "--label",
+        "--color",
+        "--colour",
+        "--devices",
+        "--directories",
+        "--binary-files",
+        "--exclude",
+        "--exclude-from",
+        "--exclude-dir",
+        "--include",
+    }
+)
+
+_RG_SHORT_BOOL = frozenset("FPincclLvwxsSuUaHIoqz0.UpNhVb")
+_RG_SHORT_VAL = frozenset("ABCmgtTjMErd")
+_RG_LONG_BOOL = frozenset(
+    {
+        "--fixed-strings",
+        "--pcre2",
+        "--auto-hybrid-regex",
+        "--ignore-case",
+        "--case-sensitive",
+        "--smart-case",
+        "--word-regexp",
+        "--line-regexp",
+        "--invert-match",
+        "--count",
+        "--count-matches",
+        "--files-without-match",
+        "--files-with-matches",
+        "--files",
+        "--only-matching",
+        "--quiet",
+        "--no-messages",
+        "--with-filename",
+        "--no-filename",
+        "--line-number",
+        "--no-line-number",
+        "--column",
+        "--no-column",
+        "--byte-offset",
+        "--heading",
+        "--no-heading",
+        "--hidden",
+        "--no-hidden",
+        "--no-ignore",
+        "--no-ignore-dot",
+        "--no-ignore-exclude",
+        "--no-ignore-files",
+        "--no-ignore-global",
+        "--no-ignore-parent",
+        "--no-ignore-vcs",
+        "--unrestricted",
+        "--follow",
+        "--no-follow",
+        "--multiline",
+        "--multiline-dotall",
+        "--text",
+        "--binary",
+        "--search-zip",
+        "--json",
+        "--vimgrep",
+        "--stats",
+        "--pretty",
+        "--null",
+        "--null-data",
+        "--passthru",
+        "--trim",
+        "--crlf",
+        "--no-crlf",
+        "--mmap",
+        "--no-mmap",
+        "--one-file-system",
+        "--line-buffered",
+        "--block-buffered",
+        "--no-config",
+        "--no-unicode",
+        "--unicode",
+        "--include-zero",
+        "--stop-on-nonmatch",
+        "--help",
+        "--version",
+        "--type-list",
+    }
+)
+_RG_LONG_VAL = frozenset(
     {
         "--max-count",
         "--after-context",
@@ -147,13 +404,182 @@ _GREP_LONG_VALUE_FLAGS = frozenset(
         "--iglob",
         "--type",
         "--type-not",
+        "--type-add",
+        "--type-clear",
         "--color",
-        "--label",
         "--threads",
         "--encoding",
         "--engine",
         "--sort",
         "--sortr",
+        "--replace",
+        "--max-depth",
+        "--max-columns",
+        "--max-filesize",
+        "--path-separator",
+        "--ignore-file",
+        "--colors",
+        "--field-context-separator",
+        "--field-match-separator",
+        "--context-separator",
+        "--hyperlink-format",
+        "--dfa-size-limit",
+        "--regex-size-limit",
+    }
+)
+
+_FINDSTR_BOOL_CHARS = frozenset("belrsixvmnp")
+_FIND_BOOL_SWITCHES = frozenset({"/v", "/c", "/n", "/i", "/off", "/offline"})
+
+_SLS_BOOL_FLAGS = frozenset(
+    {
+        "raw",
+        "simplematch",
+        "casesensitive",
+        "quiet",
+        "list",
+        "notmatch",
+        "allmatches",
+        "noemphasis",
+        "verbose",
+        "vb",
+        "debug",
+        "db",
+    }
+)
+_SLS_VAL_FLAGS = frozenset(
+    {
+        "encoding",
+        "context",
+        "include",
+        "exclude",
+        "culture",
+        "erroraction",
+        "ea",
+        "warningaction",
+        "wa",
+        "outvariable",
+        "ov",
+        "errorvariable",
+        "ev",
+    }
+)
+
+_SED_SHORT_BOOL = frozenset("nEruzs")
+_SED_LONG_BOOL = frozenset(
+    {
+        "--quiet",
+        "--silent",
+        "--regexp-extended",
+        "--posix",
+        "--unbuffered",
+        "--null-data",
+        "--separate",
+        "--help",
+        "--version",
+    }
+)
+_AWK_SHORT_BOOL = frozenset("PcrStbgknOs")
+_AWK_SHORT_VAL = frozenset("FvW")
+_AWK_LONG_BOOL = frozenset({"--posix", "--traditional", "--re-interval", "--sandbox", "--help", "--version"})
+_AWK_LONG_VAL = frozenset({"--assign", "--field-separator"})
+
+_CERTUTIL_KNOWN_SWITCHES = frozenset(
+    {
+        "dump",
+        "encode",
+        "encodehex",
+        "decode",
+        "decodehex",
+        "hashfile",
+        "verify",
+        "v",
+        "f",
+        "gmt",
+        "seconds",
+        "split",
+        "silent",
+        "config",
+        "user",
+        "enterprise",
+        "store",
+        "urlcache",
+        "?",
+        "help",
+    }
+)
+
+_COPY_PS_BOOL_FLAGS = frozenset(
+    {
+        "container",
+        "force",
+        "fo",
+        "recurse",
+        "r",
+        "passthru",
+        "whatif",
+        "wi",
+        "confirm",
+        "cf",
+        "verbose",
+        "vb",
+        "debug",
+        "db",
+    }
+)
+_COPY_PS_VAL_FLAGS = frozenset(
+    {
+        "filter",
+        "include",
+        "exclude",
+        "credential",
+        "fromsession",
+        "tosession",
+        "erroraction",
+        "ea",
+        "warningaction",
+        "wa",
+        "outvariable",
+        "ov",
+        "errorvariable",
+        "ev",
+    }
+)
+_COPY_CMD_SWITCHES = frozenset({"/y", "/-y", "/v", "/n", "/a", "/b", "/d", "/l", "/z"})
+_COPY_POSIX_SHORT_BOOL = frozenset("rRfinpavuLP")
+
+_PIPE_ITEM_PRODUCERS = frozenset(
+    {
+        "get-item",
+        "gi",
+        "get-childitem",
+        "gci",
+        "ls",
+        "dir",
+        "resolve-path",
+        "rvpa",
+        "convert-path",
+        "cvpa",
+        "join-path",
+        "get-itemproperty",
+        "gp",
+    }
+)
+_PIPE_PRODUCER_SKIP_VAL_FLAGS = frozenset(
+    {
+        "depth",
+        "exclude",
+        "attributes",
+        "credential",
+        "stream",
+        "erroraction",
+        "ea",
+        "warningaction",
+        "wa",
+        "outvariable",
+        "ov",
+        "errorvariable",
+        "ev",
     }
 )
 
@@ -180,27 +606,32 @@ _QUOTED_STR_CLEAN_RE = re.compile(
     r"""|([^\s,)]+)"""
 )
 _CON_DEVICE_RE = re.compile(r"^(?:\\\\\.\\)?con:?$", re.IGNORECASE)
-_CMD_LOOP_VAR_RE = re.compile(r"%%?(?:~[A-Za-z$]+)?[A-Za-z0-9*]")
+_CMD_LOOP_VAR_RE = re.compile(r"%%?(?:~[A-Za-z0-9_$:]*)?[A-Za-z0-9*]")
 _CMD_DELAYED_VAR_RE = re.compile(r"![A-Za-z_][A-Za-z0-9_]*!")
 
 
 def _is_secret_target_resolved(tok: lexer.Token, shell: str, environ: dict[str, str]) -> bool:
-    """Return True iff tok is statically resolvable (no dynamic expressions, splats, or unexpanded vars)."""
+    """Return True iff tok is a non-empty statically resolvable literal path (never $var/(...)/$(...)/FOR var)."""
     v = tok.value.strip()
+    raw = tok.raw.strip()
     if not v:
-        return True
+        return False
     if shell == "ps":
         if tok.quote_char == "'":
             return True
         if not tok.quoted:
-            if v.startswith(("(", "@(", "{")):
+            if v.startswith(("(", "@(", "{")) or raw.startswith(("(", "@(", "{")):
                 return False
             if v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"):
                 return False
-        if "$(" in v:
+            if "::" in v and ("(" in v or v.startswith("[")):
+                return False
+        if "$(" in v or "$(" in raw:
             return False
         expanded = winpath.expand_vars(v, environ)
         if winpath.has_unexpanded_vars(expanded):
+            return False
+        if "$" in expanded and lexer._get_ps_var_ref_re().search(expanded):
             return False
         return True
     if shell == "cmd":
@@ -221,6 +652,8 @@ def _is_secret_target_resolved(tok: lexer.Token, shell: str, environ: dict[str, 
         return False
     expanded = winpath.expand_vars(v, environ)
     if winpath.has_unexpanded_vars(expanded):
+        return False
+    if "$" in expanded and lexer._get_ps_var_ref_re().search(expanded):
         return False
     return True
 
@@ -439,7 +872,9 @@ def _extract_direct_reader_targets(
     environ: dict[str, str],
 ) -> tuple[list[lexer.Token], bool]:
     cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
-    short_val_flags, long_val_flags = _DIRECT_VAL_FLAGS_BY_CMD.get(cmd, (frozenset(), frozenset()))
+    short_bool, short_val, long_bool, long_val = _DIRECT_FLAGS_BY_CMD.get(
+        cmd, (frozenset(), frozenset(), frozenset(), frozenset())
+    )
     targets: list[lexer.Token] = []
     args_ok = True
     args = seg.tokens[1:]
@@ -459,6 +894,7 @@ def _extract_direct_reader_targets(
         if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
             name, sep, val = v[1:].partition(":")
             nl = name.lower()
+            flag_key = "-" + nl
             if seg.shell == "ps" and cmd in ("cat", "gc", "get-content", "type", "format-hex", "fhx") and (
                 nl in ("p", "pa", "pat", "path", "lp", "pspath")
                 or (len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl)))
@@ -470,28 +906,102 @@ def _extract_direct_reader_targets(
                 i = next_i
                 continue
             if sep and seg.shell == "ps":
+                if flag_key not in long_val and flag_key not in long_bool:
+                    args_ok = False
                 val_tok = lexer.split_ps_colon_value(tok)
                 if val_tok is not None:
                     for sub in _expand_target_tokens(val_tok, "ps"):
                         if not _is_secret_target_resolved(sub, "ps", environ):
                             args_ok = False
-                        elif nl in ("filter", "include") and is_secret_path(sub.value, base_cwd, environ):
+                        elif nl in ("filter", "include", "inputobject") and is_secret_path(
+                            sub.value, base_cwd, environ
+                        ):
                             args_ok = False
+                else:
+                    args_ok = False
                 i += 1
                 continue
-            if not sep and "=" not in v and (v in short_val_flags or vl in long_val_flags):
-                if i + 1 < len(args):
-                    val_tok = args[i + 1]
-                    for sub in _expand_target_tokens(val_tok, seg.shell):
+            if v.startswith("--"):
+                if "=" in vl:
+                    head, _, rhs = v.partition("=")
+                    hl = head.lower()
+                    if hl not in long_val:
+                        args_ok = False
+                    elif rhs and not _is_secret_target_resolved(
+                        lexer.Token(rhs, rhs, False, ""), seg.shell, environ
+                    ):
+                        args_ok = False
+                    i += 1
+                    continue
+                if vl in long_val:
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    for sub in _expand_target_tokens(args[i + 1], seg.shell):
                         if not _is_secret_target_resolved(sub, seg.shell, environ):
                             args_ok = False
-                        elif vl in ("-filter", "-include") and is_secret_path(sub.value, base_cwd, environ):
-                            args_ok = False
+                    i += 2
+                    continue
+                if vl in long_bool:
+                    i += 1
+                    continue
+                args_ok = False
+                i += 1
+                continue
+            # Single-dash long PS flag (e.g. -TotalCount, -Raw, -Encoding)
+            if "=" not in v and vl in long_val:
+                if i + 1 >= len(args):
+                    args_ok = False
+                    i += 1
+                    continue
+                val_tok = args[i + 1]
+                for sub in _expand_target_tokens(val_tok, seg.shell):
+                    if not _is_secret_target_resolved(sub, seg.shell, environ):
+                        args_ok = False
+                    elif vl in ("-filter", "-include", "-inputobject") and is_secret_path(
+                        sub.value, base_cwd, environ
+                    ):
+                        args_ok = False
                 i += 2
                 continue
+            if "=" not in v and vl in long_bool:
+                i += 1
+                continue
+            # Single-dash short option cluster (e.g. -n, -n20, -vn 10, -c)
+            if "=" not in v and (short_bool or short_val):
+                cluster = v[1:]
+                j = 0
+                consumed_next = False
+                while j < len(cluster):
+                    ch = cluster[j]
+                    if ch in short_val:
+                        if j + 1 < len(cluster):
+                            break
+                        if i + 1 >= len(args):
+                            args_ok = False
+                        else:
+                            for sub in _expand_target_tokens(args[i + 1], seg.shell):
+                                if not _is_secret_target_resolved(sub, seg.shell, environ):
+                                    args_ok = False
+                            consumed_next = True
+                        break
+                    if ch in short_bool:
+                        j += 1
+                        continue
+                    args_ok = False
+                    break
+                i += 2 if consumed_next else 1
+                continue
+            # Unknown single-dash flag
+            args_ok = False
             i += 1
             continue
         if not positional_only and not tok.quoted and seg.shell == "cmd" and v.startswith("/"):
+            if cmd == "more" and (vl in ("/e", "/c", "/p", "/s") or vl.startswith("/t")):
+                i += 1
+                continue
+            args_ok = False
             i += 1
             continue
         targets.extend(_expand_target_tokens(tok, seg.shell))
@@ -499,12 +1009,23 @@ def _extract_direct_reader_targets(
     return targets, args_ok
 
 
-def _extract_grep_targets(seg: lexer.CommandSegment) -> tuple[list[lexer.Token], bool]:
+def _extract_grep_targets(
+    seg: lexer.CommandSegment,
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> tuple[list[lexer.Token], bool]:
     cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
     args = seg.tokens[1:]
     targets: list[lexer.Token] = []
     positionals: list[lexer.Token] = []
     has_explicit_pattern = False
+    args_ok = True
+
+    is_rg = cmd in ("rg", "ripgrep")
+    short_bool = _RG_SHORT_BOOL if is_rg else _GNU_GREP_SHORT_BOOL
+    short_val = _RG_SHORT_VAL if is_rg else _GNU_GREP_SHORT_VAL
+    long_bool = _RG_LONG_BOOL if is_rg else _GNU_GREP_LONG_BOOL
+    long_val = _RG_LONG_VAL if is_rg else _GNU_GREP_LONG_VAL
 
     i = 0
     positional_only = False
@@ -518,6 +1039,11 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> tuple[list[lexer.Token],
             continue
         if not positional_only and not tok.quoted:
             if cmd in ("findstr", "find") and v.startswith("/"):
+                if cmd == "find":
+                    if vl not in _FIND_BOOL_SWITCHES:
+                        args_ok = False
+                    i += 1
+                    continue
                 if vl.startswith("/c:"):
                     has_explicit_pattern = True
                 elif vl.startswith("/g:"):
@@ -525,52 +1051,184 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> tuple[list[lexer.Token],
                     targets.append(lexer.Token(v[3:], v[3:], False, ""))
                 elif vl.startswith("/f:"):
                     targets.append(lexer.Token(v[3:], v[3:], False, ""))
-                elif vl == "/c" and i + 1 < len(args):
+                elif vl.startswith(("/d:", "/a:")):
+                    pass
+                elif vl == "/c":
                     has_explicit_pattern = True
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                        args_ok = False
                     i += 2
                     continue
-                elif vl in ("/g", "/f") and i + 1 < len(args):
+                elif vl in ("/g", "/f"):
                     if vl == "/g":
                         has_explicit_pattern = True
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
                     targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
                     i += 2
                     continue
-                elif vl == "/d" and i + 1 < len(args):
+                elif vl in ("/d", "/a"):
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                        args_ok = False
                     i += 2
                     continue
+                elif vl == "/offline" or (len(vl) > 1 and all(ch in _FINDSTR_BOOL_CHARS for ch in vl[1:])):
+                    pass
+                else:
+                    args_ok = False
                 i += 1
                 continue
 
             if v.startswith("-") and len(v) > 1:
-                if v == "-e" or vl == "--regexp":
-                    has_explicit_pattern = True
-                    i += 2
-                    continue
-                if (v.startswith("-e") and len(v) > 2) or vl.startswith("--regexp="):
-                    has_explicit_pattern = True
+                if cmd in ("findstr", "find"):
+                    args_ok = False
                     i += 1
                     continue
-                if v == "-f" or vl == "--file":
-                    has_explicit_pattern = True
-                    if i + 1 < len(args):
+                if v.startswith("--"):
+                    if vl == "--regexp":
+                        has_explicit_pattern = True
+                        if i + 1 >= len(args):
+                            args_ok = False
+                            i += 1
+                            continue
+                        if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                            args_ok = False
+                        i += 2
+                        continue
+                    if vl.startswith("--regexp="):
+                        has_explicit_pattern = True
+                        rhs = v.split("=", 1)[1]
+                        if rhs and not _is_secret_target_resolved(
+                            lexer.Token(rhs, rhs, False, ""), seg.shell, environ
+                        ):
+                            args_ok = False
+                        i += 1
+                        continue
+                    if vl == "--file":
+                        has_explicit_pattern = True
+                        if i + 1 >= len(args):
+                            args_ok = False
+                            i += 1
+                            continue
                         targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
-                    i += 2
-                    continue
-                if v.startswith("-f") and len(v) > 2:
-                    has_explicit_pattern = True
-                    targets.append(lexer.Token(v[2:], v[2:], False, ""))
+                        i += 2
+                        continue
+                    if vl.startswith("--file="):
+                        has_explicit_pattern = True
+                        rhs = v.split("=", 1)[1]
+                        targets.append(lexer.Token(rhs, rhs, False, ""))
+                        i += 1
+                        continue
+                    if "=" in vl:
+                        head, _, rhs = v.partition("=")
+                        hl = head.lower()
+                        if hl not in long_val:
+                            args_ok = False
+                        else:
+                            if rhs and not _is_secret_target_resolved(
+                                lexer.Token(rhs, rhs, False, ""), seg.shell, environ
+                            ):
+                                args_ok = False
+                            if hl in ("--glob", "--iglob", "--include") and is_secret_path(
+                                rhs, base_cwd, environ
+                            ):
+                                args_ok = False
+                        i += 1
+                        continue
+                    if vl in long_val and vl not in long_bool:
+                        if i + 1 >= len(args):
+                            args_ok = False
+                            i += 1
+                            continue
+                        for sub in _expand_target_tokens(args[i + 1], seg.shell):
+                            if not _is_secret_target_resolved(sub, seg.shell, environ):
+                                args_ok = False
+                            elif vl in ("--glob", "--iglob", "--include") and is_secret_path(
+                                sub.value, base_cwd, environ
+                            ):
+                                args_ok = False
+                        i += 2
+                        continue
+                    if vl in long_bool:
+                        i += 1
+                        continue
+                    args_ok = False
                     i += 1
                     continue
-                if vl.startswith("--file="):
-                    has_explicit_pattern = True
-                    rhs = v.split("=", 1)[1]
-                    targets.append(lexer.Token(rhs, rhs, False, ""))
-                    i += 1
-                    continue
-                if "=" not in v and (v in _GREP_SHORT_VALUE_FLAGS or vl in _GREP_LONG_VALUE_FLAGS):
-                    i += 2
-                    continue
-                i += 1
+
+                # Single-dash short option cluster: scan character-by-character!
+                # Handles -nefoo, -iefoo, -nf.env, -rn, -F, -A2, -A 2, and rejects unknown chars.
+                cluster = v[1:]
+                j = 0
+                consumed_next = False
+                while j < len(cluster):
+                    ch = cluster[j]
+                    if ch == "e":
+                        has_explicit_pattern = True
+                        if j + 1 < len(cluster):
+                            # Attached pattern suffix (e.g. -nefoo, -iefoo)
+                            tail = cluster[j + 1 :]
+                            if not _is_secret_target_resolved(
+                                lexer.Token(tail, tail, False, ""), seg.shell, environ
+                            ):
+                                args_ok = False
+                            break
+                        if i + 1 >= len(args):
+                            args_ok = False
+                        else:
+                            if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                                args_ok = False
+                            consumed_next = True
+                        break
+                    if ch == "f":
+                        has_explicit_pattern = True
+                        if j + 1 < len(cluster):
+                            tail = cluster[j + 1 :]
+                            targets.append(lexer.Token(tail, tail, False, ""))
+                            break
+                        if i + 1 >= len(args):
+                            args_ok = False
+                        else:
+                            targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                            consumed_next = True
+                        break
+                    if ch in short_val:
+                        if j + 1 < len(cluster):
+                            tail = cluster[j + 1 :]
+                            if not _is_secret_target_resolved(
+                                lexer.Token(tail, tail, False, ""), seg.shell, environ
+                            ):
+                                args_ok = False
+                            elif ch == "g" and is_secret_path(tail, base_cwd, environ):
+                                args_ok = False
+                            break
+                        if i + 1 >= len(args):
+                            args_ok = False
+                        else:
+                            for sub in _expand_target_tokens(args[i + 1], seg.shell):
+                                if not _is_secret_target_resolved(sub, seg.shell, environ):
+                                    args_ok = False
+                                elif ch == "g" and is_secret_path(sub.value, base_cwd, environ):
+                                    args_ok = False
+                            consumed_next = True
+                        break
+                    if ch in short_bool:
+                        j += 1
+                        continue
+                    # Unknown short option -> never sign verified_secret_safe=True
+                    args_ok = False
+                    break
+                i += 2 if consumed_next else 1
                 continue
 
         positionals.extend(_expand_target_tokens(tok, seg.shell))
@@ -580,7 +1238,7 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> tuple[list[lexer.Token],
         targets.extend(positionals)
     elif len(positionals) >= 2:
         targets.extend(positionals[1:])
-    return targets, True
+    return targets, args_ok
 
 
 def _extract_sls_targets(
@@ -606,7 +1264,19 @@ def _extract_sls_targets(
             nl = name.lower()
             if len(nl) >= 4 and "pattern".startswith(nl):
                 has_pattern = True
-                i += 1 if sep else 2
+                if sep:
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is None or not _is_secret_target_resolved(val_tok, "ps", environ):
+                        args_ok = False
+                    i += 1
+                else:
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                    else:
+                        if not _is_secret_target_resolved(args[i + 1], "ps", environ):
+                            args_ok = False
+                        i += 2
                 continue
             if nl in ("p", "pa", "path", "lp", "pspath") or (
                 len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl))
@@ -617,25 +1287,36 @@ def _extract_sls_targets(
                 targets.extend(more)
                 i = next_i
                 continue
-            if sep and nl == "include":
+            if sep:
+                if nl not in _SLS_VAL_FLAGS and nl not in _SLS_BOOL_FLAGS:
+                    args_ok = False
                 val_tok = lexer.split_ps_colon_value(tok)
                 if val_tok is not None:
                     for sub in _expand_target_tokens(val_tok, "ps"):
-                        if not _is_secret_target_resolved(sub, "ps", environ) or is_secret_path(
-                            sub.value, base_cwd, environ
-                        ):
+                        if not _is_secret_target_resolved(sub, "ps", environ):
                             args_ok = False
+                        elif nl == "include" and is_secret_path(sub.value, base_cwd, environ):
+                            args_ok = False
+                else:
+                    args_ok = False
                 i += 1
                 continue
-            if not sep and nl in ("encoding", "context", "include", "exclude", "culture"):
-                if nl == "include" and i + 1 < len(args):
-                    for sub in _expand_target_tokens(args[i + 1], "ps"):
-                        if not _is_secret_target_resolved(sub, "ps", environ) or is_secret_path(
-                            sub.value, base_cwd, environ
-                        ):
-                            args_ok = False
+            if nl in _SLS_VAL_FLAGS:
+                if i + 1 >= len(args):
+                    args_ok = False
+                    i += 1
+                    continue
+                for sub in _expand_target_tokens(args[i + 1], "ps"):
+                    if not _is_secret_target_resolved(sub, "ps", environ):
+                        args_ok = False
+                    elif nl == "include" and is_secret_path(sub.value, base_cwd, environ):
+                        args_ok = False
                 i += 2
                 continue
+            if nl in _SLS_BOOL_FLAGS:
+                i += 1
+                continue
+            args_ok = False
             i += 1
             continue
 
@@ -652,11 +1333,18 @@ def _extract_sls_targets(
 def _extract_sed_awk_targets(
     seg: lexer.CommandSegment,
     is_sed: bool,
+    environ: dict[str, str],
 ) -> tuple[list[lexer.Token], bool]:
     args = seg.tokens[1:]
     targets: list[lexer.Token] = []
     positionals: list[lexer.Token] = []
     has_explicit_prog = False
+    args_ok = True
+
+    short_bool = _SED_SHORT_BOOL if is_sed else _AWK_SHORT_BOOL
+    short_val = frozenset() if is_sed else _AWK_SHORT_VAL
+    long_bool = _SED_LONG_BOOL if is_sed else _AWK_LONG_BOOL
+    long_val = frozenset() if is_sed else _AWK_LONG_VAL
 
     i = 0
     positional_only = False
@@ -669,36 +1357,105 @@ def _extract_sed_awk_targets(
             i += 1
             continue
         if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
-            if is_sed:
-                if v == "-e" or vl == "--expression":
+            if v.startswith("--"):
+                if (is_sed and vl == "--expression") or (not is_sed and vl == "--source"):
                     has_explicit_prog = True
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                        args_ok = False
                     i += 2
                     continue
-                if (v.startswith("-e") and len(v) > 2) or vl.startswith("--expression="):
+                if (is_sed and vl.startswith("--expression=")) or (
+                    not is_sed and vl.startswith("--source=")
+                ):
                     has_explicit_prog = True
                     i += 1
                     continue
-            if v == "-f" or vl == "--file":
-                has_explicit_prog = True
-                if i + 1 < len(args):
+                if vl == "--file":
+                    has_explicit_prog = True
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
                     targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
-                i += 2
-                continue
-            if v.startswith("-f") and len(v) > 2:
-                has_explicit_prog = True
-                targets.append(lexer.Token(v[2:], v[2:], False, ""))
+                    i += 2
+                    continue
+                if vl.startswith("--file="):
+                    has_explicit_prog = True
+                    rhs = v.split("=", 1)[1]
+                    targets.append(lexer.Token(rhs, rhs, False, ""))
+                    i += 1
+                    continue
+                if "=" in vl:
+                    head = vl.split("=", 1)[0]
+                    if head not in long_val:
+                        args_ok = False
+                    i += 1
+                    continue
+                if vl in long_val:
+                    if i + 1 >= len(args):
+                        args_ok = False
+                        i += 1
+                        continue
+                    if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                        args_ok = False
+                    i += 2
+                    continue
+                if vl in long_bool:
+                    i += 1
+                    continue
+                args_ok = False
                 i += 1
                 continue
-            if vl.startswith("--file="):
-                has_explicit_prog = True
-                rhs = v.split("=", 1)[1]
-                targets.append(lexer.Token(rhs, rhs, False, ""))
-                i += 1
-                continue
-            if not is_sed and (v in ("-v", "-F") or vl in ("--assign", "--field-separator")):
-                i += 2
-                continue
-            i += 1
+
+            # Single-dash short cluster scan
+            cluster = v[1:]
+            j = 0
+            consumed_next = False
+            while j < len(cluster):
+                ch = cluster[j]
+                if ch == "e":
+                    has_explicit_prog = True
+                    if j + 1 < len(cluster):
+                        break
+                    if i + 1 >= len(args):
+                        args_ok = False
+                    else:
+                        if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                            args_ok = False
+                        consumed_next = True
+                    break
+                if ch == "f":
+                    has_explicit_prog = True
+                    if j + 1 < len(cluster):
+                        tail = cluster[j + 1 :]
+                        targets.append(lexer.Token(tail, tail, False, ""))
+                        break
+                    if i + 1 >= len(args):
+                        args_ok = False
+                    else:
+                        targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
+                        consumed_next = True
+                    break
+                if ch in short_val:
+                    if j + 1 < len(cluster):
+                        break
+                    if i + 1 >= len(args):
+                        args_ok = False
+                    else:
+                        if not _is_secret_target_resolved(args[i + 1], seg.shell, environ):
+                            args_ok = False
+                        consumed_next = True
+                    break
+                if ch in short_bool:
+                    j += 1
+                    continue
+                args_ok = False
+                break
+            i += 2 if consumed_next else 1
             continue
         positionals.extend(_expand_target_tokens(tok, seg.shell))
         i += 1
@@ -707,7 +1464,7 @@ def _extract_sed_awk_targets(
         targets.extend(positionals)
     elif len(positionals) >= 2:
         targets.extend(positionals[1:])
-    return targets, True
+    return targets, args_ok
 
 
 def _extract_certutil_targets(
@@ -725,6 +1482,8 @@ def _extract_certutil_targets(
             sw = vl[1:]
             if sw in ("dump", "encode", "encodehex"):
                 is_read_mode = True
+            elif sw not in _CERTUTIL_KNOWN_SWITCHES:
+                args_ok = False
             continue
         expanded = _expand_target_tokens(tok, seg.shell)
         if not is_read_mode:
@@ -743,11 +1502,13 @@ def _extract_copy_to_con_targets(
     sources: list[lexer.Token] = []
     dest_tok: lexer.Token | None = None
     positionals: list[lexer.Token] = []
+    args_ok = True
 
     i = 0
     while i < len(args):
         tok = args[i]
         v = tok.value
+        vl = v.lower()
         if not tok.quoted and seg.shell == "ps" and tok.raw.strip() == ",":
             i += 1
             continue
@@ -758,6 +1519,8 @@ def _extract_copy_to_con_targets(
                 len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl))
             ):
                 more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                if not more:
+                    args_ok = False
                 sources.extend(more)
                 i = next_i
                 continue
@@ -769,11 +1532,37 @@ def _extract_copy_to_con_targets(
                     dest_tok = args[i + 1]
                     i += 2
                 else:
+                    args_ok = False
                     i += 1
                 continue
+            if sep:
+                if nl not in _COPY_PS_VAL_FLAGS and nl not in _COPY_PS_BOOL_FLAGS:
+                    args_ok = False
+                i += 1
+                continue
+            if nl in _COPY_PS_VAL_FLAGS:
+                if i + 1 >= len(args):
+                    args_ok = False
+                    i += 1
+                else:
+                    i += 2
+                continue
+            if nl in _COPY_PS_BOOL_FLAGS:
+                i += 1
+                continue
+            args_ok = False
             i += 1
             continue
         if not tok.quoted and seg.shell == "cmd" and v.startswith("/"):
+            if vl not in _COPY_CMD_SWITCHES:
+                args_ok = False
+            i += 1
+            continue
+        if not tok.quoted and seg.shell == "posix" and v.startswith("-") and len(v) > 1:
+            if not v.startswith("--") and all(ch in _COPY_POSIX_SHORT_BOOL for ch in v[1:]):
+                i += 1
+                continue
+            args_ok = False
             i += 1
             continue
         positionals.extend(_expand_target_tokens(tok, seg.shell))
@@ -792,8 +1581,76 @@ def _extract_copy_to_con_targets(
         ):
             return [], False
         if any(_CON_DEVICE_RE.match(dt.value.strip()) for dt in dest_expanded):
-            return sources, True
-    return [], True
+            return sources, args_ok
+    return [], args_ok
+
+
+def _extract_pipe_producer_targets(
+    raw_upstream: str,
+    shell: str,
+) -> list[lexer.Token]:
+    """Extract path/filter/include targets from an upstream file-item producer in a pipeline.
+
+    Handles Get-Item / gi / Get-ChildItem / gci / ls / dir / Resolve-Path / Join-Path piped into
+    Get-Content / gc / cat / type / Select-String / etc.
+    """
+    s = raw_upstream.strip()
+    if not s:
+        return []
+    if shell == "ps":
+        eff = lexer._strip_ps_assignment_prefix(
+            lexer._strip_ps_return_prefix(lexer._strip_ps_outer_parens(s))
+        )
+        toks, _ = lexer.tokenize_ps(eff)
+        while toks and not toks[0].quoted and toks[0].value in ("&", "."):
+            toks = toks[1:]
+    elif shell == "cmd":
+        rem, cnt, _ = lexer.strip_leading_cmd_call(s, "cmd")
+        toks, _ = lexer.tokenize_cmd(rem if cnt > 0 and rem else s)
+    else:
+        toks, _ = lexer.tokenize_posix(s)
+    if not toks:
+        return []
+    cname = lexer.normalize_cmd_name(toks[0].value)
+    if cname not in _PIPE_ITEM_PRODUCERS:
+        return []
+
+    args = toks[1:]
+    out: list[lexer.Token] = []
+    i = 0
+    positional_only = False
+    while i < len(args):
+        tok = args[i]
+        v = tok.value
+        if not positional_only and not tok.quoted and v == "--":
+            positional_only = True
+            i += 1
+            continue
+        if not positional_only and not tok.quoted and shell == "ps" and tok.raw.strip() == ",":
+            i += 1
+            continue
+        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+            name, sep, _ = v[1:].partition(":")
+            nl = name.lower()
+            if shell == "ps" and (
+                nl in ("p", "pa", "pat", "path", "lp", "pspath", "filter", "include", "childpath", "additionalchildpath")
+                or (len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl)))
+            ):
+                more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                out.extend(more)
+                i = next_i
+                continue
+            if not sep and shell == "ps" and nl in _PIPE_PRODUCER_SKIP_VAL_FLAGS:
+                i += 2
+                continue
+            i += 1
+            continue
+        if not positional_only and not tok.quoted and shell == "cmd" and v.startswith("/"):
+            i += 1
+            continue
+        out.extend(_expand_target_tokens(tok, shell))
+        i += 1
+    return out
 
 
 def _check_ps_var_path(
@@ -968,25 +1825,23 @@ def evaluate(
         cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
 
         is_reader = False
-        is_direct_reader = False
         targets: list[lexer.Token] = []
         args_ok = True
         if cmd in _DIRECT_READERS:
             is_reader = True
-            is_direct_reader = True
             targets, args_ok = _extract_direct_reader_targets(seg, eff_base, environ)
         elif cmd in _GREP_LIKE:
             is_reader = True
-            targets, args_ok = _extract_grep_targets(seg)
+            targets, args_ok = _extract_grep_targets(seg, eff_base, environ)
         elif cmd in _SLS_LIKE:
             is_reader = True
             targets, args_ok = _extract_sls_targets(seg, eff_base, environ)
         elif cmd in _SED_LIKE:
             is_reader = True
-            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=True)
+            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=True, environ=environ)
         elif cmd in _AWK_LIKE:
             is_reader = True
-            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=False)
+            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=False, environ=environ)
         elif cmd == "certutil":
             is_reader = True
             targets, args_ok = _extract_certutil_targets(seg, environ)
@@ -997,7 +1852,23 @@ def evaluate(
         if targets and _any_target_secret(targets, eff_base, environ):
             return _SECRET_HIT
 
-        if is_reader and args_ok and not seg.has_splat:
+        # Piped file-item producer -> reader (e.g. Get-Item .env | Get-Content, gci .env | gc)
+        if is_reader and seg.has_pipe_in:
+            upstream_list = seg.pipe_prev_raws if seg.pipe_prev_raws else ([seg.prev_raw] if seg.prev_raw else [])
+            for up_raw in upstream_list:
+                up_targets = _extract_pipe_producer_targets(up_raw, seg.shell)
+                if up_targets and _any_target_secret(up_targets, eff_base, environ):
+                    return _SECRET_HIT
+
+        # Positive-proof closed whitelist: require known command, all known options, no splat,
+        # no piped input, non-empty target list, and all targets/redirs statically resolved.
+        if (
+            is_reader
+            and args_ok
+            and not seg.has_splat
+            and not seg.has_pipe_in
+            and bool(targets)
+        ):
             redirs_ok = all(
                 _is_secret_target_resolved(lexer.Token(r, r, False, ""), seg.shell, environ)
                 for r in seg.redirs_in
@@ -1005,7 +1876,7 @@ def evaluate(
             targets_ok = all(
                 _is_secret_target_resolved(t, seg.shell, environ) for t in targets
             )
-            if redirs_ok and targets_ok and (not is_direct_reader or bool(targets)):
+            if redirs_ok and targets_ok:
                 seg.verified_secret_safe = True
 
     # PowerShell expression readers: [IO.File]::ReadAll* and ${path}

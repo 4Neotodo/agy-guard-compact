@@ -58,6 +58,87 @@ _PY_PATHLIB_DEL_RE: re.Pattern[str] | None = None
 _NODE_DELETE_CALL_RE: re.Pattern[str] | None = None
 _B64_CHARS_RE: re.Pattern[str] | None = None
 _CMD_MULTI_SWITCH_RE: re.Pattern[str] | None = None
+_PS_VAR_REF_RE: re.Pattern[str] | None = None
+_CMD_FOR_VAR_ANY_RE: re.Pattern[str] | None = None
+_CMD_DELAYED_VAR_RE: re.Pattern[str] | None = None
+_CMD_ENV_SPAN_RE: re.Pattern[str] | None = None
+
+
+def _get_ps_var_ref_re() -> re.Pattern[str]:
+    global _PS_VAR_REF_RE
+    if _PS_VAR_REF_RE is None:
+        _PS_VAR_REF_RE = re.compile(r"\$(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_:]*|[?^$_@*0-9])")
+    return _PS_VAR_REF_RE
+
+
+def _get_cmd_for_var_any_re() -> re.Pattern[str]:
+    global _CMD_FOR_VAR_ANY_RE
+    if _CMD_FOR_VAR_ANY_RE is None:
+        _CMD_FOR_VAR_ANY_RE = re.compile(r"%%?(?:~[A-Za-z0-9_$:]*)?[A-Za-z0-9*]")
+    return _CMD_FOR_VAR_ANY_RE
+
+
+def _get_cmd_delayed_var_re() -> re.Pattern[str]:
+    global _CMD_DELAYED_VAR_RE
+    if _CMD_DELAYED_VAR_RE is None:
+        _CMD_DELAYED_VAR_RE = re.compile(r"![A-Za-z_][A-Za-z0-9_]*!")
+    return _CMD_DELAYED_VAR_RE
+
+
+def _get_cmd_env_span_re() -> re.Pattern[str]:
+    global _CMD_ENV_SPAN_RE
+    if _CMD_ENV_SPAN_RE is None:
+        _CMD_ENV_SPAN_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_()-]+%")
+    return _CMD_ENV_SPAN_RE
+
+
+def is_dynamic_token(tok: Token, shell: str = "ps") -> bool:
+    """Return True if tok contains dynamic shell syntax that is NEVER statically safe.
+
+    Rejects $var / ${var}, (...) / $(...) / @(...) / {...}, splatting (@p), .NET static calls,
+    cmd %VAR% / !VAR! / FOR vars (%i / %~i / %~fi / %~$PATH:i), and POSIX backticks / $var.
+    Single-quoted literals in PS/POSIX are static and return False.
+    """
+    v = tok.value.strip()
+    raw = tok.raw.strip()
+    if not v:
+        return False
+    if shell == "ps":
+        if tok.quote_char == "'":
+            return False
+        if "$(" in v or "$(" in raw:
+            return True
+        if not tok.quoted:
+            if v.startswith(("(", "@(", "{")) or raw.startswith(("(", "@(", "{")):
+                return True
+            if v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"):
+                return True
+            if "::" in v and ("(" in v or v.startswith("[")):
+                return True
+        if "$" in v and _get_ps_var_ref_re().search(v):
+            return True
+        if "$" in raw and _get_ps_var_ref_re().search(raw):
+            return True
+        return False
+    if shell == "cmd":
+        if not tok.quoted and ("(" in v or ")" in v):
+            return True
+        if "%" in v:
+            if winpath.has_unexpanded_vars(v):
+                return True
+            if _get_cmd_for_var_any_re().search(v):
+                return True
+        if "!" in v and _get_cmd_delayed_var_re().search(v):
+            return True
+        return False
+    # posix
+    if tok.quote_char == "'":
+        return False
+    if "$(" in v or "`" in v:
+        return True
+    if "$" in v and _get_ps_var_ref_re().search(v):
+        return True
+    return False
 
 _PS_START_PROCESS_FLAGS = frozenset(
     {
@@ -141,6 +222,8 @@ class CommandSegment:
         "redirs_in",
         "cwd_override",
         "prev_raw",
+        "pipe_prev_raws",
+        "assigned_vars",
         "expanded_wrapper",
         "verified_inline_delete",
         "verified_secret_safe",
@@ -160,6 +243,8 @@ class CommandSegment:
         redirs_in: list[str] | None = None,
         cwd_override: str | None = None,
         prev_raw: str = "",
+        pipe_prev_raws: list[str] | None = None,
+        assigned_vars: list[tuple[str, str]] | None = None,
         expanded_wrapper: bool = False,
         verified_inline_delete: bool = False,
         verified_secret_safe: bool = False,
@@ -176,6 +261,8 @@ class CommandSegment:
         self.redirs_in = redirs_in if redirs_in is not None else []
         self.cwd_override = cwd_override
         self.prev_raw = prev_raw
+        self.pipe_prev_raws = pipe_prev_raws if pipe_prev_raws is not None else ([] if not prev_raw else [prev_raw])
+        self.assigned_vars = assigned_vars if assigned_vars is not None else []
         self.expanded_wrapper = expanded_wrapper
         self.verified_inline_delete = verified_inline_delete
         self.verified_secret_safe = verified_secret_safe
@@ -604,6 +691,137 @@ def _strip_ps_outer_parens(text: str) -> str:
             break
         s = inner
     return s
+
+
+def _extract_ps_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, str]]:
+    """Extract PowerShell variable assignments ($p='...', Set-Variable p '...') from a raw segment."""
+    out: list[tuple[str, str]] = []
+    s = _strip_ps_return_prefix(raw_seg).strip()
+    if "=" in s and s.startswith(("$", "[")):
+        assign_re = _get_ps_assign_re()
+        m = assign_re.match(s)
+        if m:
+            lhs = s[: m.end()]
+            rhs = s[m.end() :].strip()
+            names = [
+                (g1 or g2).lower()
+                for g1, g2 in re.findall(r"\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_:]*))", lhs)
+                if (g1 or g2)
+            ]
+            if len(names) == 1 and rhs:
+                out.append((names[0], rhs))
+            elif len(names) > 1 and rhs:
+                rhs_items = _split_ps_expr_items(rhs, split_semicolon=False)
+                for idx, nm in enumerate(names):
+                    if idx < len(rhs_items):
+                        out.append((nm, rhs_items[idx]))
+                    else:
+                        out.append((nm, rhs))
+            return out
+    if toks:
+        cname = normalize_cmd_name(toks[0].value)
+        if cname in ("set-variable", "sv", "new-variable", "nv"):
+            vname = ""
+            vval = ""
+            positionals: list[Token] = []
+            args = toks[1:]
+            i = 0
+            while i < len(args):
+                t = args[i]
+                v = t.value
+                vl = v.lower()
+                if not t.quoted and vl.startswith("-"):
+                    nm, sep, _ = vl[1:].partition(":")
+                    if nm in ("n", "name") or (len(nm) >= 2 and "name".startswith(nm)):
+                        if sep:
+                            vt = split_ps_colon_value(t)
+                            if vt is not None:
+                                vname = vt.value.strip().lstrip("$")
+                            i += 1
+                        elif i + 1 < len(args):
+                            vname = args[i + 1].value.strip().lstrip("$")
+                            i += 2
+                        else:
+                            i += 1
+                        continue
+                    if nm in ("v", "val", "value") or (len(nm) >= 2 and "value".startswith(nm)):
+                        if sep:
+                            vt = split_ps_colon_value(t)
+                            if vt is not None:
+                                vval = vt.raw
+                            i += 1
+                        elif i + 1 < len(args):
+                            vval = args[i + 1].raw
+                            i += 2
+                        else:
+                            i += 1
+                        continue
+                    i += 1
+                    continue
+                positionals.append(t)
+                i += 1
+            if not vname and positionals:
+                vname = positionals[0].value.strip().lstrip("$")
+                if not vval and len(positionals) >= 2:
+                    vval = positionals[1].raw
+            elif vname and not vval and positionals:
+                vval = positionals[0].raw
+            if vname and vval:
+                out.append((vname.lower(), vval))
+    return out
+
+
+def _extract_cmd_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, str]]:
+    """Extract cmd `set VAR=VAL` / `set "VAR=VAL"` assignments."""
+    if not toks or normalize_cmd_name(toks[0].value) != "set" or len(toks) < 2:
+        return []
+    s = raw_seg.strip()
+    while s.startswith("@"):
+        s = s[1:].lstrip()
+    kw, _, pos, _ = _scan_cmd_raw_token(s, 0)
+    if kw.lower() != "set":
+        return []
+    rest = s[pos:].strip()
+    if rest.lower().startswith("/p ") or rest.lower().startswith("/p\t"):
+        return []
+    if rest.lower().startswith("/a ") or rest.lower().startswith("/a\t"):
+        rest = rest[2:].strip()
+    if not rest:
+        return []
+    if rest.startswith('"'):
+        end_q = rest.find('"', 1)
+        if end_q != -1:
+            rest = rest[1:end_q]
+        else:
+            rest = rest[1:]
+    if "=" not in rest:
+        return []
+    lhs, _, rhs = rest.partition("=")
+    vname = lhs.strip()
+    if not vname or not all(ch.isalnum() or ch in "_-()." for ch in vname):
+        return []
+    return [(vname.lower(), rhs)]
+
+
+def _extract_posix_assignments(toks: list[Token]) -> list[tuple[str, str]]:
+    """Extract POSIX `p=.env` / `export p=.env` / `local p=.env` assignments."""
+    out: list[tuple[str, str]] = []
+    i = 0
+    if toks and not toks[0].quoted and toks[0].value in ("export", "local", "readonly", "declare", "typeset"):
+        i = 1
+        while i < len(toks) and not toks[i].quoted and toks[i].value.startswith("-"):
+            i += 1
+    while i < len(toks):
+        v = toks[i].value
+        if "=" not in v or toks[i].quoted:
+            break
+        lhs, _, rhs = v.partition("=")
+        if lhs and (lhs[0].isalpha() or lhs[0] == "_") and all(ch.isalnum() or ch == "_" for ch in lhs):
+            out.append((lhs, rhs))
+            i += 1
+            continue
+        break
+    return out
 
 
 def _strip_ps_assignment_prefix(text: str) -> str:
@@ -1680,10 +1898,10 @@ def strip_leading_cmd_call(raw: str, shell: str = "cmd") -> tuple[str, int, bool
 
 def _parse_cmd_for_body(
     raw_seg: str,
-) -> tuple[str | None, str | None, list[str], str | None, str | None, bool]:
+) -> tuple[str | None, str | None, list[str], str | None, str | None, list[str], bool]:
     """Parse cmd.exe FOR loop.
 
-    Returns (body, loop_var, static_items, r_root_cwd, f_inner_cmd, ok).
+    Returns (body, loop_var, static_items, r_root_cwd, f_inner_cmd, f_read_files, ok).
     When ok is False, the FOR statement cannot be reliably parsed (A-UNCHK).
     """
     s = raw_seg.strip()
@@ -1691,7 +1909,7 @@ def _parse_cmd_for_body(
         s = s[1:].lstrip()
     kw, _, pos, _ = _scan_cmd_raw_token(s, 0)
     if kw.lower() != "for":
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
 
     is_f = False
     is_l = False
@@ -1703,7 +1921,7 @@ def _parse_cmd_for_body(
     for _ in range(4):
         tok, _, next_pos, _ = _scan_cmd_raw_token(s, pos)
         if not tok:
-            return None, None, [], None, None, False
+            return None, None, [], None, None, [], False
         tl = tok.lower()
         if tl == "/d":
             pos = next_pos
@@ -1733,60 +1951,128 @@ def _parse_cmd_for_body(
 
     var_tok, _, pos, _ = _scan_cmd_raw_token(s, pos)
     if not _is_cmd_for_var(var_tok):
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
 
     in_kw, _, pos, _ = _scan_cmd_raw_token(s, pos)
     if in_kw.lower() != "in":
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
 
     n = len(s)
     while pos < n and s[pos] in (" ", "\t"):
         pos += 1
     if pos >= n or s[pos] != "(":
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
     end_set = _find_matching_delim(s, pos, "(", ")", "cmd")
     if end_set == -1:
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
     in_set = s[pos + 1 : end_set].strip()
     pos = end_set + 1
 
     do_kw, _, pos, _ = _scan_cmd_raw_token(s, pos)
     if do_kw.lower() != "do":
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
 
     body = s[pos:].strip()
     if not body:
-        return None, None, [], None, None, False
+        return None, None, [], None, None, [], False
     if body.startswith("("):
         end_b = _find_matching_delim(body, 0, "(", ")", "cmd")
         if end_b == -1 or body[end_b + 1 :].strip():
-            return None, None, [], None, None, False
+            return None, None, [], None, None, [], False
         body = body[1:end_b].strip()
         if not body:
-            return None, None, [], None, None, False
+            return None, None, [], None, None, [], False
 
     f_inner_cmd: str | None = None
+    f_read_files: list[str] = []
     static_items: list[str] = []
-    if is_f:
+    if is_f and in_set:
         if len(in_set) >= 2 and in_set[0] == "'" and in_set[-1] == "'" and not usebackq:
             f_inner_cmd = in_set[1:-1].strip()
         elif len(in_set) >= 2 and in_set[0] == "`" and in_set[-1] == "`" and usebackq:
             f_inner_cmd = in_set[1:-1].strip()
+        elif len(in_set) >= 2 and in_set[0] == '"' and in_set[-1] == '"' and not usebackq:
+            # Literal string input without usebackq (not a file read)
+            pass
+        elif len(in_set) >= 2 and in_set[0] == "'" and in_set[-1] == "'" and usebackq:
+            # Literal string input with usebackq (not a file read)
+            pass
+        else:
+            # Native FOR /F file-reading set (unquoted files; or unquoted/"..." files under usebackq)
+            set_toks, _ = tokenize_cmd(_normalize_cmd_for_set(in_set))
+            for st in set_toks:
+                if st.value.strip():
+                    f_read_files.append(st.value.strip())
     elif not is_l and in_set:
         set_toks, _ = tokenize_cmd(_normalize_cmd_for_set(in_set))
         for st in set_toks:
             if st.value.strip():
                 static_items.append(st.value.strip())
 
-    return body, var_tok, static_items, r_root, f_inner_cmd, True
+    return body, var_tok, static_items, r_root, f_inner_cmd, f_read_files, True
 
 
-def _subst_cmd_for_var(body: str, loop_var: str, item: str) -> str:
-    """Substitute cmd FOR loop variable occurrences (%i / %%i / %~fi) with item."""
+def _subst_cmd_for_var(body: str, loop_var: str, item: str) -> tuple[str, bool]:
+    """Substitute ONLY plain %<var>/%%<var> and pure quote-strip %~<var>/%%~<var> with item.
+
+    Path/attribute/PATH-search modifiers (%~fi, %~nxi, %~$PATH:i, %~ff, etc.) are intentionally
+    NOT substituted and instead set saw_unreplaced=True so callers refuse expanded_wrapper=True
+    and record A-UNCHK.
+    Returns (substituted_body, saw_unreplaced_var).
+    """
     vchar = loop_var[-1]
-    pat = re.compile(r"%%?(?:~[A-Za-z$]+)?" + re.escape(vchar))
-    rep = _quote_for_shell(item, "cmd")
-    return pat.sub(lambda _: rep, body)
+    pat = re.compile(
+        r"(?P<pct>%%?)(?P<tilde>~(?P<mods>(?:[fdpnxsatzFDPNXSATZ]+|\$[A-Za-z0-9_.-]+:)*))?"
+        + re.escape(vchar)
+    )
+    env_span_re = _get_cmd_env_span_re()
+    clean_item = item[1:-1] if len(item) >= 2 and item[0] == '"' and item[-1] == '"' else item
+    rep_plain = _quote_for_shell(item, "cmd")
+    rep_unquoted = _quote_for_shell(clean_item, "cmd")
+    saw_unreplaced = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal saw_unreplaced
+        # Avoid corrupting %ENVVAR% when a single-% plain FOR var happens to share its first letter
+        if m.group("pct") == "%" and m.group("tilde") is None:
+            if env_span_re.match(body, m.start()):
+                return m.group(0)
+        mods = m.group("mods")
+        if mods:
+            saw_unreplaced = True
+            return m.group(0)
+        if m.group("tilde") is not None:
+            # Pure quote-stripping modifier (%~i / %%~i): strip outer quotes from item;
+            # keep unquoted if already directly wrapped in "..." inside body.
+            if m.start() > 0 and body[m.start() - 1] == '"':
+                return clean_item
+            return rep_unquoted
+        return rep_plain
+
+    sub_body = pat.sub(_repl, body)
+    # Broad post-substitution residual check: ANY remaining %%?(?:~[A-Za-z0-9_$:]*)?<var>
+    # (ignoring %ENVVAR% spans) means an unreplaced FOR variable reference remains.
+    if not saw_unreplaced and _has_unreplaced_cmd_for_var(sub_body, loop_var):
+        saw_unreplaced = True
+    return sub_body, saw_unreplaced
+
+
+def _has_unreplaced_cmd_for_var(text: str, loop_var: str, *, modifiers_only: bool = False) -> bool:
+    """Return True if text contains any (or modifier-bearing) cmd FOR reference to loop_var."""
+    if not text or not loop_var:
+        return False
+    vchar = loop_var[-1]
+    if modifiers_only:
+        pat = re.compile(r"%%?~[A-Za-z0-9_$:.-]+" + re.escape(vchar))
+        return bool(pat.search(text))
+    pat = re.compile(r"(?P<pct>%%?)(?P<tilde>~[A-Za-z0-9_$:.-]*)?" + re.escape(vchar))
+    env_span_re = _get_cmd_env_span_re()
+    for m in pat.finditer(text):
+        if m.group("pct") == "%" and m.group("tilde") is None:
+            if env_span_re.match(text, m.start()):
+                continue
+        return True
+    return False
 
 
 def _split_cmd_compact_switches(tokens: list[Token]) -> list[Token]:
@@ -2777,11 +3063,11 @@ def _try_expand_agy_fast_cli(
                 saw_uncheckable = True
         i += 1
 
-    if saw_help:
+    if saw_help and not extracted and not saw_from_file and not saw_stdin and not saw_uncheckable and not seg.has_splat:
         seg.expanded_wrapper = True
         return True
 
-    had_uncheckable = bool(saw_from_file or saw_stdin or saw_uncheckable)
+    had_uncheckable = bool(saw_from_file or saw_stdin or saw_uncheckable or seg.has_splat)
     if saw_from_file:
         plan.uncheckable_notes.append("agy-fast CLI reads executable payload from external file")
     if saw_stdin:
@@ -2952,13 +3238,24 @@ def _expand_wrapper_segment(
         return
 
     if seg.shell == "cmd" and cmd == "for":
-        body, loop_var, static_items, r_root, f_inner_cmd, ok = _parse_cmd_for_body(seg.raw)
+        body, loop_var, static_items, r_root, f_inner_cmd, f_read_files, ok = _parse_cmd_for_body(seg.raw)
         if not ok or not body:
             plan.uncheckable_notes.append("cmd FOR control-flow statement could not be reliably parsed")
             return
         hit_limit = False
+        has_unreplaced_var = False
         eff_cwd = _combine_cwd(seg.cwd_override, r_root) if r_root else seg.cwd_override
         child_after_cd = False if (r_root and _is_abs_cwd(r_root)) else seg.after_cd
+        if f_read_files:
+            remaining_f = max(MAX_FOR_STATIC_ITEMS - plan.for_item_count, 0)
+            if len(f_read_files) > remaining_f:
+                hit_limit = True
+                plan.uncheckable_notes.append("cmd FOR /F file list exceeds inspectable item limit")
+                f_files_to_scan = f_read_files[:remaining_f]
+            else:
+                f_files_to_scan = f_read_files
+            plan.for_item_count += len(f_files_to_scan)
+            seg.redirs_in.extend(f_files_to_scan)
         if f_inner_cmd:
             if depth >= MAX_NEST_DEPTH:
                 hit_limit = True
@@ -2969,7 +3266,6 @@ def _expand_wrapper_segment(
             hit_limit = True
             _record_depth_exceeded(body, plan)
         else:
-            _expand_into(body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             if loop_var and static_items:
                 remaining = max(MAX_FOR_STATIC_ITEMS - plan.for_item_count, 0)
                 if len(static_items) > remaining:
@@ -2981,11 +3277,33 @@ def _expand_wrapper_segment(
                 else:
                     items_to_scan = static_items
                 plan.for_item_count += len(items_to_scan)
+                expanded_any_sub = False
                 for item in items_to_scan:
-                    sub_body = _subst_cmd_for_var(body, loop_var, item)
+                    sub_body, saw_unreplaced = _subst_cmd_for_var(body, loop_var, item)
+                    if saw_unreplaced:
+                        has_unreplaced_var = True
                     if sub_body != body:
+                        expanded_any_sub = True
                         _expand_into(sub_body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
-        if not hit_limit:
+                if not expanded_any_sub or has_unreplaced_var:
+                    _expand_into(body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+                if has_unreplaced_var:
+                    plan.uncheckable_notes.append(
+                        "cmd FOR loop contains unreplaced variable modifier reference"
+                    )
+            else:
+                # Non-static FOR (/F or /L or empty set): check for modified FOR vars and expand raw body
+                if loop_var and _has_unreplaced_cmd_for_var(body, loop_var, modifiers_only=True):
+                    has_unreplaced_var = True
+                    plan.uncheckable_notes.append(
+                        "cmd FOR loop contains unreplaced variable modifier reference"
+                    )
+                elif loop_var and _has_unreplaced_cmd_for_var(body, loop_var):
+                    # Unsubstituted dynamic FOR variable (e.g. for /f %i in (.env) do type %i):
+                    # do NOT mark expanded_wrapper=True so tripwire still inspects the FOR segment.
+                    hit_limit = True
+                _expand_into(body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+        if not hit_limit and not has_unreplaced_var:
             seg.expanded_wrapper = True
         return
 
@@ -3010,7 +3328,8 @@ def _expand_wrapper_segment(
         if depth >= MAX_NEST_DEPTH:
             _record_depth_exceeded(inner, plan)
             return
-        seg.expanded_wrapper = True
+        if not seg.has_splat:
+            seg.expanded_wrapper = True
         _expand_into(
             inner,
             seg.shell,
@@ -3020,17 +3339,24 @@ def _expand_wrapper_segment(
             after_cd=seg.after_cd,
             pipe_in=seg.has_pipe_in,
             initial_prev_raw=seg.prev_raw,
+            initial_pipe_prev_raws=seg.pipe_prev_raws,
         )
         return
 
     # 1. cmd /c or cmd /k
     if cmd == "cmd":
+        has_dynamic_prefix = False
         for idx, tok in enumerate(args):
             tl = tok.value.lower()
             if tl in ("/c", "/k"):
                 rem = args[idx + 1 :]
                 if not rem:
                     return
+                dynamic_payload = (
+                    len(rem) == 1
+                    and not rem[0].quoted
+                    and is_dynamic_token(rem[0], seg.shell)
+                )
                 if len(rem) == 1:
                     inner = rem[0].value
                 else:
@@ -3043,7 +3369,8 @@ def _expand_wrapper_segment(
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner, plan)
                     else:
-                        seg.expanded_wrapper = True
+                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                            seg.expanded_wrapper = True
                         _expand_into(
                             inner,
                             "cmd",
@@ -3053,14 +3380,18 @@ def _expand_wrapper_segment(
                             after_cd=seg.after_cd,
                             pipe_in=seg.has_pipe_in,
                             initial_prev_raw=seg.prev_raw,
+                            initial_pipe_prev_raws=seg.pipe_prev_raws,
                         )
                 return
+            if is_dynamic_token(tok, seg.shell):
+                has_dynamic_prefix = True
         return
 
     # 2. powershell / pwsh
     if cmd in ("powershell", "pwsh"):
         i = 0
         saw_file = False
+        has_dynamic_prefix = False
         wd_override: str | None = None
         while i < len(args):
             tv = args[i].value
@@ -3091,7 +3422,8 @@ def _expand_wrapper_segment(
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(decoded, plan)
                 else:
-                    seg.expanded_wrapper = True
+                    if not seg.has_splat and not has_dynamic_prefix:
+                        seg.expanded_wrapper = True
                     _expand_into(decoded, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
@@ -3108,10 +3440,16 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell -Command variable payload cannot be inspected")
                         return
+                    dynamic_payload = (
+                        len(rem) == 1
+                        and not rem[0].quoted
+                        and is_dynamic_token(rem[0], seg.shell)
+                    )
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
-                        seg.expanded_wrapper = True
+                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                            seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
@@ -3146,6 +3484,9 @@ def _expand_wrapper_segment(
                 i += 1
                 continue
 
+            if is_dynamic_token(args[i], seg.shell):
+                has_dynamic_prefix = True
+
             # Positional script argument when -File not given
             if not saw_file:
                 rem = args[i:]
@@ -3157,10 +3498,16 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell variable payload cannot be inspected")
                         return
+                    dynamic_payload = (
+                        len(rem) == 1
+                        and not rem[0].quoted
+                        and is_dynamic_token(rem[0], seg.shell)
+                    )
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
-                        seg.expanded_wrapper = True
+                        if not seg.has_splat and not has_dynamic_prefix and not dynamic_payload:
+                            seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             return
 
@@ -3177,12 +3524,15 @@ def _expand_wrapper_segment(
                 break
             if tv.startswith("-") and not tv.startswith("--") and "c" in tv[1:]:
                 if i + 1 < len(args):
-                    inner = args[i + 1].value
+                    inner_tok = args[i + 1]
+                    inner = inner_tok.value
+                    dynamic_payload = (not inner_tok.quoted) and is_dynamic_token(inner_tok, seg.shell)
                     if inner.strip():
                         if depth >= MAX_NEST_DEPTH:
                             _record_depth_exceeded(inner, plan)
                         else:
-                            seg.expanded_wrapper = True
+                            if not seg.has_splat and not dynamic_payload:
+                                seg.expanded_wrapper = True
                             _expand_into(
                                 inner, "posix", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
                             )
@@ -3222,10 +3572,12 @@ def _expand_wrapper_segment(
             inner = " ".join(t.raw for t in rem)
             eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
             child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+            dynamic_head = (not rem[0].quoted) and is_dynamic_token(rem[0], seg.shell)
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                seg.expanded_wrapper = True
+                if not seg.has_splat and not dynamic_head:
+                    seg.expanded_wrapper = True
                 _expand_into(inner, "posix", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
@@ -3248,15 +3600,20 @@ def _expand_wrapper_segment(
                 plan.uncheckable_notes.append("Invoke-Expression piped payload cannot be statically inspected")
             return
         expr_parts = [t.value for t in expr_toks]
-        inner = _collapse_static_ps_concat(" ".join(expr_parts).strip())
+        raw_joined = " ".join(expr_parts).strip()
+        inner = _collapse_static_ps_concat(raw_joined)
         if len(expr_toks) == 1 and not expr_toks[0].quoted and inner.startswith("$") and _get_ps_pure_var_re().match(inner):
             plan.uncheckable_notes.append("Invoke-Expression variable payload cannot be statically inspected")
             return
+        is_dynamic_expr = (inner == raw_joined) and any(
+            is_dynamic_token(t, "ps") for t in expr_toks
+        )
         if inner:
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
-                seg.expanded_wrapper = True
+                if not seg.has_splat and not is_dynamic_expr:
+                    seg.expanded_wrapper = True
                 _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
         return
 
@@ -3266,6 +3623,7 @@ def _expand_wrapper_segment(
             fp = ""
             arg_vals: list[str] = []
             wd_override = None
+            has_dynamic_or_unknown = False
             i = 0
             while i < len(args):
                 tok = args[i]
@@ -3280,11 +3638,15 @@ def _expand_wrapper_segment(
                             if val_tok is not None:
                                 expanded_fp = expand_ps_target_tokens(val_tok)
                                 if expanded_fp:
+                                    if any(is_dynamic_token(sub_t, "ps") for sub_t in expanded_fp):
+                                        has_dynamic_or_unknown = True
                                     fp = expanded_fp[0].value
                             i += 1
                             continue
                         if i + 1 < len(args):
                             expanded_fp = expand_ps_target_tokens(args[i + 1])
+                            if any(is_dynamic_token(sub_t, "ps") for sub_t in expanded_fp):
+                                has_dynamic_or_unknown = True
                             fp = expanded_fp[0].value if expanded_fp else args[i + 1].value
                             i += 2
                             continue
@@ -3295,6 +3657,8 @@ def _expand_wrapper_segment(
                             val_tok = split_ps_colon_value(tok)
                             if val_tok is not None:
                                 for sub_t in expand_ps_target_tokens(val_tok):
+                                    if is_dynamic_token(sub_t, "ps"):
+                                        has_dynamic_or_unknown = True
                                     arg_vals.append(sub_t.value)
                             i += 1
                             expect_next = val_tok is not None and (not val_tok.quoted) and val_tok.raw.rstrip().endswith(",")
@@ -3318,6 +3682,8 @@ def _expand_wrapper_segment(
                                 continue
                             expect_next = (not cur_tok.quoted) and cur_tok.raw.rstrip().endswith(",")
                             for sub_t in expand_ps_target_tokens(cur_tok):
+                                if is_dynamic_token(sub_t, "ps"):
+                                    has_dynamic_or_unknown = True
                                 arg_vals.append(sub_t.value)
                             i += 1
                         continue
@@ -3329,9 +3695,13 @@ def _expand_wrapper_segment(
                         if colon_sep:
                             val_tok = split_ps_colon_value(tok)
                             if val_tok is not None and val_tok.value.strip():
+                                if is_dynamic_token(val_tok, "ps"):
+                                    has_dynamic_or_unknown = True
                                 wd_override = val_tok.value.strip()
                             i += 1
                         elif i + 1 < len(args):
+                            if is_dynamic_token(args[i + 1], "ps"):
+                                has_dynamic_or_unknown = True
                             wd_override = args[i + 1].value.strip() or wd_override
                             i += 2
                         else:
@@ -3339,14 +3709,21 @@ def _expand_wrapper_segment(
                         continue
                     if not colon_sep and flag_key in ("-verb", "-windowstyle", "-credential"):
                         i += 2
+                    elif flag_key in _PS_START_PROCESS_FLAGS:
+                        i += 1
                     else:
+                        has_dynamic_or_unknown = True
                         i += 1
                     continue
                 if not fp:
                     expanded_fp = expand_ps_target_tokens(tok)
+                    if any(is_dynamic_token(sub_t, "ps") for sub_t in expanded_fp):
+                        has_dynamic_or_unknown = True
                     fp = expanded_fp[0].value if expanded_fp else tv
                 else:
                     for sub_t in expand_ps_target_tokens(tok):
+                        if is_dynamic_token(sub_t, "ps"):
+                            has_dynamic_or_unknown = True
                         arg_vals.append(sub_t.value)
                 i += 1
             if fp:
@@ -3367,21 +3744,42 @@ def _expand_wrapper_segment(
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
-                    seg.expanded_wrapper = True
+                    if not seg.has_splat and not has_dynamic_or_unknown:
+                        seg.expanded_wrapper = True
                     _expand_into(joined, sub_sh, depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         else:
             # cmd start [/B] [/WAIT] [/D path] ["title"] exe args...
             i = 0
             skipped_title = False
             wd_override = None
+            has_dynamic_or_unknown = False
             while i < len(args):
                 tv = args[i].value
                 tl = tv.lower()
                 if tl == "/d" and i + 1 < len(args):
+                    if is_dynamic_token(args[i + 1], "cmd"):
+                        has_dynamic_or_unknown = True
                     wd_override = args[i + 1].value.strip() or wd_override
                     i += 2
                     continue
                 if tv.startswith("/"):
+                    if tl not in (
+                        "/b",
+                        "/i",
+                        "/min",
+                        "/max",
+                        "/separate",
+                        "/shared",
+                        "/low",
+                        "/normal",
+                        "/high",
+                        "/realtime",
+                        "/abovenormal",
+                        "/belownormal",
+                        "/wait",
+                        "/w",
+                    ) and not tl.startswith(("/node", "/affinity")):
+                        has_dynamic_or_unknown = True
                     i += 1
                     continue
                 if not skipped_title and args[i].quoted and i + 1 < len(args):
@@ -3394,10 +3792,12 @@ def _expand_wrapper_segment(
                 joined = " ".join(t.raw for t in rem)
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+                dynamic_head = (not rem[0].quoted) and is_dynamic_token(rem[0], "cmd")
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
-                    seg.expanded_wrapper = True
+                    if not seg.has_splat and not has_dynamic_or_unknown and not dynamic_head:
+                        seg.expanded_wrapper = True
                     _expand_into(joined, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
@@ -3453,6 +3853,7 @@ def _expand_into(
     after_cd: bool = False,
     pipe_in: bool = False,
     initial_prev_raw: str = "",
+    initial_pipe_prev_raws: list[str] | None = None,
 ) -> bool:
     if not text or not text.strip():
         return after_cd
@@ -3478,8 +3879,15 @@ def _expand_into(
 
     cd_seen = after_cd
     prev_raw = initial_prev_raw if pipe_in else ""
+    pipe_chain: list[str] = (
+        list(initial_pipe_prev_raws)
+        if (pipe_in and initial_pipe_prev_raws)
+        else ([initial_prev_raw] if (pipe_in and initial_prev_raw) else [])
+    )
     for seg_idx, (raw_seg, seg_pipe_in) in enumerate(raw_segs):
         has_pipe_in = (pipe_in or seg_pipe_in) if seg_idx == 0 else seg_pipe_in
+        if not has_pipe_in:
+            pipe_chain = []
         # Handle parenthesized compound cmd group like `(a & b) & c`
         if (
             shell == "cmd"
@@ -3498,6 +3906,7 @@ def _expand_into(
                     if sub_cd:
                         cd_seen = True
             prev_raw = raw_seg
+            pipe_chain = pipe_chain + [raw_seg]
             continue
 
         # Extract embedded subexpressions/groupings/script blocks per segment so after_cd propagates accurately
@@ -3520,6 +3929,7 @@ def _expand_into(
                     cd_seen = True
 
         seg_raw = raw_seg
+        assigned_vars: list[tuple[str, str]] = []
         if shell == "ps":
             eff_seg = _strip_ps_assignment_prefix(_strip_ps_return_prefix(raw_seg))
             seg_raw = eff_seg
@@ -3540,13 +3950,17 @@ def _expand_into(
                 unwrapped_cmd = _unwrap_ps_expr_item(toks[0].raw, 0)
                 if len(unwrapped_cmd) == 1 and unwrapped_cmd[0].quoted:
                     toks = [unwrapped_cmd[0]] + toks[1:]
+            assigned_vars = _extract_ps_assignments(raw_seg, toks)
         elif shell == "cmd":
             toks, redirs_in = tokenize_cmd(raw_seg)
+            assigned_vars = _extract_cmd_assignments(raw_seg, toks)
         else:
             toks, redirs_in = tokenize_posix(raw_seg)
+            assigned_vars = _extract_posix_assignments(toks)
 
         if not toks and not redirs_in:
             prev_raw = raw_seg
+            pipe_chain = pipe_chain + [raw_seg]
             continue
 
         has_splat = False
@@ -3566,6 +3980,8 @@ def _expand_into(
             redirs_in=redirs_in,
             cwd_override=cwd_override,
             prev_raw=prev_raw if has_pipe_in else "",
+            pipe_prev_raws=list(pipe_chain) if has_pipe_in else [],
+            assigned_vars=assigned_vars,
         )
         plan.segments.append(seg)
 
@@ -3581,6 +3997,7 @@ def _expand_into(
             _expand_wrapper_segment(seg, depth, plan)
 
         prev_raw = raw_seg
+        pipe_chain = pipe_chain + [raw_seg]
 
     return cd_seen
 

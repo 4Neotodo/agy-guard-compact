@@ -38,7 +38,102 @@ _PS_VALUE_FLAGS = frozenset(
         "infa",
         "informationvariable",
         "iv",
+        "progressaction",
     }
+)
+_PS_BOOL_LITERAL_VALS = frozenset({"$true", "true", "1", "$false", "false", "0"})
+_PS_POSIX_COMPAT_SHORT = frozenset({"f", "i", "v", "d", "rf", "fr", "rfi", "fri", "rvf", "frv", "recursive"})
+_PS_POSIX_COMPAT_LONG = frozenset({"--force", "--recursive", "--interactive", "--verbose", "--dir"})
+_POSIX_RM_SHORT_CHARS = frozenset("fiIrRdv")
+_POSIX_RM_LONG_BOOL = frozenset(
+    {
+        "--force",
+        "--interactive",
+        "--one-file-system",
+        "--no-preserve-root",
+        "--preserve-root",
+        "--recursive",
+        "--dir",
+        "--verbose",
+        "--help",
+        "--version",
+    }
+)
+_POSIX_RM_LONG_EQ = frozenset({"--interactive", "--preserve-root"})
+_ROBOCOPY_KNOWN_SWITCHES = frozenset(
+    {
+        "s",
+        "e",
+        "mir",
+        "purge",
+        "mov",
+        "move",
+        "copyall",
+        "nocopy",
+        "sec",
+        "z",
+        "b",
+        "zb",
+        "j",
+        "efsraw",
+        "mt",
+        "nfl",
+        "ndl",
+        "njh",
+        "njs",
+        "np",
+        "ns",
+        "nc",
+        "tee",
+        "v",
+        "ts",
+        "fp",
+        "bytes",
+        "xo",
+        "xc",
+        "xn",
+        "xl",
+        "xx",
+        "is",
+        "it",
+        "l",
+        "xd",
+        "xf",
+        "fat",
+        "256",
+        "pf",
+        "sl",
+        "create",
+        "fft",
+        "dst",
+        "nodst",
+        "compress",
+        "im",
+    }
+)
+_ROBOCOPY_KNOWN_PREFIXES = (
+    "copy:",
+    "dcopy:",
+    "mt:",
+    "r:",
+    "w:",
+    "log:",
+    "log+:",
+    "unilog:",
+    "unilog+:",
+    "lev:",
+    "max:",
+    "min:",
+    "maxage:",
+    "minage:",
+    "ia:",
+    "xa:",
+    "a+:",
+    "a-:",
+    "mon:",
+    "mot:",
+    "rh:",
+    "ipg:",
 )
 
 _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -99,29 +194,22 @@ def _assess_to_hit(kind: str) -> tuple[str, str, str] | None:
 
 
 def _has_dynamic_arg(args: list[lexer.Token], shell: str) -> bool:
-    """Return True if any argument token contains an unquoted dynamic expression or subexpression."""
+    """Return True if any argument token contains a dynamic expression, variable, or FOR ref."""
     for tok in args:
-        v = tok.value.strip()
-        if not v:
-            continue
-        if shell == "ps":
-            if tok.quote_char == "'":
-                continue
-            if "$(" in v:
-                return True
-            if not tok.quoted and (
-                v.startswith(("(", "@(", "{"))
-                or (v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"))
-            ):
-                return True
-        elif shell == "posix":
-            if tok.quote_char == "'":
-                continue
-            if "$(" in v or "`" in v:
-                return True
-        elif shell == "cmd":
-            if not tok.quoted and ("(" in v or ")" in v):
-                return True
+        if lexer.is_dynamic_token(tok, shell):
+            return True
+    return False
+
+
+def _is_ps_known_bool_switch(name: str) -> bool:
+    if name in ("fo", "for", "forc", "force", "cf", "vb", "db", "usetx", "usetransaction"):
+        return True
+    if name in _PS_POSIX_COMPAT_SHORT:
+        return True
+    if len(name) >= 2 and (
+        "confirm".startswith(name) or "verbose".startswith(name) or "debug".startswith(name)
+    ):
+        return True
     return False
 
 
@@ -214,6 +302,8 @@ def _eval_ps_delete(
     args = seg.tokens[1:]
     is_recurse = False
     is_whatif = False
+    has_unknown_flag = False
+    has_dynamic_flag_val = False
     targets: list[lexer.Token] = []
 
     i = 0
@@ -243,8 +333,11 @@ def _eval_ps_delete(
                 continue
         if not positional_only and not tok.quoted and tv.startswith("-") and len(tv) > 1:
             if tv.startswith("--"):
-                if tv.lower() == "--recursive":
+                tvl = tv.lower()
+                if tvl == "--recursive":
                     is_recurse = True
+                elif tvl not in _PS_POSIX_COMPAT_LONG:
+                    has_unknown_flag = True
                 i += 1
                 continue
             body = tv[1:]
@@ -255,12 +348,16 @@ def _eval_ps_delete(
             m_rec, rec_val = _is_ps_recurse_flag(name_l, has_colon, val)
             if m_rec:
                 is_recurse = rec_val
+                if has_colon and val.strip().lower() not in _PS_BOOL_LITERAL_VALS:
+                    has_dynamic_flag_val = True
                 i += 1
                 continue
 
             m_wi, wi_val = _is_ps_whatif_flag(name_l, has_colon, val)
             if m_wi:
                 is_whatif = wi_val
+                if has_colon and val.strip().lower() not in _PS_BOOL_LITERAL_VALS:
+                    has_dynamic_flag_val = True
                 i += 1
                 continue
 
@@ -279,6 +376,8 @@ def _eval_ps_delete(
                             targets.extend(more)
                             i = next_i
                             continue
+                    else:
+                        has_unknown_flag = True
                     i += 1
                 else:
                     if i + 1 < len(args):
@@ -286,14 +385,42 @@ def _eval_ps_delete(
                         targets.extend(items)
                         i = next_i
                     else:
+                        has_unknown_flag = True
                         i += 1
                 continue
 
-            if not has_colon and name_l in _PS_VALUE_FLAGS:
-                i += 2
+            if name_l in _PS_VALUE_FLAGS:
+                if has_colon:
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is None or lexer.is_dynamic_token(val_tok, "ps"):
+                        has_dynamic_flag_val = True
+                    i += 1
+                elif i + 1 < len(args):
+                    if lexer.is_dynamic_token(args[i + 1], "ps"):
+                        has_dynamic_flag_val = True
+                    i += 2
+                else:
+                    has_unknown_flag = True
+                    i += 1
                 continue
 
-            # Unknown or switch flag (e.g. -Force, -fo, -Confirm:$false)
+            if _is_ps_known_bool_switch(name_l):
+                if has_colon and val.strip().lower() not in _PS_BOOL_LITERAL_VALS:
+                    has_dynamic_flag_val = True
+                i += 1
+                continue
+
+            # Unknown option -> NEVER issue verified_delete_safe=True.
+            # For `rm`, any unknown alphabetic short-option bundle containing r/R (e.g. -rZ, -rx)
+            # is conservatively treated as recursive (matches GNU/POSIX rm short-cluster semantics).
+            has_unknown_flag = True
+            if (
+                cmd == "rm"
+                and not has_colon
+                and body.isalpha()
+                and ("r" in body or "R" in body)
+            ):
+                is_recurse = True
             i += 1
             continue
 
@@ -306,11 +433,24 @@ def _eval_ps_delete(
         targets.extend(items)
         i = next_i
 
+    all_targets_static = bool(targets) and not any(lexer.is_dynamic_token(t, "ps") for t in targets)
+
     if is_whatif and not seg.has_splat:
-        seg.verified_delete_safe = True
+        if (
+            not seg.has_pipe_in
+            and not has_unknown_flag
+            and not has_dynamic_flag_val
+            and all_targets_static
+        ):
+            seg.verified_delete_safe = True
         return None
     if not is_recurse and not seg.has_splat:
-        if not _has_dynamic_arg(args, "ps"):
+        if (
+            not seg.has_pipe_in
+            and not has_unknown_flag
+            and not has_dynamic_flag_val
+            and all_targets_static
+        ):
             seg.verified_delete_safe = True
         return None
 
@@ -335,7 +475,14 @@ def _eval_ps_delete(
             quoted=tgt.quoted,
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
-    if best is None and not seg.has_splat and targets:
+    if (
+        best is None
+        and not seg.has_splat
+        and not seg.has_pipe_in
+        and not has_unknown_flag
+        and not has_dynamic_flag_val
+        and bool(targets)
+    ):
         seg.verified_delete_safe = True
     return best
 
@@ -347,21 +494,36 @@ def _eval_cmd_delete(
     safe_roots: list[str],
     environ: dict[str, str],
 ) -> tuple[str, str, str] | None:
+    cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
+    is_rmdir = cmd in _CMD_RMDIR_CMDS
     args = seg.tokens[1:]
     is_recurse = False
+    has_unknown_flag = False
     targets: list[lexer.Token] = []
 
     for tok in args:
         v = tok.value
-        if v.startswith("/"):
-            if v.lower() == "/s":
+        vl = v.lower()
+        if not tok.quoted and v.startswith("/"):
+            if vl == "/s":
                 is_recurse = True
+            elif vl == "/q":
+                pass
+            elif not is_rmdir and (vl in ("/p", "/f", "/a") or vl.startswith("/a:")):
+                pass
+            else:
+                has_unknown_flag = True
             continue
         if v.strip():
             targets.append(tok)
 
     if not is_recurse:
-        if not _has_dynamic_arg(args, "cmd"):
+        if (
+            not seg.has_pipe_in
+            and not has_unknown_flag
+            and bool(targets)
+            and not _has_dynamic_arg(targets, "cmd")
+        ):
             seg.verified_delete_safe = True
         return None
 
@@ -381,7 +543,7 @@ def _eval_cmd_delete(
             quoted_single=False,
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
-    if best is None and targets:
+    if best is None and not seg.has_pipe_in and not has_unknown_flag and bool(targets):
         seg.verified_delete_safe = True
     return best
 
@@ -395,6 +557,7 @@ def _eval_posix_rm(
 ) -> tuple[str, str, str] | None:
     args = seg.tokens[1:]
     is_recurse = False
+    has_unknown_flag = False
     targets: list[lexer.Token] = []
     positional_only = False
 
@@ -404,16 +567,32 @@ def _eval_posix_rm(
             positional_only = True
             continue
         if not positional_only and v.startswith("-") and len(v) > 1:
-            if v == "--recursive":
-                is_recurse = True
-            elif not v.startswith("--") and ("r" in v[1:] or "R" in v[1:]):
-                is_recurse = True
+            if v.startswith("--"):
+                vl = v.lower()
+                if vl == "--recursive":
+                    is_recurse = True
+                elif "=" in vl:
+                    if vl.split("=", 1)[0] not in _POSIX_RM_LONG_EQ:
+                        has_unknown_flag = True
+                elif vl not in _POSIX_RM_LONG_BOOL:
+                    has_unknown_flag = True
+            else:
+                flags = v[1:]
+                if "r" in flags or "R" in flags:
+                    is_recurse = True
+                if not all(ch in _POSIX_RM_SHORT_CHARS for ch in flags):
+                    has_unknown_flag = True
             continue
         if v.strip():
             targets.append(tok)
 
     if not is_recurse:
-        if not _has_dynamic_arg(args, "posix"):
+        if (
+            not seg.has_pipe_in
+            and not has_unknown_flag
+            and bool(targets)
+            and not _has_dynamic_arg(targets, "posix")
+        ):
             seg.verified_delete_safe = True
         return None
 
@@ -433,7 +612,7 @@ def _eval_posix_rm(
             quoted_single=(tgt.quote_char == "'"),
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
-    if best is None and targets:
+    if best is None and not seg.has_pipe_in and not has_unknown_flag and bool(targets):
         seg.verified_delete_safe = True
     return best
 
@@ -447,15 +626,23 @@ def _eval_robocopy(
 ) -> tuple[str, str, str] | None:
     args = seg.tokens[1:]
     has_destructive_flag = False
+    has_unknown_flag = False
     positionals: list[lexer.Token] = []
 
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if vl.startswith("/") or vl.startswith("-"):
+        if not tok.quoted and (vl.startswith("/") or vl.startswith("-")):
             sw = vl[1:]
             if sw in ("mir", "purge"):
                 has_destructive_flag = True
+            elif sw in ("xd", "xf"):
+                if len(positionals) < 2:
+                    has_unknown_flag = True
+            elif sw in _ROBOCOPY_KNOWN_SWITCHES or sw.startswith(_ROBOCOPY_KNOWN_PREFIXES):
+                pass
+            else:
+                has_unknown_flag = True
             continue
         if not tok.quoted and v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"):
             continue
@@ -463,7 +650,12 @@ def _eval_robocopy(
             positionals.append(tok)
 
     if not has_destructive_flag and not seg.has_splat:
-        if not _has_dynamic_arg(args, seg.shell):
+        if (
+            not seg.has_pipe_in
+            and not has_unknown_flag
+            and len(positionals) >= 2
+            and not _has_dynamic_arg(args, seg.shell)
+        ):
             seg.verified_delete_safe = True
         return None
 
@@ -488,7 +680,13 @@ def _eval_robocopy(
         quoted_single=(dst.quote_char == "'" and seg.shell == "ps"),
     )
     final = _pick_stricter(best, _assess_to_hit(res.kind))
-    if final is None and not seg.has_splat:
+    if (
+        final is None
+        and not seg.has_splat
+        and not seg.has_pipe_in
+        and not has_unknown_flag
+        and not lexer.is_dynamic_token(positionals[0], seg.shell)
+    ):
         seg.verified_delete_safe = True
     return final
 
@@ -559,7 +757,7 @@ def evaluate(
                 inline_seg_status[sid] = (idel.source_seg, prev_entry[1] and idel_safe)
 
     for src_seg, all_safe in inline_seg_status.values():
-        if all_safe:
+        if all_safe and not src_seg.has_splat and not src_seg.has_pipe_in:
             src_seg.verified_delete_safe = True
 
     return best

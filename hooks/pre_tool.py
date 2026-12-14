@@ -1,20 +1,18 @@
 """Thin PreToolUse hook entrypoint (fail-open: 0 bytes stdout on passthrough/error)."""
 
-from __future__ import annotations
-
 import os
 import sys
 
 _MAX_STDIN_BYTES = 8 * 1024 * 1024
 
 
-def _bootstrap() -> None:
+def _bootstrap():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root and root not in sys.path:
         sys.path.insert(0, root)
 
 
-def _read_stdin_utf8() -> str | None:
+def _read_stdin_utf8():
     buf = getattr(sys.stdin, "buffer", None)
     if buf is not None:
         raw = buf.read(_MAX_STDIN_BYTES + 1)
@@ -27,21 +25,22 @@ def _read_stdin_utf8() -> str | None:
     return text
 
 
-def _run() -> int:
+def _run():
     _bootstrap()
     stdin_text = _read_stdin_utf8()
     if not stdin_text or not stdin_text.strip():
         return 0
-    from agc.common.failopen import write_utf8_line
     from agc.guard.engine import main as guard_main
 
-    out = guard_main(stdin_text, dict(os.environ))
+    out = guard_main(stdin_text, os.environ)
     if isinstance(out, str) and out:
+        from agc.common.failopen import write_utf8_line
+
         write_utf8_line(out)
     return 0
 
 
-def main() -> int:
+def main():
     try:
         return _run()
     except BaseException:

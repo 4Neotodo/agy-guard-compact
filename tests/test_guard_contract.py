@@ -7,7 +7,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 import unittest
 
 from tests._helpers import IsolatedTestCase, REPO_ROOT, run_hook
@@ -184,21 +183,38 @@ class TestGuardContract(IsolatedTestCase):
         self.assertEqual(proc2.stderr, "")
 
     def test_hot_path_import_whitelist(self) -> None:
-        # 1. Minimal-import verification on safe `git status` passthrough path
+        # 1. Minimal-import verification on safe `git status` passthrough path via real hooks/pre_tool.py
+        #    (probe itself imports ONLY os and sys — never json/re/enum/functools/collections).
+        payload_bytes = json.dumps(
+            {
+                "toolName": "run_command",
+                "toolInput": {"CommandLine": "git status"},
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        ).encode("utf-8")
+        mods_out = os.path.join(self.temp_dir, "hot_path_mods.txt")
         probe_git_status = "\n".join(
             [
-                "import json, os, sys",
-                f"sys.path.insert(0, {REPO_ROOT!r})",
-                "from agc.guard import engine",
-                "env = dict(os.environ)",
-                f"ws = {self.workspace_dir!r}",
-                "res = engine.main(json.dumps({'toolName':'run_command','toolInput':{'CommandLine':'git status'},'cwd':ws,'workspacePaths':[ws]}), env)",
-                "assert res is None, repr(res)",
-                "print(json.dumps(sorted(sys.modules.keys())))",
+                "import os, sys",
+                f"_script = {_PRE_TOOL_SCRIPT!r}",
+                f"_out = {mods_out!r}",
+                "sys.argv = [_script]",
+                "with open(_script, 'rb') as _fh:",
+                "    _src = _fh.read()",
+                "_rc = 0",
+                "try:",
+                "    exec(compile(_src, _script, 'exec'), {'__name__': '__main__', '__file__': _script})",
+                "except SystemExit as _exc:",
+                "    _rc = _exc.code if isinstance(_exc.code, int) else 0",
+                "with open(_out, 'w', encoding='utf-8') as _mf:",
+                "    _mf.write('\\n'.join(sorted(sys.modules.keys())))",
+                "raise SystemExit(_rc)",
             ]
         )
         proc_git = subprocess.run(
             [sys.executable, "-I", "-B", "-c", probe_git_status],
+            input=payload_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=self.temp_dir,
@@ -207,11 +223,20 @@ class TestGuardContract(IsolatedTestCase):
             check=False,
         )
         self.assertEqual(proc_git.returncode, 0, proc_git.stderr.decode("utf-8", "replace"))
-        loaded_git = set(json.loads(proc_git.stdout.decode("utf-8")))
+        self.assertEqual(proc_git.stdout, b"")
+        self.assertEqual(proc_git.stderr, b"")
+        with open(mods_out, "r", encoding="utf-8") as fh:
+            loaded_git = {line.strip() for line in fh if line.strip()}
         git_disallowed = (
             *_FORBIDDEN_HOT_MODULES,
+            "json",
+            "re",
+            "enum",
+            "functools",
+            "collections",
             "ctypes",
             "base64",
+            "agc.common.failopen",
             "agc.guard.paths",
             "agc.guard.lexer",
             "agc.guard.extract",
@@ -257,7 +282,8 @@ class TestGuardContract(IsolatedTestCase):
             sub_hits = [m for m in loaded if m.startswith(forbidden + ".")]
             self.assertEqual(sub_hits, [], f"Forbidden submodules imported on hot path: {sub_hits}")
 
-    def test_cold_start_30_samples_p50_p95(self) -> None:
+    def test_cold_start_smoke_passthrough_and_import_whitelist(self) -> None:
+        """Lightweight smoke test for both hook launch paths (G9 benchmark enforces 400ms p95 budget)."""
         payload_bytes = json.dumps(
             {
                 "toolName": "run_command",
@@ -267,81 +293,59 @@ class TestGuardContract(IsolatedTestCase):
             }
         ).encode("utf-8")
 
-        def _measure(
-            args: list[str] | str,
-            *,
-            cwd: str,
-            samples: int = 30,
-        ) -> tuple[float, float, float, float]:
-            times_ms: list[float] = []
-            for _ in range(samples):
-                t0 = time.perf_counter()
-                proc = subprocess.run(
-                    args,
-                    input=payload_bytes,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=cwd,
-                    env=self.test_env,
-                    timeout=10.0,
-                    check=False,
-                )
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
-                self.assertEqual(proc.stdout, b"")
-                self.assertEqual(proc.stderr, b"")
-                times_ms.append(elapsed_ms)
-            times_ms.sort()
-            n = len(times_ms)
-            return (
-                times_ms[0],
-                times_ms[n // 2],
-                times_ms[int(n * 0.95)],
-                times_ms[-1],
-            )
-
-        # Path 1: Direct `python -I -B hooks\pre_tool.py` (30 samples)
-        d_min, d_p50, d_p95, d_max = _measure(
+        # Path 1: Direct `python -I -B hooks\pre_tool.py`
+        proc_direct = subprocess.run(
             [sys.executable, "-I", "-B", _PRE_TOOL_SCRIPT],
+            input=payload_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=self.temp_dir,
-            samples=30,
+            env=self.test_env,
+            timeout=10.0,
+            check=False,
         )
-        d_warn = " [WARN > local target 150ms]" if d_p95 > 150.0 else ""
-        print(
-            f"[cold-start] direct python -I -B (n=30): "
-            f"min={d_min:.1f}ms p50={d_p50:.1f}ms p95={d_p95:.1f}ms max={d_max:.1f}ms"
-            f" (local<=150ms, ci<=400ms){d_warn}",
-            flush=True,
-        )
+        self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr.decode("utf-8", "replace"))
+        self.assertEqual(proc_direct.stdout, b"")
+        self.assertEqual(proc_direct.stderr, b"")
 
-        # Path 2: `cmd /s /c ""python" -I -B hooks\pre_tool.py"` matching hooks.json host execution (30 samples)
+        # Path 2: `cmd /s /c ""python" -I -B hooks\pre_tool.py"` matching hooks.json host execution
         cmd_line = f'cmd /s /c ""{sys.executable}" -I -B hooks\\pre_tool.py"'
-        c_min, c_p50, c_p95, c_max = _measure(
+        proc_cmd = subprocess.run(
             cmd_line,
+            input=payload_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=REPO_ROOT,
-            samples=30,
+            env=self.test_env,
+            timeout=10.0,
+            check=False,
         )
-        c_warn = " [WARN > local target 180ms]" if c_p95 > 180.0 else ""
-        print(
-            f"[cold-start] cmd /s /c (n=30): "
-            f"min={c_min:.1f}ms p50={c_p50:.1f}ms p95={c_p95:.1f}ms max={c_max:.1f}ms"
-            f" (local<=180ms, ci<=400ms){c_warn}",
-            flush=True,
-        )
+        self.assertEqual(proc_cmd.returncode, 0, proc_cmd.stderr.decode("utf-8", "replace"))
+        self.assertEqual(proc_cmd.stdout, b"")
+        self.assertEqual(proc_cmd.stderr, b"")
 
-        # Honest CI budget enforcement on both startup paths (local target <= 150/180ms, CI <= 400ms)
-        self.assertLessEqual(
-            d_p95,
-            400.0,
-            f"Direct python -I -B cold start p95 exceeded CI budget: "
-            f"min={d_min:.1f}ms p50={d_p50:.1f}ms p95={d_p95:.1f}ms max={d_max:.1f}ms",
-        )
-        self.assertLessEqual(
-            c_p95,
-            400.0,
-            f"cmd /s /c cold start p95 exceeded CI budget: "
-            f"min={c_min:.1f}ms p50={c_p50:.1f}ms p95={c_p95:.1f}ms max={c_max:.1f}ms",
-        )
+        # Fast JSON parser equivalence & os.environ non-mutation checks
+        from agc.guard import engine
+
+        complex_payload = {
+            "toolName": "run_command",
+            "toolInput": {
+                "CommandLine": "git status",
+                "nested": [1, -2.5, 1e3, True, False, None, {"k": "v\\n\u4e2d"}],
+            },
+            "cwd": self.workspace_dir,
+            "workspacePaths": [self.workspace_dir],
+        }
+        parsed_fast = engine._fast_parse_json_object(json.dumps(complex_payload))
+        self.assertEqual(parsed_fast, complex_payload)
+        dup_json = '{"a": 1, "a": 2}'
+        self.assertEqual(engine._fast_parse_json_object(dup_json), {"a": 2})
+        for fallback_input in ("", "[]", "null", "{bad", '{"a": 01}', '{"a": 1} trailing'):
+            self.assertIs(engine._fast_parse_json_object(fallback_input), engine._PARSE_FALLBACK)
+
+        env_before = dict(self.test_env)
+        self.assertIsNone(engine.main(payload_bytes.decode("utf-8"), self.test_env))
+        self.assertEqual(self.test_env, env_before)
 
     def test_tripwire_a_trip_fallback_priority_and_zero_false_positives(self) -> None:
         from agc.guard import engine
@@ -396,14 +400,13 @@ class TestGuardContract(IsolatedTestCase):
             self.assertEqual(res["decision"], dec, f"{cmd}: {res!r}")
             self.assertIn(f"{rid} cmd#1:", res["reason"], f"{cmd}: {res!r}")
 
-        # Zero false positives on verified-safe commands & comments
+        # Zero false positives on safe everyday commands, verified safe-root deletes, and standalone pure prints
         for safe_cmd in (
             "git status",
             "git log",
             "git push origin feat",
-            "git push origin -- --force",
-            'git commit -m "fix cat .env and rm -rf handling"',
-            'rg "rm -rf" src\\',
+            'git commit -m "chore: update docs and tests"',
+            'rg "def main" src\\',
             "cat .env.example",
             "gc .env.example",
             r"Remove-Item -Recurse -Force .\dist\*",
@@ -411,15 +414,26 @@ class TestGuardContract(IsolatedTestCase):
             r"ri -r -fo .\build",
             "echo 'text'",
             """echo '[IO.File]::ReadAllText(".env")'""",
-            "grep -F .env README.md",
             'psql -c "SELECT 1"',
-            'psql -c "SELECT \'DROP TABLE users\'"',
             'echo "SELECT 1" | xrun psql',
             "xrun # gc .env",
             r'node mcp-server.mjs --cli check "Remove-Item -Recurse .\dist"',
             r'node mcp-server.mjs --cli check "if exist .\dist rd /s /q .\dist"',
         ):
             self.assertIsNone(_eval(safe_cmd), f"False positive on {safe_cmd!r}")
+
+        # R6 Rule 2: unconditional 4-category danger pairs NEVER suppressed by verified_*_safe
+        for uncond_trip in (
+            "git push origin -- --force",
+            'git commit -m "fix cat .env and rm -rf handling"',
+            'rg "rm -rf" src\\',
+            "grep -F .env README.md",
+            'psql -c "SELECT \'DROP TABLE users\'"',
+        ):
+            res_u = _eval(uncond_trip)
+            self.assertIsNotNone(res_u, f"Expected unconditional A-TRIP for {uncond_trip!r}")
+            self.assertEqual(res_u["decision"], "force_ask", f"{uncond_trip}: {res_u!r}")
+            self.assertIn("A-TRIP cmd#1:", res_u["reason"], f"{uncond_trip}: {res_u!r}")
 
         # R2-D3 & R4F: unverified wrapped/piped SQL mentioning DROP/TRUNCATE hits A-TRIP (never masked)
         for pipe_hit in (

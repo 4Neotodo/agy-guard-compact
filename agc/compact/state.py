@@ -15,8 +15,13 @@ from agc.common import env as agc_env
 STATE_VERSION = 2
 CHANNELS_VERSION = 1
 MAX_COMPACTED_ENTRIES = 200
+MAX_DEDUP_STEP_HISTORY = 32
 REPLACE_MAX_RETRIES = 5
 REPLACE_RETRY_DELAY_SEC = 0.2
+
+_DEDUP_PERSIST_STATUSES = frozenset({"ok", "unresolved", "resolved", "error"})
+_PROTECTED_OVERWRITE_STATUSES = frozenset({"ok", "unresolved", "resolved"})
+_NON_CRITICAL_STATUSES = frozenset({"pending_manual", "skip_cwd"})
 
 
 class StateCorruptError(RuntimeError):
@@ -43,6 +48,7 @@ def default_state() -> dict[str, Any]:
     return {
         "version": STATE_VERSION,
         "compacted": {},
+        "dedup": {},
         "inFlight": None,
         "channelHealth": {
             "acp": {
@@ -136,27 +142,178 @@ def _validate_state_schema(data: Any) -> dict[str, Any]:
     in_flight = data.get("inFlight")
     if in_flight is not None and not isinstance(in_flight, dict):
         raise StateCorruptError("state.json 'inFlight' must be null or an object")
-    channel_health = data.get("channelHealth")
-    if not isinstance(channel_health, dict):
-        raise StateCorruptError("state.json 'channelHealth' must be an object")
 
+    dedup = data.get("dedup")
+    if dedup is None:
+        data["dedup"] = {}
+    elif not isinstance(dedup, dict):
+        raise StateCorruptError("state.json 'dedup' must be an object")
+
+    # Strict channelHealth validation: missing, non-dict, empty, or missing acp/disabled
+    # MUST be treated as state corruption (never auto-populated as disabled=False!).
+    if "channelHealth" not in data:
+        raise StateCorruptError("state.json missing required 'channelHealth'")
+    channel_health = data.get("channelHealth")
+    if not isinstance(channel_health, dict) or not channel_health:
+        raise StateCorruptError("state.json 'channelHealth' must be a non-empty object")
+
+    if "acp" not in channel_health:
+        raise StateCorruptError("state.json 'channelHealth' missing required 'acp' entry")
     acp = channel_health.get("acp")
-    if acp is None:
-        channel_health["acp"] = {"consecutiveErrors": 0, "disabled": False, "reason": ""}
-    elif not isinstance(acp, dict):
+    if not isinstance(acp, dict):
         raise StateCorruptError("state.json 'channelHealth.acp' must be an object")
-    else:
-        if not isinstance(acp.get("consecutiveErrors", 0), int) or isinstance(
-            acp.get("consecutiveErrors", 0), bool
-        ):
-            raise StateCorruptError("state.json 'channelHealth.acp.consecutiveErrors' must be int")
-        if not isinstance(acp.get("disabled", False), bool):
-            raise StateCorruptError("state.json 'channelHealth.acp.disabled' must be bool")
-        acp.setdefault("consecutiveErrors", 0)
-        acp.setdefault("disabled", False)
-        acp.setdefault("reason", "")
+
+    if "disabled" not in acp or not isinstance(acp.get("disabled"), bool):
+        raise StateCorruptError("state.json 'channelHealth.acp.disabled' must be a boolean")
+    if "consecutiveErrors" not in acp:
+        raise StateCorruptError("state.json 'channelHealth.acp.consecutiveErrors' is required")
+    consec = acp.get("consecutiveErrors")
+    if not isinstance(consec, int) or isinstance(consec, bool) or consec < 0:
+        raise StateCorruptError("state.json 'channelHealth.acp.consecutiveErrors' must be a non-negative int")
+    if "reason" in acp and not isinstance(acp.get("reason"), str):
+        raise StateCorruptError("state.json 'channelHealth.acp.reason' must be a string")
+    acp.setdefault("reason", "")
 
     return data
+
+
+def _extract_valid_step(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def _extract_valid_ts(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def update_dedup_entry(
+    state: dict[str, Any],
+    key: str,
+    *,
+    status: str,
+    last_step_index: int | None,
+    attempted_at: float | None,
+) -> None:
+    """Persist dedup and cooldown metadata independently of compacted pruning."""
+    if status not in _DEDUP_PERSIST_STATUSES:
+        return
+    dedup = state.get("dedup")
+    if not isinstance(dedup, dict):
+        dedup = {}
+        state["dedup"] = dedup
+
+    existing = dedup.get(key)
+    entry: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+
+    steps_raw = entry.get("completedSteps")
+    completed_steps: list[int] = []
+    if isinstance(steps_raw, list):
+        for s in steps_raw:
+            sv = _extract_valid_step(s)
+            if sv is not None and sv not in completed_steps:
+                completed_steps.append(sv)
+
+    step_val = _extract_valid_step(last_step_index)
+    ts_val = _extract_valid_ts(attempted_at)
+    prev_ts = _extract_valid_ts(entry.get("attemptedAt"))
+    prev_status = entry.get("status")
+
+    if status in ("ok", "resolved") and step_val is not None:
+        if step_val not in completed_steps:
+            completed_steps.append(step_val)
+            if len(completed_steps) > MAX_DEDUP_STEP_HISTORY:
+                completed_steps = completed_steps[-MAX_DEDUP_STEP_HISTORY:]
+
+    # Preserve stronger terminal states and never regress attemptedAt backwards
+    if status == "unresolved":
+        entry["status"] = "unresolved"
+    elif status == "resolved":
+        entry["status"] = "resolved"
+    elif status == "ok":
+        if prev_status != "unresolved":
+            entry["status"] = "ok"
+    elif status == "error":
+        if prev_status not in ("unresolved", "ok", "resolved"):
+            entry["status"] = "error"
+
+    if step_val is not None:
+        if status in ("ok", "unresolved", "resolved") or entry.get("lastStepIndex") is None:
+            entry["lastStepIndex"] = step_val
+
+    if ts_val is not None:
+        if prev_ts is None or ts_val >= prev_ts:
+            entry["attemptedAt"] = ts_val
+
+    if completed_steps:
+        entry["completedSteps"] = completed_steps
+
+    dedup[key] = entry
+
+
+def sync_dedup_from_compacted(state: dict[str, Any]) -> dict[str, Any]:
+    """Ensure every ok/unresolved/resolved/error entry in compacted is mirrored into state['dedup']."""
+    compacted = state.get("compacted")
+    if not isinstance(compacted, dict):
+        return state
+    for key, rec in compacted.items():
+        if not isinstance(rec, dict):
+            continue
+        st = rec.get("status")
+        if isinstance(st, str) and st in _DEDUP_PERSIST_STATUSES:
+            update_dedup_entry(
+                state,
+                key,
+                status=st,
+                last_step_index=_extract_valid_step(rec.get("lastStepIndex")),
+                attempted_at=_extract_valid_ts(rec.get("attemptedAt")),
+            )
+    return state
+
+
+def set_compacted_record(
+    state: dict[str, Any],
+    key: str,
+    record: dict[str, Any],
+) -> bool:
+    """Safely store a compacted record without allowing pending_manual/skip_cwd to overwrite ok/unresolved/resolved."""
+    compacted = state.setdefault("compacted", {})
+    new_status = str(record.get("status") or "")
+    existing = compacted.get(key)
+    if (
+        new_status in _NON_CRITICAL_STATUSES
+        and isinstance(existing, dict)
+        and existing.get("status") in _PROTECTED_OVERWRITE_STATUSES
+    ):
+        sync_dedup_from_compacted(state)
+        return False
+
+    compacted[key] = record
+    if new_status in _DEDUP_PERSIST_STATUSES:
+        update_dedup_entry(
+            state,
+            key,
+            status=new_status,
+            last_step_index=_extract_valid_step(record.get("lastStepIndex")),
+            attempted_at=_extract_valid_ts(record.get("attemptedAt")),
+        )
+    return True
+
+
+def _prune_tier(rec: Any) -> int:
+    """Return pruning priority tier (lower tier is pruned first)."""
+    if not isinstance(rec, dict):
+        return 0
+    status = rec.get("status")
+    if status in _NON_CRITICAL_STATUSES:
+        return 0
+    if status == "error":
+        return 1
+    if status in ("ok", "resolved"):
+        return 2
+    return 0
 
 
 def load_state(environ: dict[str, str] | None = None) -> dict[str, Any]:
@@ -176,7 +333,8 @@ def prune_state(
     state: dict[str, Any],
     max_entries: int = MAX_COMPACTED_ENTRIES,
 ) -> dict[str, Any]:
-    """Prune compacted records to <= max_entries while preserving inFlight, unresolved, and channelHealth."""
+    """Prune compacted records to <= max_entries while preserving dedup, inFlight, unresolved, and prioritizing ok/resolved."""
+    sync_dedup_from_compacted(state)
     compacted = state.get("compacted")
     if not isinstance(compacted, dict) or len(compacted) <= max_entries:
         return state
@@ -189,7 +347,7 @@ def prune_state(
         if isinstance(inf_cid, str) and inf_cid:
             protected_keys.add(make_compacted_key(str(inf_app), inf_cid))
 
-    prunable: list[tuple[float, str]] = []
+    prunable: list[tuple[int, float, str]] = []
     for key, rec in compacted.items():
         if key in protected_keys:
             continue
@@ -201,14 +359,14 @@ def prune_state(
             raw_ts = rec.get("attemptedAt")
             if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
                 ts = float(raw_ts)
-        prunable.append((ts, key))
+        prunable.append((_prune_tier(rec), ts, key))
 
     to_drop = len(compacted) - max_entries
     if to_drop <= 0 or not prunable:
         return state
 
-    prunable.sort(key=lambda item: (item[0], item[1]))
-    for _, key in prunable[:to_drop]:
+    prunable.sort(key=lambda item: (item[0], item[1], item[2]))
+    for _, _, key in prunable[:to_drop]:
         compacted.pop(key, None)
 
     return state

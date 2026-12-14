@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import textwrap
 import unittest
 
@@ -199,7 +200,7 @@ class TestCompactChannels(IsolatedTestCase):
             "appDir": app_dir,
             "agyVersion": agy_version,
             "lsVersion": ls_version,
-            "host": "TESTHOST",
+            "host": socket.gethostname(),
             "verifiedAt": "2026-12-14T00:00:00Z",
             "verifiedConversation": "m1-cid",
             "expectedDeltaTypes": ["USER_INPUT", "CHECKPOINT"],

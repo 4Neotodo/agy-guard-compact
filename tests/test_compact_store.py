@@ -6,7 +6,9 @@ import contextlib
 from datetime import datetime, timezone
 import json
 import os
+import shutil
 import sqlite3
+import sys
 import unittest
 
 from agc.compact import discover, store, uri
@@ -512,6 +514,98 @@ class TestDiscoverAndStore(IsolatedTestCase):
         # Unreadable annotation (directory with same name triggers PermissionError/IsADirectoryError) -> None
         os.makedirs(os.path.join(ann_dir, "cid-unreadable.pbtxt"), exist_ok=True)
         self.assertIsNone(store.is_archived(store_root, "cid-unreadable", environ=self.test_env))
+
+    def test_strict_delta_continuity_and_pe_version_readonly(self) -> None:
+        tx = os.path.join(self.temp_dir, "strict_delta.jsonl")
+        _write_jsonl(
+            tx,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "start"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 1000},
+            ],
+        )
+        snap = store.read_transcript_baseline_snapshot(tx)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.last_step_index, 1)
+        self.assertEqual(snap.file_size, os.path.getsize(tx))
+        self.assertEqual(len(snap.prefix_sha256), 64)
+
+        # Clean delta passes with prefix continuity verification
+        with open(tx, "ab") as f:
+            f.write((json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "/compact"}) + "\n").encode("utf-8"))
+            f.write((json.dumps({"step_index": 3, "type": "CHECKPOINT", "status": "DONE"}) + "\n").encode("utf-8"))
+        ok_res = store.read_steps_after(
+            tx,
+            snap.last_step_index,
+            snap.file_size,
+            baseline_prefix_sha256=snap.prefix_sha256,
+        )
+        self.assertTrue(ok_res.ok, ok_res)
+        self.assertEqual([s["step_index"] for s in ok_res.steps], [2, 3])
+
+        # Non-monotonic step index after baseline -> rejected
+        tx_nonmono = os.path.join(self.temp_dir, "strict_nonmono.jsonl")
+        _write_jsonl(
+            tx_nonmono,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "start"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE"},
+            ],
+        )
+        snap_nm = store.read_transcript_baseline_snapshot(tx_nonmono)
+        self.assertIsNotNone(snap_nm)
+        with open(tx_nonmono, "ab") as f:
+            f.write((json.dumps({"step_index": 3, "type": "CHECKPOINT", "status": "DONE"}) + "\n").encode("utf-8"))
+        nm_res = store.read_steps_after(
+            tx_nonmono,
+            snap_nm.last_step_index,
+            snap_nm.file_size,
+            baseline_prefix_sha256=snap_nm.prefix_sha256,
+        )
+        self.assertFalse(nm_res.ok)
+        self.assertEqual(nm_res.reason, "non_monotonic_delta_step")
+
+        # Pure read-only PE version query on sys.executable (never spawns a subprocess)
+        py_ver = discover.read_pe_file_version(sys.executable)
+        self.assertIsNotNone(py_ver)
+        self.assertRegex(py_ver, r"^\d+\.\d+\.\d+\.\d+$")
+        self.assertIsNone(discover.read_pe_file_version(os.path.join(self.temp_dir, "nonexistent.exe")))
+
+        # Case-insensitive env lookup in get_desktop_ls_version (LocalAppData / PROGRAMFILES / PROGRAMFILES(X86))
+        fake_la = os.path.join(self.temp_dir, "ci_la")
+        fake_la_exe = os.path.join(fake_la, "Programs", "Antigravity", "Antigravity.exe")
+        os.makedirs(os.path.dirname(fake_la_exe), exist_ok=True)
+        shutil.copy2(sys.executable, fake_la_exe)
+        self.assertEqual(
+            discover.get_desktop_ls_version({"AGC_TEST_MODE": "0", "LocalAppData": fake_la}),
+            py_ver,
+        )
+
+        fake_pf = os.path.join(self.temp_dir, "ci_pf")
+        fake_pf_exe = os.path.join(fake_pf, "Antigravity", "Antigravity.exe")
+        os.makedirs(os.path.dirname(fake_pf_exe), exist_ok=True)
+        shutil.copy2(sys.executable, fake_pf_exe)
+        self.assertEqual(
+            discover.get_desktop_ls_version(
+                {"AGC_TEST_MODE": "0", "LOCALAPPDATA": self.localappdata, "PROGRAMFILES": fake_pf}
+            ),
+            py_ver,
+        )
+
+        fake_pf86 = os.path.join(self.temp_dir, "ci_pf86")
+        fake_pf86_exe = os.path.join(fake_pf86, "Antigravity", "Antigravity.exe")
+        os.makedirs(os.path.dirname(fake_pf86_exe), exist_ok=True)
+        shutil.copy2(sys.executable, fake_pf86_exe)
+        self.assertEqual(
+            discover.get_desktop_ls_version(
+                {
+                    "AGC_TEST_MODE": "0",
+                    "LOCALAPPDATA": self.localappdata,
+                    "PROGRAMFILES(X86)": fake_pf86,
+                }
+            ),
+            py_ver,
+        )
 
 
 if __name__ == "__main__":

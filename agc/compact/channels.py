@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import ntpath
 import os
 import queue
+import re
+import socket
 import subprocess
 import threading
 import time
@@ -14,6 +17,7 @@ from typing import Any, Callable, Iterable
 
 from agc.common import env as agc_env
 from agc.common import log as agc_log
+from agc.common import winpath
 from agc.compact import discover, state as state_mod, store
 
 CREATE_NO_WINDOW = 0x08000000
@@ -29,6 +33,46 @@ FORBIDDEN_DELTA_TYPES = frozenset(
     }
 )
 MAX_CONSECUTIVE_PRE_PROMPT_ERRORS = 3
+
+_SAFE_ACP_METHODS = frozenset({"initialize", "session/load", "session/prompt"})
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,48}$")
+_SAFE_REASON_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?acp_rpc_error:(?:initialize|session/load|session/prompt|unknown):code=(?:-?\d+|unknown)$"),
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?acp_timeout:(?:initialize|session/load|session/prompt|stdin_write|unknown)$"),
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?acp_eof:(?:initialize|session/load|session/prompt|unknown)$"),
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?acp_(?:spawn_failed|stdin_unavailable|stdin_write_failed)$"),
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?(?:in_flight_persist_failed|prompt_sent_persist_failed)$"),
+    re.compile(r"^(?:pre_prompt:|prompt_sent:)?verify_failed:[A-Za-z0-9_.:-]{1,96}$"),
+    re.compile(r"^stale_in_flight(?:_pre_prompt|:(?:pre_prompt|prompt_sent|unknown))$"),
+    re.compile(r"^stale_in_flight_prompt_sent$"),
+    re.compile(r"^(?:consecutive_pre_prompt_errors|channel_disabled|channel_health_corrupt|unresolved|incident)$"),
+    re.compile(r"^unresolved:(?:pre_prompt:|prompt_sent:)?(?:acp_rpc_error:(?:initialize|session/load|session/prompt|unknown):code=(?:-?\d+|unknown)|acp_timeout:(?:initialize|session/load|session/prompt|stdin_write|unknown)|acp_eof:(?:initialize|session/load|session/prompt|unknown)|acp_(?:spawn_failed|stdin_unavailable|stdin_write_failed)|verify_failed:[A-Za-z0-9_.:-]{1,96}|stale_in_flight:(?:pre_prompt|prompt_sent|unknown))$"),
+)
+
+
+def _safe_method_name(method: str) -> str:
+    return method if method in _SAFE_ACP_METHODS else "unknown"
+
+
+def _safe_token_ident(raw: Any) -> str:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if _SAFE_IDENT_RE.match(s):
+            return s
+    return "unknown"
+
+
+def sanitize_error_reason(reason: Any) -> str:
+    """Restrict persisted/displayed ACP error strings strictly to safe category, phase, and numeric code."""
+    if not isinstance(reason, str):
+        return "acp_error"
+    s = reason.strip()
+    if not s:
+        return ""
+    for pat in _SAFE_REASON_PATTERNS:
+        if pat.match(s):
+            return s
+    return "acp_error"
 
 
 class AcpError(RuntimeError):
@@ -140,12 +184,12 @@ def evaluate_delta(
 
         upper = stype.upper()
         if upper == "PLANNER_RESPONSE" or upper in FORBIDDEN_DELTA_TYPES or "TOOL" in upper:
-            return "failed", f"forbidden_step_type:{stype}"
+            return "failed", f"forbidden_step_type:{_safe_token_ident(stype)}"
         if st.get("tool_calls"):
             return "failed", "unexpected_tool_calls"
 
         if stype not in allowed:
-            return "failed", f"unexpected_step_type:{stype}"
+            return "failed", f"unexpected_step_type:{_safe_token_ident(stype)}"
 
         if stype == "USER_INPUT":
             if not store.is_exact_compact_command(st.get("content")):
@@ -157,7 +201,7 @@ def evaluate_delta(
             elif status in ("RUNNING", "PENDING", "IN_PROGRESS"):
                 saw_pending_checkpoint = True
             else:
-                return "failed", f"checkpoint_bad_status:{status}"
+                return "failed", f"checkpoint_bad_status:{_safe_token_ident(status)}"
 
     if saw_done_checkpoint:
         return "candidate_ok", "checkpoint_observed"
@@ -174,6 +218,7 @@ def observe_compaction_delta(
     *,
     verify_timeout_sec: float,
     verify_stable_sec: float,
+    baseline_prefix_sha256: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> VerifyResult:
@@ -181,7 +226,7 @@ def observe_compaction_delta(
 
     Never declares success on the first observation of CHECKPOINT when verify_stable_sec > 0;
     exits promptly once stable_sec elapses without changes, and fails immediately if any
-    non-whitelisted step appears before or after CHECKPOINT.
+    non-whitelisted step or unattributable file change appears before or after CHECKPOINT.
     """
     deadline = monotonic_fn() + max(0.0, verify_timeout_sec)
     stable_window = max(0.0, verify_stable_sec)
@@ -197,6 +242,7 @@ def observe_compaction_delta(
             transcript_path,
             baseline_step_index,
             baseline_file_size,
+            baseline_prefix_sha256=baseline_prefix_sha256,
         )
         if res.truncated or (not res.ok and not res.partial):
             return VerifyResult(ok=False, reason=res.reason, steps=res.steps)
@@ -296,7 +342,7 @@ class AcpClient:
                 creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except OSError as exc:
-            raise AcpTransportError(f"spawn_failed:{exc}") from exc
+            raise AcpTransportError("acp_spawn_failed") from exc
 
         self._stdout_thread = threading.Thread(
             target=self._drain_stdout,
@@ -364,18 +410,71 @@ class AcpClient:
         except (OSError, ValueError):
             pass
 
-    def _send_json(self, obj: dict[str, Any]) -> None:
+    def _abort_on_timeout(self) -> None:
+        """Terminate our subprocess tree and close stdin to unblock a stalled write thread."""
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if getattr(proc, "pid", -1) > 0 and proc.poll() is None:
+                kill_process_tree(proc.pid)
+        except Exception:
+            pass
+        stdin_stream = getattr(proc, "stdin", None)
+        if stdin_stream is not None:
+            try:
+                stdin_stream.close()
+            except Exception:
+                pass
+
+    def _send_json(
+        self,
+        obj: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None:
-            raise AcpTransportError("stdin_unavailable")
-        data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        try:
-            proc.stdin.write(data)
-            proc.stdin.flush()
-        except OSError as exc:
-            raise AcpTransportError(f"stdin_write_failed:{exc}") from exc
+            raise AcpTransportError("acp_stdin_unavailable")
+        if deadline is not None and (deadline - time.monotonic()) <= 0:
+            raise AcpTimeoutError("acp_timeout:stdin_write")
 
-    def _reject_server_request(self, msg: dict[str, Any]) -> None:
+        data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        stdin_stream = proc.stdin
+        write_err: list[BaseException] = []
+        write_done = threading.Event()
+
+        def _do_write() -> None:
+            try:
+                stdin_stream.write(data)
+                stdin_stream.flush()
+            except BaseException as exc:  # noqa: BLE001
+                write_err.append(exc)
+            finally:
+                write_done.set()
+
+        writer = threading.Thread(target=_do_write, name="agc-acp-stdin", daemon=True)
+        writer.start()
+
+        if deadline is None:
+            writer.join()
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            writer.join(timeout=remaining)
+            if not write_done.is_set():
+                self._abort_on_timeout()
+                writer.join(timeout=0.5)
+                raise AcpTimeoutError("acp_timeout:stdin_write")
+
+        if write_err:
+            raise AcpTransportError("acp_stdin_write_failed") from write_err[0]
+
+    def _reject_server_request(
+        self,
+        msg: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> None:
         method = str(msg.get("method", ""))
         self.rejected_server_requests.append(method)
         reply = {
@@ -383,11 +482,11 @@ class AcpClient:
             "id": msg["id"],
             "error": {
                 "code": -32000,
-                "message": f"Server request '{method}' rejected by agy-guard-compact",
+                "message": "Server request rejected by agy-guard-compact",
             },
         }
         try:
-            self._send_json(reply)
+            self._send_json(reply, deadline=deadline)
         except AcpTransportError:
             pass
 
@@ -397,36 +496,49 @@ class AcpClient:
         params: dict[str, Any],
         deadline: float,
     ) -> Any:
+        safe_method = _safe_method_name(method)
+        if (deadline - time.monotonic()) <= 0:
+            raise AcpTimeoutError(f"acp_timeout:{safe_method}")
+
         self._next_id += 1
         req_id = self._next_id
-        self._send_json(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params,
-            }
-        )
+        try:
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params,
+                },
+                deadline=deadline,
+            )
+        except AcpTimeoutError as exc:
+            raise AcpTimeoutError(f"acp_timeout:{safe_method}") from exc
+
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AcpTimeoutError(f"timeout_waiting_for:{method}")
+                raise AcpTimeoutError(f"acp_timeout:{safe_method}")
             try:
                 kind, payload = self._events.get(timeout=min(remaining, 0.25))
             except queue.Empty:
                 continue
 
             if kind == "eof":
-                raise AcpTransportError(f"eof_waiting_for:{method}")
+                raise AcpTransportError(f"acp_eof:{safe_method}")
             if kind == "server_request":
-                self._reject_server_request(payload)
+                self._reject_server_request(payload, deadline=deadline)
                 continue
             if kind == "response" and payload.get("id") == req_id:
                 if "error" in payload and payload["error"] is not None:
                     err = payload["error"]
                     code = err.get("code") if isinstance(err, dict) else None
-                    message = err.get("message") if isinstance(err, dict) else str(err)
-                    raise AcpRpcError(f"rpc_error:{method}:{code}:{message}")
+                    code_str = (
+                        str(code)
+                        if isinstance(code, int) and not isinstance(code, bool)
+                        else "unknown"
+                    )
+                    raise AcpRpcError(f"acp_rpc_error:{safe_method}:code={code_str}")
                 return payload.get("result")
 
     def initialize(self, deadline: float) -> Any:
@@ -554,26 +666,35 @@ def recover_stale_in_flight(
         if acp_health["consecutiveErrors"] >= MAX_CONSECUTIVE_PRE_PROMPT_ERRORS:
             acp_health["disabled"] = True
             acp_health["reason"] = "consecutive_pre_prompt_errors"
-        state["compacted"][key] = {
-            "lastStepIndex": baseline_idx,
-            "attemptedAt": ts,
-            "tokensBefore": int(inf.get("tokensBefore") or 0),
-            "channel": "acp",
-            "status": "error",
-            "detail": "stale_in_flight_pre_prompt",
-        }
+        state_mod.set_compacted_record(
+            state,
+            key,
+            {
+                "lastStepIndex": baseline_idx,
+                "attemptedAt": ts,
+                "tokensBefore": int(inf.get("tokensBefore") or 0),
+                "channel": "acp",
+                "status": "error",
+                "detail": "stale_in_flight_pre_prompt",
+            },
+        )
         logger.warning("Recovered stale pre_prompt inFlight for %s", key)
     else:
+        safe_phase = phase if phase in ("pre_prompt", "prompt_sent") else "unknown"
         acp_health["disabled"] = True
-        acp_health["reason"] = f"stale_in_flight_prompt_sent:{key}"
-        state["compacted"][key] = {
-            "lastStepIndex": baseline_idx,
-            "attemptedAt": ts,
-            "tokensBefore": int(inf.get("tokensBefore") or 0),
-            "channel": "acp",
-            "status": "unresolved",
-            "detail": f"stale_in_flight:{phase}",
-        }
+        acp_health["reason"] = f"unresolved:stale_in_flight:{safe_phase}"
+        state_mod.set_compacted_record(
+            state,
+            key,
+            {
+                "lastStepIndex": baseline_idx,
+                "attemptedAt": ts,
+                "tokensBefore": int(inf.get("tokensBefore") or 0),
+                "channel": "acp",
+                "status": "unresolved",
+                "detail": f"stale_in_flight:{safe_phase}",
+            },
+        )
         logger.error(
             "Recovered stale prompt_sent inFlight for %s -> unresolved; channel disabled",
             key,
@@ -581,6 +702,22 @@ def recover_stale_in_flight(
 
     state_mod.save_state(state, environ)
     return True
+
+
+def _validate_expected_delta_types_field(raw: Any) -> bool:
+    if not isinstance(raw, list) or not raw:
+        return False
+    has_checkpoint = False
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return False
+        norm = item.strip()
+        upper = norm.upper()
+        if upper in FORBIDDEN_DELTA_TYPES or "TOOL" in upper:
+            return False
+        if norm == "CHECKPOINT":
+            has_checkpoint = True
+    return has_checkpoint
 
 
 def resolve_channel_eligibility(
@@ -596,9 +733,13 @@ def resolve_channel_eligibility(
     if store_channel != "acp" or app_dir not in discover.STANDARD_APP_DIRS:
         return "none", "unsupported_store", None
 
-    acp_health = state.get("channelHealth", {}).get("acp", {})
-    if acp_health.get("disabled") is True:
-        return "disabled", str(acp_health.get("reason") or "channel_disabled"), None
+    ch_health = state.get("channelHealth")
+    acp_health = ch_health.get("acp") if isinstance(ch_health, dict) else None
+    if not isinstance(acp_health, dict) or not isinstance(acp_health.get("disabled"), bool):
+        return "disabled", "channel_health_corrupt", None
+    if acp_health["disabled"] is True:
+        safe_reason = sanitize_error_reason(acp_health.get("reason") or "channel_disabled")
+        return "disabled", safe_reason or "channel_disabled", None
 
     ch_map = channels_data.get("channels", {})
     entry = ch_map.get(app_dir) if isinstance(ch_map, dict) else None
@@ -608,8 +749,48 @@ def resolve_channel_eligibility(
         return "pending_manual", "channel_not_enabled", None
     if entry.get("channel") != "acp":
         return "pending_manual", "invalid_channel_type", None
-    if not entry.get("verifiedAt") or not entry.get("verifiedConversation"):
+
+    entry_app_dir = entry.get("appDir")
+    if not isinstance(entry_app_dir, str) or entry_app_dir.strip() != app_dir:
+        return "pending_manual", "app_dir_mismatch", None
+
+    entry_host = entry.get("host")
+    cur_host = (socket.gethostname() or "").strip()
+    if (
+        not isinstance(entry_host, str)
+        or not entry_host.strip()
+        or not cur_host
+        or entry_host.strip().lower() != cur_host.lower()
+    ):
+        return "pending_manual", "host_mismatch", None
+
+    verified_at = entry.get("verifiedAt")
+    if (
+        not isinstance(verified_at, str)
+        or not verified_at.strip()
+        or store.parse_timestamp(verified_at) is None
+    ):
+        return "pending_manual", "invalid_verified_at", None
+
+    verified_cid = entry.get("verifiedConversation")
+    if not isinstance(verified_cid, str) or not verified_cid.strip():
         return "pending_manual", "missing_verification_evidence", None
+
+    if not _validate_expected_delta_types_field(entry.get("expectedDeltaTypes")):
+        return "pending_manual", "invalid_expected_delta_types", None
+
+    if "baselineStepIndex" in entry and entry["baselineStepIndex"] is not None:
+        base_step = entry["baselineStepIndex"]
+        if not isinstance(base_step, int) or isinstance(base_step, bool) or base_step < 0:
+            return "pending_manual", "invalid_baseline_step_index", None
+
+    if "storeRoot" in entry and entry["storeRoot"] is not None:
+        entry_store_root = entry["storeRoot"]
+        expected_store_root = ntpath.join(agc_env.gemini_dir(environ), app_dir)
+        if not isinstance(entry_store_root, str) or not entry_store_root.strip():
+            return "pending_manual", "store_root_mismatch", None
+        if not winpath.is_same_path(entry_store_root, expected_store_root):
+            return "pending_manual", "store_root_mismatch", None
 
     expected_agy_ver = entry.get("agyVersion")
     if not isinstance(expected_agy_ver, str) or not expected_agy_ver.strip():
@@ -644,6 +825,41 @@ def resolve_channel_eligibility(
     return "acp", "ok", entry
 
 
+def _check_record_dedup_or_cooldown(
+    rec: Any,
+    last_step_index: int,
+    *,
+    now: float,
+    cooldown_sec: float,
+) -> tuple[bool, str]:
+    if not isinstance(rec, dict):
+        return False, ""
+
+    status = rec.get("status")
+    rec_step = rec.get("lastStepIndex")
+    completed_steps = rec.get("completedSteps")
+
+    if status == "unresolved":
+        return True, "unresolved_blocked"
+
+    if status in ("ok", "resolved"):
+        if rec_step == last_step_index:
+            return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
+        if isinstance(completed_steps, list) and last_step_index in completed_steps:
+            return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
+    elif isinstance(completed_steps, list) and last_step_index in completed_steps:
+        return True, "already_compacted"
+
+    if status in ("pending_manual", "skip_cwd"):
+        return False, ""
+
+    attempted = rec.get("attemptedAt")
+    if isinstance(attempted, (int, float)) and not isinstance(attempted, bool):
+        if (now - float(attempted)) < cooldown_sec:
+            return True, "cooldown"
+    return False, ""
+
+
 def is_dedup_or_cooldown_blocked(
     state: dict[str, Any],
     app_dir: str,
@@ -653,26 +869,20 @@ def is_dedup_or_cooldown_blocked(
     now: float,
     cooldown_sec: float,
 ) -> tuple[bool, str]:
-    """Check permanent dedup (ok/unresolved for same step) and per-conversation cooldown."""
+    """Check permanent dedup (ok/unresolved/resolved) and cooldown across both compacted and dedup tables."""
     key = state_mod.make_compacted_key(app_dir, cid)
-    rec = state.get("compacted", {}).get(key)
-    if not isinstance(rec, dict):
-        return False, ""
-
-    status = rec.get("status")
-    rec_step = rec.get("lastStepIndex")
-    if status == "unresolved":
-        return True, "unresolved_blocked"
-    if status == "ok" and rec_step == last_step_index:
-        return True, "already_compacted"
-
-    if status in ("pending_manual", "skip_cwd", "resolved"):
-        return False, ""
-
-    attempted = rec.get("attemptedAt")
-    if isinstance(attempted, (int, float)) and not isinstance(attempted, bool):
-        if (now - float(attempted)) < cooldown_sec:
-            return True, "cooldown"
+    for table_name in ("compacted", "dedup"):
+        table = state.get(table_name)
+        if not isinstance(table, dict):
+            continue
+        blocked, reason = _check_record_dedup_or_cooldown(
+            table.get(key),
+            last_step_index,
+            now=now,
+            cooldown_sec=cooldown_sec,
+        )
+        if blocked:
+            return True, reason
     return False, ""
 
 
@@ -685,27 +895,36 @@ def _record_pre_prompt_failure(
     now: float,
     environ: dict[str, str] | None,
 ) -> TransactionResult:
+    safe_reason = sanitize_error_reason(reason)
+    if not safe_reason:
+        safe_reason = "acp_error"
+    detail = safe_reason if safe_reason.startswith("pre_prompt:") else f"pre_prompt:{safe_reason}"
+
     state["inFlight"] = None
     acp_health = state["channelHealth"]["acp"]
     acp_health["consecutiveErrors"] = int(acp_health.get("consecutiveErrors", 0)) + 1
     if acp_health["consecutiveErrors"] >= MAX_CONSECUTIVE_PRE_PROMPT_ERRORS:
         acp_health["disabled"] = True
         acp_health["reason"] = "consecutive_pre_prompt_errors"
-    state["compacted"][key] = {
-        "lastStepIndex": baseline_step_index,
-        "attemptedAt": now,
-        "tokensBefore": tokens,
-        "channel": "acp",
-        "status": "error",
-        "detail": f"pre_prompt:{reason}",
-    }
+    state_mod.set_compacted_record(
+        state,
+        key,
+        {
+            "lastStepIndex": baseline_step_index,
+            "attemptedAt": now,
+            "tokensBefore": tokens,
+            "channel": "acp",
+            "status": "error",
+            "detail": detail,
+        },
+    )
     try:
         state_mod.save_state(state, environ)
-    except OSError as exc:
+    except OSError:
         agc_log.get_logger("compact.channels", environ).error(
-            "Failed to persist pre_prompt failure state for %s: %s", key, exc
+            "Failed to persist pre_prompt failure state for %s (%s)", key, detail
         )
-    return TransactionResult(status="error", reason=f"pre_prompt:{reason}")
+    return TransactionResult(status="error", reason=detail)
 
 
 def _record_prompt_sent_failure(
@@ -718,27 +937,36 @@ def _record_prompt_sent_failure(
     environ: dict[str, str] | None,
     rejected: list[str] | None = None,
 ) -> TransactionResult:
+    safe_reason = sanitize_error_reason(reason)
+    if not safe_reason:
+        safe_reason = "acp_error"
+    detail = safe_reason if safe_reason.startswith("prompt_sent:") else f"prompt_sent:{safe_reason}"
+
     state["inFlight"] = None
     acp_health = state["channelHealth"]["acp"]
     acp_health["disabled"] = True
-    acp_health["reason"] = f"unresolved:{key}:{reason}"
-    state["compacted"][key] = {
-        "lastStepIndex": baseline_step_index,
-        "attemptedAt": now,
-        "tokensBefore": tokens,
-        "channel": "acp",
-        "status": "unresolved",
-        "detail": reason,
-    }
+    acp_health["reason"] = sanitize_error_reason(f"unresolved:{detail}")
+    state_mod.set_compacted_record(
+        state,
+        key,
+        {
+            "lastStepIndex": baseline_step_index,
+            "attemptedAt": now,
+            "tokensBefore": tokens,
+            "channel": "acp",
+            "status": "unresolved",
+            "detail": detail,
+        },
+    )
     try:
         state_mod.save_state(state, environ)
-    except OSError as exc:
+    except OSError:
         agc_log.get_logger("compact.channels", environ).error(
-            "Failed to persist unresolved state for %s: %s", key, exc
+            "Failed to persist unresolved state for %s (%s)", key, detail
         )
     return TransactionResult(
         status="unresolved",
-        reason=reason,
+        reason=detail,
         rejected_server_requests=list(rejected or []),
     )
 
@@ -759,6 +987,8 @@ def execute_compaction_transaction(
     now: float | None = None,
     version_cache: dict[str, str | None] | None = None,
     save_state_fn: Callable[..., None] | None = None,
+    baseline_prefix_sha256: str | None = None,
+    pre_prompt_recheck: Callable[[], tuple[bool, str]] | None = None,
 ) -> TransactionResult:
     """Execute the v2.1 at-most-once compaction transaction (caller must hold global FileLock)."""
     env = os.environ if environ is None else environ
@@ -789,18 +1019,22 @@ def execute_compaction_transaction(
     )
 
     if eff_status == "pending_manual":
-        state["compacted"][key] = {
-            "lastStepIndex": baseline_step_index,
-            "attemptedAt": ts,
-            "tokensBefore": tokens,
-            "channel": "acp",
-            "status": "pending_manual",
-            "detail": eff_reason,
-        }
+        state_mod.set_compacted_record(
+            state,
+            key,
+            {
+                "lastStepIndex": baseline_step_index,
+                "attemptedAt": ts,
+                "tokensBefore": tokens,
+                "channel": "acp",
+                "status": "pending_manual",
+                "detail": eff_reason,
+            },
+        )
         try:
             persist(state, env)
-        except OSError as exc:
-            logger.warning("Failed to record pending_manual for %s: %s", key, exc)
+        except OSError:
+            logger.warning("Failed to record pending_manual for %s", key)
         logger.info("Candidate %s reached threshold but channel is pending_manual (%s)", key, eff_reason)
         return TransactionResult(status="pending_manual", reason=eff_reason)
 
@@ -812,6 +1046,17 @@ def execute_compaction_transaction(
     if not agy_bin:
         return TransactionResult(status="unavailable", reason="agy_bin_missing")
 
+    # Capture or verify baseline prefix SHA-256 before starting ACP
+    cur_prefix_sha = store.compute_file_prefix_sha256(transcript_path, max(0, int(baseline_file_size)))
+    if cur_prefix_sha is None:
+        return TransactionResult(status="skipped", reason="baseline_unavailable")
+    if baseline_prefix_sha256 is not None:
+        if cur_prefix_sha != str(baseline_prefix_sha256).strip().lower():
+            return TransactionResult(status="skipped", reason="baseline_prefix_changed")
+        resolved_prefix_sha = str(baseline_prefix_sha256).strip().lower()
+    else:
+        resolved_prefix_sha = cur_prefix_sha
+
     # Phase 1: Atomically persist inFlight(phase="pre_prompt"); abort if persistence fails
     state["inFlight"] = {
         "cid": cid,
@@ -819,16 +1064,17 @@ def execute_compaction_transaction(
         "channel": "acp",
         "baselineLastStepIndex": baseline_step_index,
         "baselineFileSize": baseline_file_size,
+        "baselinePrefixSha256": resolved_prefix_sha,
         "tokensBefore": tokens,
         "phase": "pre_prompt",
         "startedAt": ts,
     }
     try:
         persist(state, env)
-    except OSError as exc:
+    except OSError:
         state["inFlight"] = None
-        logger.error("Failed to persist pre_prompt inFlight for %s; refusing to send: %s", key, exc)
-        return TransactionResult(status="error", reason=f"in_flight_persist_failed:{exc}")
+        logger.error("Failed to persist pre_prompt inFlight for %s; refusing to send", key)
+        return TransactionResult(status="error", reason="pre_prompt:in_flight_persist_failed")
 
     compact_timeout = float_env("AGC_COMPACT_TIMEOUT_SEC", agc_env.DEFAULT_COMPACT_TIMEOUT_SEC, env)
     verify_timeout = float_env("AGC_VERIFY_TIMEOUT_SEC", agc_env.DEFAULT_VERIFY_TIMEOUT_SEC, env)
@@ -857,11 +1103,48 @@ def execute_compaction_transaction(
                 state, key, baseline_step_index, tokens, str(exc), ts, env
             )
 
+        # Step 3a.5: Mandatory post-session/load, pre-prompt recheck (still inside global lock & pre_prompt!)
+        pre_delta = store.read_steps_after(
+            transcript_path,
+            baseline_step_index,
+            baseline_file_size,
+            baseline_prefix_sha256=resolved_prefix_sha,
+        )
+        if not pre_delta.ok or pre_delta.steps or pre_delta.file_size != baseline_file_size:
+            state["inFlight"] = None
+            try:
+                persist(state, env)
+            except OSError:
+                pass
+            logger.info("Aborted %s before prompt_sent: transcript changed during session/load", key)
+            return TransactionResult(status="skipped", reason="pre_prompt_recheck_transcript_changed")
+
+        if pre_prompt_recheck is not None:
+            try:
+                recheck_ok, recheck_reason = pre_prompt_recheck()
+            except Exception:
+                recheck_ok, recheck_reason = False, "recheck_exception"
+            if not recheck_ok:
+                state["inFlight"] = None
+                try:
+                    persist(state, env)
+                except OSError:
+                    pass
+                logger.info("Aborted %s before prompt_sent: recheck failed (%s)", key, recheck_reason)
+                return TransactionResult(status="skipped", reason=f"pre_prompt_recheck:{recheck_reason}")
+
+        # Check remaining deadline BEFORE transitioning to prompt_sent!
+        if (deadline - time.monotonic()) <= 0:
+            force_kill = True
+            return _record_pre_prompt_failure(
+                state, key, baseline_step_index, tokens, "acp_timeout:session/prompt", ts, env
+            )
+
         # Step 3b: Atomically update inFlight.phase = "prompt_sent" BEFORE writing prompt to stdin
         state["inFlight"]["phase"] = "prompt_sent"
         try:
             persist(state, env)
-        except OSError as exc:
+        except OSError:
             # Did NOT send prompt -> treat as pre_prompt failure (§3.5 #3 & #6)
             force_kill = True
             return _record_pre_prompt_failure(
@@ -869,7 +1152,7 @@ def execute_compaction_transaction(
                 key,
                 baseline_step_index,
                 tokens,
-                f"prompt_sent_persist_failed:{exc}",
+                "prompt_sent_persist_failed",
                 ts,
                 env,
             )
@@ -912,6 +1195,7 @@ def execute_compaction_transaction(
         expected_delta,
         verify_timeout_sec=verify_timeout,
         verify_stable_sec=verify_stable,
+        baseline_prefix_sha256=resolved_prefix_sha,
     )
     if not verify.ok:
         return _record_prompt_sent_failure(
@@ -929,18 +1213,22 @@ def execute_compaction_transaction(
     state["inFlight"] = None
     acp_health = state["channelHealth"]["acp"]
     acp_health["consecutiveErrors"] = 0
-    state["compacted"][key] = {
-        "lastStepIndex": baseline_step_index,
-        "attemptedAt": ts,
-        "tokensBefore": tokens,
-        "channel": "acp",
-        "status": "ok",
-        "detail": "checkpoint_verified",
-    }
+    state_mod.set_compacted_record(
+        state,
+        key,
+        {
+            "lastStepIndex": baseline_step_index,
+            "attemptedAt": ts,
+            "tokensBefore": tokens,
+            "channel": "acp",
+            "status": "ok",
+            "detail": "checkpoint_verified",
+        },
+    )
     try:
         persist(state, env)
-    except OSError as exc:
-        logger.error("Compaction succeeded for %s but failed to save state: %s", key, exc)
+    except OSError:
+        logger.error("Compaction succeeded for %s but failed to save state", key)
     logger.info("Compaction verified for %s (baseline_step=%d, tokens=%d)", key, baseline_step_index, tokens)
     return TransactionResult(
         status="ok",

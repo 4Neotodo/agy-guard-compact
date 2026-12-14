@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import ctypes
 from dataclasses import dataclass
-import json
 import ntpath
 import os
 import subprocess
@@ -89,6 +90,18 @@ def classify_transcript_store(
     return None, "", "none"
 
 
+def _env_get_ci(env: Mapping[str, str], name: str) -> str:
+    """Case-insensitive environment variable lookup (handles dict(os.environ) uppercase keys on Windows)."""
+    direct = env.get(name)
+    if direct is not None:
+        return direct
+    target = name.upper()
+    for k, v in env.items():
+        if k.upper() == target:
+            return v
+    return ""
+
+
 def _find_in_path(path_value: str) -> str | None:
     if not path_value:
         return None
@@ -121,14 +134,13 @@ def discover_agy_bin(environ: dict[str, str] | None = None) -> str | None:
             "AGC_TEST_MODE requires AGC_AGY_BIN to be set; refusing to discover host agy binary"
         )
 
-    path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
-    found = _find_in_path(env.get(path_key, ""))
+    found = _find_in_path(_env_get_ci(env, "PATH"))
     if found:
         return agc_env.assert_not_real_root(found, env)
 
-    la = env.get("LOCALAPPDATA")
+    la = _env_get_ci(env, "LOCALAPPDATA")
     if not la:
-        home = env.get("USERPROFILE") or env.get("HOME") or os.path.expanduser("~")
+        home = _env_get_ci(env, "USERPROFILE") or _env_get_ci(env, "HOME") or os.path.expanduser("~")
         la = ntpath.join(home, "AppData", "Local")
     default_bin = winpath.normalize(ntpath.join(ntpath.abspath(la), "agy", "bin", "agy.exe"))
     agc_env.assert_not_real_root(default_bin, env)
@@ -176,35 +188,135 @@ def get_agy_version(
     return None
 
 
-def get_desktop_ls_version(environ: dict[str, str] | None = None) -> str | None:
-    """Return desktop Antigravity LS version via AGC_LS_VERSION or read-only metadata."""
-    env = os.environ if environ is None else environ
-    override = agc_env.str_env("AGC_LS_VERSION", "", env)
-    if override:
-        return override
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", ctypes.c_uint32),
+        ("dwStrucVersion", ctypes.c_uint32),
+        ("dwFileVersionMS", ctypes.c_uint32),
+        ("dwFileVersionLS", ctypes.c_uint32),
+        ("dwProductVersionMS", ctypes.c_uint32),
+        ("dwProductVersionLS", ctypes.c_uint32),
+        ("dwFileFlagsMask", ctypes.c_uint32),
+        ("dwFileFlags", ctypes.c_uint32),
+        ("dwFileOS", ctypes.c_uint32),
+        ("dwFileType", ctypes.c_uint32),
+        ("dwFileSubtype", ctypes.c_uint32),
+        ("dwFileDateMS", ctypes.c_uint32),
+        ("dwFileDateLS", ctypes.c_uint32),
+    ]
 
-    la = env.get("LOCALAPPDATA")
-    if not la:
+
+_VS_FFI_SIGNATURE = 0xFEEF04BD
+
+
+def read_pe_file_version(exe_path: str) -> str | None:
+    """Read PE FileVersion/ProductVersion purely read-only via Windows version.dll (never executes binary)."""
+    if os.name != "nt" or not exe_path or not os.path.isfile(exe_path):
         return None
-    base = winpath.normalize(ntpath.abspath(la))
-    if agc_env.is_test_mode(env):
-        agc_env.assert_not_real_root(base, env)
+    try:
+        version_dll = ctypes.WinDLL("version.dll")
+        get_size = version_dll.GetFileVersionInfoSizeW
+        get_size.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_size.restype = ctypes.c_uint32
 
-    candidates = (
-        ntpath.join(base, "Programs", "Antigravity", "resources", "app", "package.json"),
-        ntpath.join(base, "Programs", "Antigravity", "resources", "app", "product.json"),
-        ntpath.join(base, "Antigravity", "resources", "app", "package.json"),
-    )
-    for path in candidates:
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                ver = data.get("version") or data.get("lsVersion")
-                if isinstance(ver, str) and ver.strip():
-                    return ver.strip()
-        except (OSError, ValueError):
-            continue
+        get_info = version_dll.GetFileVersionInfoW
+        get_info.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        get_info.restype = ctypes.c_int
+
+        query_val = version_dll.VerQueryValueW
+        query_val.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        query_val.restype = ctypes.c_int
+
+        dummy = ctypes.c_uint32(0)
+        size = int(get_size(exe_path, ctypes.byref(dummy)))
+        if size <= 0:
+            return None
+
+        buf = ctypes.create_string_buffer(size)
+        if not get_info(exe_path, 0, size, buf):
+            return None
+
+        lp_buf = ctypes.c_void_p()
+        pu_len = ctypes.c_uint32(0)
+        if not query_val(buf, "\\", ctypes.byref(lp_buf), ctypes.byref(pu_len)):
+            return None
+        if not lp_buf.value or pu_len.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+
+        info = ctypes.cast(lp_buf, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+        if info.dwSignature != _VS_FFI_SIGNATURE:
+            return None
+
+        ms, ls = info.dwFileVersionMS, info.dwFileVersionLS
+        if ms == 0 and ls == 0:
+            ms, ls = info.dwProductVersionMS, info.dwProductVersionLS
+        if ms == 0 and ls == 0:
+            return None
+
+        major = (ms >> 16) & 0xFFFF
+        minor = ms & 0xFFFF
+        build = (ls >> 16) & 0xFFFF
+        rev = ls & 0xFFFF
+        return f"{major}.{minor}.{build}.{rev}"
+    except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+        return None
+
+
+def get_desktop_ls_version(environ: dict[str, str] | None = None) -> str | None:
+    """Return desktop Antigravity version via read-only PE version info.
+
+    AGC_LS_VERSION override is honored ONLY when AGC_TEST_MODE=1. Outside test mode,
+    AGC_LS_VERSION is completely ignored and standard installation paths are inspected
+    read-only via version.dll (never executing language_server.exe).
+    """
+    env = os.environ if environ is None else environ
+    test_mode = agc_env.is_test_mode(env)
+
+    if test_mode:
+        override = agc_env.str_env("AGC_LS_VERSION", "", env)
+        if override:
+            return override
+
+    candidates: list[str] = []
+    la = _env_get_ci(env, "LOCALAPPDATA")
+    if la and la.strip():
+        la_base = winpath.normalize(ntpath.abspath(la.strip()))
+        if test_mode:
+            agc_env.assert_not_real_root(la_base, env)
+        candidates.extend(
+            [
+                ntpath.join(la_base, "Programs", "Antigravity", "Antigravity.exe"),
+                ntpath.join(la_base, "Programs", "Antigravity", "resources", "bin", "language_server.exe"),
+                ntpath.join(la_base, "Antigravity", "Antigravity.exe"),
+                ntpath.join(la_base, "Antigravity", "resources", "bin", "language_server.exe"),
+            ]
+        )
+
+    # In test mode, never probe host ProgramFiles installation directories.
+    if not test_mode:
+        for pf_key in ("ProgramFiles", "ProgramFiles(x86)"):
+            pf_raw = _env_get_ci(env, pf_key)
+            if pf_raw and pf_raw.strip():
+                pf_base = winpath.normalize(ntpath.abspath(pf_raw.strip()))
+                candidates.extend(
+                    [
+                        ntpath.join(pf_base, "Antigravity", "Antigravity.exe"),
+                        ntpath.join(pf_base, "Antigravity", "resources", "bin", "language_server.exe"),
+                    ]
+                )
+
+    for exe_path in candidates:
+        ver = read_pe_file_version(exe_path)
+        if ver:
+            return ver
     return None

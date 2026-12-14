@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import textwrap
@@ -232,7 +233,7 @@ class TestCompactFlow(IsolatedTestCase):
             "appDir": "antigravity-cli",
             "agyVersion": "1.5.30",
             "lsVersion": None,
-            "host": "TEST",
+            "host": socket.gethostname(),
             "verifiedAt": "2026-12-14T00:00:00Z",
             "verifiedConversation": "m1",
             "expectedDeltaTypes": ["USER_INPUT", "CHECKPOINT"],
@@ -578,6 +579,24 @@ class TestCompactFlow(IsolatedTestCase):
         )
         self.assertEqual(rc, 0)
         self.assertTrue(out["entry"]["enabled"])
+        self.assertEqual(out["entry"]["baselineStepIndex"], 2)
+
+        # Step 3b: reusing the already-consumed baseline MUST fail
+        rc_reuse, out_reuse = _call_admin(
+            ["enable-channel", "--app-dir", "antigravity-cli", "--verified-conversation", "cid-m1"],
+            self.test_env,
+        )
+        self.assertNotEqual(rc_reuse, 0)
+        self.assertFalse(out_reuse["ok"])
+
+        # Step 3c: desktop antigravity without detectable PE lsVersion MUST be rejected
+        non_test_env = self.make_env(AGC_TEST_MODE="0", AGC_LS_VERSION="9.9.9")
+        rc_desk, out_desk = _call_admin(
+            ["record-baseline", "--app-dir", "antigravity", "--cid", "cid-desk"],
+            non_test_env,
+        )
+        self.assertNotEqual(rc_desk, 0)
+        self.assertFalse(out_desk["ok"])
 
         # Step 4: status is strictly read-only even on a nonexistent state_dir!
         fresh_state_dir = os.path.join(self.temp_dir, "uncreated_state_dir")

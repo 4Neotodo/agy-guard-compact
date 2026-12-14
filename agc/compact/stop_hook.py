@@ -93,6 +93,7 @@ def _handle_stop(stdin_text: str, environ: dict[str, str]) -> None:
     job_name = f"{_safe_cid_for_filename(cid)}-{ts_ms}.json"
     job_path = ntpath.join(jobs_dir, job_name)
 
+    prefix_sha = store.compute_file_prefix_sha256(transcript_path, analysis.file_size)
     job_payload = {
         "cid": cid,
         "storeRoot": store_root,
@@ -104,6 +105,8 @@ def _handle_stop(stdin_text: str, environ: dict[str, str]) -> None:
         "tokens": analysis.tokens,
         "pluginRoot": plugin_root,
     }
+    if prefix_sha:
+        job_payload["prefixSha256"] = prefix_sha
     state_mod.atomic_write_json(job_path, job_payload, environ=environ)
     spawn.spawn_worker(job_path, plugin_root=plugin_root, environ=environ)
 

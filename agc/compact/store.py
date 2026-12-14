@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import ntpath
 import os
@@ -18,6 +19,8 @@ from agc.compact.discover import StoreInfo
 
 IDLE_STATUS = "CASCADE_RUN_STATUS_IDLE"
 TAIL_WINDOW_SIZES: tuple[int, ...] = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
+MAX_STRICT_DELTA_BYTES = 16 * 1024 * 1024
+_HASH_CHUNK_BYTES = 64 * 1024
 MEANINGFUL_STEP_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT"})
 
 _FRAC_TRUNC_RE = re.compile(r"(\.\d{6})\d+")
@@ -84,6 +87,15 @@ class DeltaReadResult:
     file_size: int = 0
     truncated: bool = False
     partial: bool = False
+
+
+@dataclass(frozen=True)
+class BaselineSnapshot:
+    """Transcript baseline with byte offset and prefix SHA-256 continuity digest."""
+
+    last_step_index: int
+    file_size: int
+    prefix_sha256: str
 
 
 def transcript_path_for(store_root: str, cid: str) -> str:
@@ -492,15 +504,114 @@ def analyze_transcript(transcript_path: str) -> TranscriptAnalysis:
     )
 
 
+def _hash_stream_prefix(f: Any, byte_offset: int) -> str | None:
+    """Compute SHA-256 hex digest of exactly [0, byte_offset) from open binary file f."""
+    if byte_offset < 0:
+        return None
+    f.seek(0)
+    h = hashlib.sha256()
+    remaining = byte_offset
+    while remaining > 0:
+        chunk = f.read(min(_HASH_CHUNK_BYTES, remaining))
+        if not chunk:
+            return None
+        h.update(chunk)
+        remaining -= len(chunk)
+    return h.hexdigest()
+
+
+def compute_file_prefix_sha256(transcript_path: str, byte_offset: int) -> str | None:
+    """Compute SHA-256 hex digest of the first byte_offset bytes of transcript_path."""
+    if not transcript_path or byte_offset < 0 or not os.path.isfile(transcript_path):
+        return None
+    try:
+        with open(transcript_path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size < byte_offset:
+                return None
+            return _hash_stream_prefix(f, byte_offset)
+    except OSError:
+        return None
+
+
+def _parse_strict_delta_lines(
+    raw_lines: list[bytes],
+    *,
+    baseline_step_index: int,
+    file_size: int,
+) -> DeltaReadResult:
+    """Strictly parse every post-baseline JSONL line; never skip corrupt or unindexed lines."""
+    delta: list[dict[str, Any]] = []
+    total = len(raw_lines)
+    for idx_line, raw_line in enumerate(raw_lines):
+        if not raw_line.strip():
+            continue
+        is_last = idx_line == total - 1
+        ends_with_nl = raw_line.endswith(b"\n")
+        try:
+            decoded = raw_line.rstrip(b"\r\n").decode("utf-8")
+            obj = json.loads(decoded)
+        except (UnicodeDecodeError, ValueError):
+            if is_last and not ends_with_nl:
+                return DeltaReadResult(
+                    ok=False,
+                    reason="partial_tail_writing",
+                    file_size=file_size,
+                    partial=True,
+                )
+            return DeltaReadResult(
+                ok=False,
+                reason="corrupt_delta_line",
+                file_size=file_size,
+                partial=False,
+            )
+
+        if not isinstance(obj, dict):
+            if is_last and not ends_with_nl:
+                return DeltaReadResult(
+                    ok=False,
+                    reason="partial_tail_writing",
+                    file_size=file_size,
+                    partial=True,
+                )
+            return DeltaReadResult(
+                ok=False,
+                reason="corrupt_delta_line",
+                file_size=file_size,
+                partial=False,
+            )
+
+        step_idx = _valid_step_index(obj)
+        if step_idx is None:
+            return DeltaReadResult(
+                ok=False,
+                reason="unindexed_delta_step",
+                file_size=file_size,
+                partial=False,
+            )
+        if step_idx <= baseline_step_index:
+            return DeltaReadResult(
+                ok=False,
+                reason="non_monotonic_delta_step",
+                file_size=file_size,
+                partial=False,
+            )
+        delta.append(obj)
+
+    return DeltaReadResult(ok=True, reason="ok", steps=delta, file_size=file_size)
+
+
 def read_steps_after(
     transcript_path: str,
     baseline_step_index: int,
     baseline_file_size: int = 0,
+    baseline_prefix_sha256: str | None = None,
 ) -> DeltaReadResult:
-    """Read all transcript steps with step_index > baseline_step_index, detecting truncation/partial writes."""
+    """Read all transcript steps strictly after a baseline, verifying file continuity and every delta line."""
     if not transcript_path or not os.path.isfile(transcript_path):
         return DeltaReadResult(ok=False, reason="transcript_missing", truncated=True)
 
+    use_strict_offset = baseline_file_size > 0 or baseline_prefix_sha256 is not None
     try:
         with open(transcript_path, "rb") as f:
             file_size = os.fstat(f.fileno()).st_size
@@ -511,10 +622,51 @@ def read_steps_after(
                     file_size=file_size,
                     truncated=True,
                 )
+
+            if use_strict_offset:
+                offset = max(0, int(baseline_file_size))
+                if baseline_prefix_sha256 is not None:
+                    expected_hash = str(baseline_prefix_sha256).strip().lower()
+                    actual_hash = _hash_stream_prefix(f, offset)
+                    if not expected_hash or actual_hash is None or actual_hash != expected_hash:
+                        return DeltaReadResult(
+                            ok=False,
+                            reason="transcript_prefix_mismatch",
+                            file_size=file_size,
+                            truncated=True,
+                        )
+
+                if file_size == offset:
+                    return DeltaReadResult(ok=True, reason="ok", steps=[], file_size=file_size)
+
+                delta_len = file_size - offset
+                if delta_len > MAX_STRICT_DELTA_BYTES:
+                    return DeltaReadResult(
+                        ok=False,
+                        reason="delta_exceeds_limit",
+                        file_size=file_size,
+                        truncated=True,
+                    )
+
+                f.seek(offset)
+                delta_raw = f.read(delta_len)
+                if len(delta_raw) != delta_len:
+                    return DeltaReadResult(
+                        ok=False,
+                        reason="transcript_unreadable",
+                        file_size=file_size,
+                    )
+                raw_lines = delta_raw.splitlines(keepends=True)
+                return _parse_strict_delta_lines(
+                    raw_lines,
+                    baseline_step_index=baseline_step_index,
+                    file_size=file_size,
+                )
+
             if file_size <= 0:
                 return DeltaReadResult(ok=True, reason="empty", steps=[], file_size=0)
 
-            parsed_steps: list[dict[str, Any]] = []
+            window_lines: list[bytes] = []
             covered_baseline = False
 
             for idx_w, chunk_size in enumerate(TAIL_WINDOW_SIZES):
@@ -564,23 +716,46 @@ def read_steps_after(
             file_size=file_size,
         )
 
-    delta: list[dict[str, Any]] = []
-    seen_after_baseline = False
-    for st in parsed_steps:
-        idx = _valid_step_index(st)
-        if idx is None:
-            if seen_after_baseline:
-                return DeltaReadResult(
-                    ok=False,
-                    reason="unindexed_delta_step",
-                    file_size=file_size,
-                )
-            continue
-        if idx > baseline_step_index:
-            seen_after_baseline = True
-            delta.append(st)
+    # Locate the first post-baseline line boundary and parse everything after it strictly.
+    if baseline_step_index < 0:
+        return _parse_strict_delta_lines(
+            window_lines,
+            baseline_step_index=baseline_step_index,
+            file_size=file_size,
+        )
 
-    return DeltaReadResult(ok=True, reason="ok", steps=delta, file_size=file_size)
+    last_baseline_line_pos = -1
+    first_post_baseline_pos = -1
+    for i, raw_line in enumerate(window_lines):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        idx = _valid_step_index(obj)
+        if idx is None:
+            continue
+        if idx <= baseline_step_index:
+            last_baseline_line_pos = i
+        elif first_post_baseline_pos < 0:
+            first_post_baseline_pos = i
+
+    if last_baseline_line_pos >= 0:
+        post_lines = window_lines[last_baseline_line_pos + 1 :]
+    elif first_post_baseline_pos >= 0:
+        post_lines = window_lines[first_post_baseline_pos:]
+    else:
+        post_lines = []
+
+    return _parse_strict_delta_lines(
+        post_lines,
+        baseline_step_index=baseline_step_index,
+        file_size=file_size,
+    )
 
 
 def read_transcript_baseline(transcript_path: str) -> tuple[int, int] | None:
@@ -618,6 +793,22 @@ def read_transcript_baseline(transcript_path: str) -> tuple[int, int] | None:
     except OSError:
         return None
     return None
+
+
+def read_transcript_baseline_snapshot(transcript_path: str) -> BaselineSnapshot | None:
+    """Return BaselineSnapshot(last_step_index, file_size, prefix_sha256) or None."""
+    base = read_transcript_baseline(transcript_path)
+    if base is None:
+        return None
+    last_idx, file_size = base
+    prefix_sha256 = compute_file_prefix_sha256(transcript_path, file_size)
+    if not prefix_sha256:
+        return None
+    return BaselineSnapshot(
+        last_step_index=last_idx,
+        file_size=file_size,
+        prefix_sha256=prefix_sha256,
+    )
 
 
 def is_archived(

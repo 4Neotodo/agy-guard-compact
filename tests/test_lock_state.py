@@ -8,7 +8,7 @@ import sys
 import time
 import unittest
 
-from agc.compact import lock as lock_mod, state as state_mod
+from agc.compact import channels, lock as lock_mod, state as state_mod
 from tests._helpers import IsolatedTestCase, REPO_ROOT
 
 
@@ -178,6 +178,44 @@ class TestLockAndState(IsolatedTestCase):
         self.assertNotIn("antigravity-cli:cid-000", loaded["compacted"])
         self.assertIsNotNone(loaded["inFlight"])
         self.assertTrue(loaded["channelHealth"]["acp"]["disabled"])
+        # Even after cid-000 was pruned from compacted (>200 ok entries), its dedup table entry survives!
+        self.assertIn("antigravity-cli:cid-000", loaded["dedup"])
+        blocked_pruned, reason_pruned = channels.is_dedup_or_cooldown_blocked(
+            loaded, "antigravity-cli", "cid-000", 0, now=999999.0, cooldown_sec=60.0
+        )
+        self.assertTrue(blocked_pruned)
+        self.assertEqual(reason_pruned, "already_compacted")
+
+    def test_set_compacted_record_protects_ok_from_pending_manual_overwrite(self) -> None:
+        st = state_mod.default_state()
+        key = state_mod.make_compacted_key("antigravity-cli", "cid-protected")
+        state_mod.set_compacted_record(
+            st,
+            key,
+            {
+                "lastStepIndex": 4,
+                "attemptedAt": 1000.0,
+                "tokensBefore": 200000,
+                "channel": "acp",
+                "status": "ok",
+                "detail": "checkpoint_verified",
+            },
+        )
+        written = state_mod.set_compacted_record(
+            st,
+            key,
+            {
+                "lastStepIndex": 6,
+                "attemptedAt": 2000.0,
+                "tokensBefore": 250000,
+                "channel": "acp",
+                "status": "pending_manual",
+                "detail": "agy_version_mismatch",
+            },
+        )
+        self.assertFalse(written)
+        self.assertEqual(st["compacted"][key]["status"], "ok")
+        self.assertEqual(st["compacted"][key]["lastStepIndex"], 4)
 
 
 if __name__ == "__main__":

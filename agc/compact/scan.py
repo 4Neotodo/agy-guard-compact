@@ -35,6 +35,7 @@ class PendingJob:
     file_size: int
     stop_ts: float
     tokens: int
+    prefix_sha256: str | None = None
 
 
 def _default_plugin_root() -> str:
@@ -116,6 +117,8 @@ def _scan_and_clean_jobs(
         if not cid or not app_dir or not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx < 0:
             continue
 
+        prefix_raw = data.get("prefixSha256")
+        prefix_sha = prefix_raw.strip().lower() if isinstance(prefix_raw, str) and prefix_raw.strip() else None
         job = PendingJob(
             path=full_path,
             cid=cid,
@@ -124,6 +127,7 @@ def _scan_and_clean_jobs(
             file_size=int(data.get("fileSize") or 0),
             stop_ts=stop_ts,
             tokens=int(data.get("tokens") or 0),
+            prefix_sha256=prefix_sha,
         )
         key = (app_dir, cid, step_idx)
         prev = valid_jobs.get(key)
@@ -143,8 +147,18 @@ def _claim_job(job: PendingJob) -> bool:
         return False
 
 
-def _has_user_continuation(transcript_path: str, baseline_step_index: int, baseline_file_size: int) -> bool:
-    delta = store.read_steps_after(transcript_path, baseline_step_index, baseline_file_size)
+def _has_user_continuation(
+    transcript_path: str,
+    baseline_step_index: int,
+    baseline_file_size: int,
+    baseline_prefix_sha256: str | None = None,
+) -> bool:
+    delta = store.read_steps_after(
+        transcript_path,
+        baseline_step_index,
+        baseline_file_size,
+        baseline_prefix_sha256=baseline_prefix_sha256,
+    )
     if not delta.ok:
         return True
     return any(st.get("type") == "USER_INPUT" for st in delta.steps)
@@ -288,7 +302,10 @@ def run_scan(
             if matched_job is not None and immediate_tokens > 0 and fresh_idle >= FALLBACK_MIN_IDLE_SEC:
                 if (
                     not _has_user_continuation(
-                        tx_path, matched_job.last_step_index, matched_job.file_size
+                        tx_path,
+                        matched_job.last_step_index,
+                        matched_job.file_size,
+                        matched_job.prefix_sha256,
                     )
                     and fresh_analysis.last_step_index == matched_job.last_step_index
                     and fresh_analysis.tokens >= immediate_tokens
@@ -328,14 +345,18 @@ def run_scan(
             if not cwd or not os.path.isdir(cwd):
                 key = state_mod.make_compacted_key(fresh_row.app_dir, fresh_row.conversation_id)
                 if not dry_run:
-                    state["compacted"][key] = {
-                        "lastStepIndex": fresh_analysis.last_step_index,
-                        "attemptedAt": now_send,
-                        "tokensBefore": fresh_analysis.tokens,
-                        "channel": fresh_row.channel,
-                        "status": "skip_cwd",
-                        "detail": "invalid_or_missing_workspace_cwd",
-                    }
+                    state_mod.set_compacted_record(
+                        state,
+                        key,
+                        {
+                            "lastStepIndex": fresh_analysis.last_step_index,
+                            "attemptedAt": now_send,
+                            "tokensBefore": fresh_analysis.tokens,
+                            "channel": fresh_row.channel,
+                            "status": "skip_cwd",
+                            "detail": "invalid_or_missing_workspace_cwd",
+                        },
+                    )
                     try:
                         state_mod.save_state(state, env)
                     except OSError:
@@ -359,6 +380,72 @@ def run_scan(
                 if not _claim_job(matched_job):
                     continue
 
+            baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
+            if not baseline_prefix_sha:
+                continue
+
+            def _make_pre_prompt_recheck(
+                *,
+                _row=fresh_row,
+                _tx_path=tx_path,
+                _base_step=fresh_analysis.last_step_index,
+                _base_size=fresh_analysis.file_size,
+                _base_sha=baseline_prefix_sha,
+                _is_fallback=still_b,
+                _job=matched_job,
+            ):
+                def _recheck() -> tuple[bool, str]:
+                    ok_en, reason_en = enabled.is_compact_enabled(plugin_root=root, environ=env)
+                    if not ok_en:
+                        return False, f"disabled:{reason_en}"
+                    re_row = store.get_conversation_row(
+                        _row.db_path,
+                        _row.app_dir,
+                        _row.store_root,
+                        _row.conversation_id,
+                        channel=_row.channel,
+                        timeout=2.0,
+                        environ=env,
+                    )
+                    if re_row is None or re_row.last_modified_ts is None:
+                        return False, "row_not_idle"
+                    cur_now = now_fn()
+                    cur_idle = cur_now - re_row.last_modified_ts
+                    if cur_idle < MIN_SQLITE_IDLE_SEC:
+                        return False, "sqlite_too_fresh"
+                    if store.is_archived(re_row.store_root, re_row.conversation_id, environ=env) is not False:
+                        return False, "archived"
+                    delta = store.read_steps_after(
+                        _tx_path,
+                        _base_step,
+                        _base_size,
+                        baseline_prefix_sha256=_base_sha,
+                    )
+                    if not delta.ok or delta.steps or delta.file_size != _base_size:
+                        return False, "transcript_changed"
+                    re_analysis = store.analyze_transcript(_tx_path)
+                    if not re_analysis.compactable or re_analysis.last_step_index != _base_step:
+                        return False, "not_compactable"
+                    if _is_fallback and _job is not None:
+                        if (
+                            immediate_tokens <= 0
+                            or cur_idle < FALLBACK_MIN_IDLE_SEC
+                            or re_analysis.tokens < immediate_tokens
+                            or (cur_now - _job.stop_ts) > job_ttl_sec
+                        ):
+                            return False, "fallback_conditions_changed"
+                    else:
+                        if (
+                            idle_tokens <= 0
+                            or re_analysis.tokens < idle_tokens
+                            or cur_idle < idle_min_sec
+                            or (idle_max_sec > 0 and cur_idle > idle_max_sec)
+                        ):
+                            return False, "idle_conditions_changed"
+                    return True, "ok"
+
+                return _recheck
+
             channels.execute_compaction_transaction(
                 state=state,
                 channels_data=channels_data,
@@ -369,10 +456,12 @@ def run_scan(
                 transcript_path=tx_path,
                 baseline_step_index=fresh_analysis.last_step_index,
                 baseline_file_size=fresh_analysis.file_size,
+                baseline_prefix_sha256=baseline_prefix_sha,
                 tokens=fresh_analysis.tokens,
                 environ=env,
                 now=now_send,
                 version_cache=version_cache,
+                pre_prompt_recheck=_make_pre_prompt_recheck(),
             )
 
         return 0

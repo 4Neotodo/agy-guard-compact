@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import unittest
@@ -236,18 +237,84 @@ class TestPowerShellScripts(IsolatedTestCase):
             self.assertEqual(rep["adminStatus"]["agyVersion"], "1.5.30")
             self.assertFalse(os.path.exists(ro_state))
 
-        # Prepare M1 transcript for Set-AgcChannel.ps1
+        # Prepare M1 transcript for Set-AgcChannel.ps1 (one-time baseline flow required by #6)
         store_root = os.path.join(self.gemini_dir, "antigravity-cli")
         tx = store.transcript_path_for(store_root, "cid-ps-m1")
         os.makedirs(os.path.dirname(tx), exist_ok=True)
         with open(tx, "w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}) + "\n")
             f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n")
+
+        ch_path = state_mod.channels_file_path(self.test_env)
+
+        # Without a recorded baseline, -Enable MUST be rejected even if a historical CHECKPOINT exists
+        tx_nobase = store.transcript_path_for(store_root, "cid-ps-nobase")
+        os.makedirs(os.path.dirname(tx_nobase), exist_ok=True)
+        with open(tx_nobase, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}) + "\n")
+            f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n")
+            f.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "/compact"}) + "\n")
+            f.write(json.dumps({"step_index": 3, "type": "CHECKPOINT", "status": "DONE"}) + "\n")
+        r_no_base = self._run_ps(
+            "pwsh",
+            [
+                "-File",
+                set_script,
+                "-Enable",
+                "-AppDir",
+                "antigravity-cli",
+                "-VerifiedConversation",
+                "cid-ps-nobase",
+                "-PythonPath",
+                sys.executable,
+            ],
+        )
+        self.assertNotEqual(r_no_base.returncode, 0, f"Expected failure without baseline: {r_no_base.stdout}")
+        self.assertFalse(os.path.exists(ch_path))
+
+        # -WhatIf on -RecordBaseline MUST NOT write channels.json
+        for sh in _available_shells():
+            r_wi_base = self._run_ps(
+                sh,
+                [
+                    "-File",
+                    set_script,
+                    "-RecordBaseline",
+                    "-AppDir",
+                    "antigravity-cli",
+                    "-Cid",
+                    "cid-ps-m1",
+                    "-PythonPath",
+                    sys.executable,
+                    "-WhatIf",
+                ],
+            )
+            self.assertEqual(r_wi_base.returncode, 0, f"{sh} RecordBaseline -WhatIf failed: {r_wi_base.stderr}")
+            self.assertFalse(os.path.exists(ch_path))
+
+        # Step 1: Record one-time baseline via Set-AgcChannel.ps1 -RecordBaseline
+        r_base = self._run_ps(
+            "pwsh",
+            [
+                "-File",
+                set_script,
+                "-RecordBaseline",
+                "-AppDir",
+                "antigravity-cli",
+                "-Cid",
+                "cid-ps-m1",
+                "-PythonPath",
+                sys.executable,
+            ],
+        )
+        self.assertEqual(r_base.returncode, 0, f"Set-AgcChannel -RecordBaseline failed: {r_base.stderr}\n{r_base.stdout}")
+
+        # Step 2: Simulate clean M1 compaction delta after baseline
+        with open(tx, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "/compact"}) + "\n")
             f.write(json.dumps({"step_index": 3, "type": "CHECKPOINT", "status": "DONE"}) + "\n")
 
-        # -WhatIf MUST NOT write channels.json
-        ch_path = state_mod.channels_file_path(self.test_env)
+        # -WhatIf on -Enable MUST NOT enable channel or consume baseline
         for sh in _available_shells():
             r_wi = self._run_ps(
                 sh,
@@ -265,9 +332,10 @@ class TestPowerShellScripts(IsolatedTestCase):
                 ],
             )
             self.assertEqual(r_wi.returncode, 0, f"{sh} Set-AgcChannel -WhatIf failed: {r_wi.stderr}")
-            self.assertFalse(os.path.exists(ch_path))
+            loaded_wi = state_mod.load_channels(self.test_env)
+            self.assertNotIn("antigravity-cli", loaded_wi["channels"])
 
-        # Real write through agc.compact.admin (isolated state_dir!)
+        # Step 3: Real enable through agc.compact.admin (consumes one-time baseline)
         r_en = self._run_ps(
             "pwsh",
             [
@@ -286,6 +354,29 @@ class TestPowerShellScripts(IsolatedTestCase):
         loaded = state_mod.load_channels(self.test_env)
         self.assertTrue(loaded["channels"]["antigravity-cli"]["enabled"])
         self.assertEqual(loaded["channels"]["antigravity-cli"]["agyVersion"], "1.5.30")
+        self.assertEqual(loaded["channels"]["antigravity-cli"]["host"], socket.gethostname())
+        self.assertEqual(loaded["channels"]["antigravity-cli"]["baselineStepIndex"], 1)
+
+        # Step 4: Reusing the consumed baseline MUST be rejected
+        r_en_again = self._run_ps(
+            "pwsh",
+            [
+                "-File",
+                set_script,
+                "-Enable",
+                "-AppDir",
+                "antigravity-cli",
+                "-VerifiedConversation",
+                "cid-ps-m1",
+                "-PythonPath",
+                sys.executable,
+            ],
+        )
+        self.assertNotEqual(
+            r_en_again.returncode,
+            0,
+            f"Consumed baseline must not be reusable via Set-AgcChannel -Enable: {r_en_again.stdout}",
+        )
 
 
 if __name__ == "__main__":

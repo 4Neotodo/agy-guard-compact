@@ -24,6 +24,7 @@ if _PLUGIN_ROOT and _PLUGIN_ROOT not in sys.path:
 
 from agc.common import env as agc_env  # noqa: E402
 from agc.common import log as agc_log  # noqa: E402
+from agc.common import winpath  # noqa: E402
 from agc.compact import channels, discover, enabled, lock as lock_mod, state as state_mod, store  # noqa: E402
 
 
@@ -47,28 +48,76 @@ def _parse_delta_types(raw: str | None) -> list[str]:
     return allowed
 
 
+def _is_valid_sha256_hex(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip().lower()
+    if len(s) != 64:
+        return False
+    return all(c in "0123456789abcdef" for c in s)
+
+
 def _cmd_record_baseline(args: argparse.Namespace, env: dict[str, str]) -> int:
     app_dir = args.app_dir.strip()
     cid = args.cid.strip()
     if app_dir not in discover.STANDARD_APP_DIRS:
         _emit_json({"ok": False, "error": f"Unsupported appDir: {app_dir}"})
         return 2
+    if not cid:
+        _emit_json({"ok": False, "error": "--cid is required"})
+        return 2
 
-    gdir = agc_env.gemini_dir(env)
-    store_root = ntpath.join(gdir, app_dir)
+    try:
+        agy_bin = discover.discover_agy_bin(env)
+    except RuntimeError as exc:
+        _emit_json({"ok": False, "error": str(exc)})
+        return 2
+    if not agy_bin:
+        _emit_json({"ok": False, "error": "agy executable not found"})
+        return 2
+    agy_ver = discover.get_agy_version(agy_bin, env)
+    if not agy_ver:
+        _emit_json({"ok": False, "error": "Unable to determine agy --version"})
+        return 2
+
+    ls_ver: str | None = None
+    if app_dir == "antigravity":
+        ls_ver = discover.get_desktop_ls_version(env)
+        if not ls_ver:
+            _emit_json(
+                {
+                    "ok": False,
+                    "error": "Desktop antigravity requires detectable PE lsVersion",
+                }
+            )
+            return 2
+
+    host = (socket.gethostname() or "").strip()
+    if not host:
+        _emit_json({"ok": False, "error": "Unable to determine local hostname"})
+        return 2
+
+    gdir = winpath.normalize(agc_env.gemini_dir(env))
+    store_root = winpath.normalize(ntpath.join(gdir, app_dir))
     tx_path = store.transcript_path_for(store_root, cid)
-    baseline = store.read_transcript_baseline(tx_path)
-    if baseline is None:
+    snap = store.read_transcript_baseline_snapshot(tx_path)
+    if snap is None:
         _emit_json({"ok": False, "error": f"Unable to read transcript baseline: {tx_path}"})
         return 2
-    last_idx, file_size = baseline
 
     record = {
         "appDir": app_dir,
         "cid": cid,
-        "baselineLastStepIndex": last_idx,
-        "baselineFileSize": file_size,
+        "storeRoot": store_root,
+        "geminiDir": gdir,
+        "host": host,
+        "agyVersion": agy_ver,
+        "lsVersion": ls_ver,
+        "baselineLastStepIndex": snap.last_step_index,
+        "baselineFileSize": snap.file_size,
+        "baselinePrefixSha256": snap.prefix_sha256,
         "recordedAt": _utc_now_iso(),
+        "consumed": False,
     }
     if args.dry_run:
         _emit_json({"ok": True, "dryRun": True, "baseline": record})
@@ -87,50 +136,96 @@ def _cmd_record_baseline(args: argparse.Namespace, env: dict[str, str]) -> int:
 
 
 def _verify_m1_evidence(
+    *,
     tx_path: str,
+    app_dir: str,
+    cid: str,
+    store_root: str,
+    host: str,
+    agy_ver: str,
+    ls_ver: str | None,
     baseline_rec: dict[str, Any] | None,
     expected_delta_types: list[str],
-) -> tuple[bool, str]:
+) -> tuple[bool, str, int]:
+    """Strictly validate one-time M1 baseline binding, continuity, and post-baseline delta."""
     if not os.path.isfile(tx_path):
-        return False, f"Transcript not found: {tx_path}"
+        return False, f"Transcript not found: {tx_path}", -1
 
-    if isinstance(baseline_rec, dict) and isinstance(
-        baseline_rec.get("baselineLastStepIndex"), int
+    if not isinstance(baseline_rec, dict):
+        return (
+            False,
+            "Missing one-time M1 baseline record; run record-baseline before M1 compaction",
+            -1,
+        )
+
+    if baseline_rec.get("consumed") is True:
+        return (
+            False,
+            "One-time M1 baseline has already been consumed; record a fresh baseline",
+            -1,
+        )
+
+    if baseline_rec.get("appDir") != app_dir or baseline_rec.get("cid") != cid:
+        return False, "Baseline appDir/cid binding mismatch", -1
+
+    rec_host = baseline_rec.get("host")
+    if (
+        not isinstance(rec_host, str)
+        or not rec_host.strip()
+        or not host.strip()
+        or rec_host.strip().lower() != host.strip().lower()
     ):
-        base_idx = baseline_rec["baselineLastStepIndex"]
-        base_size = int(baseline_rec.get("baselineFileSize") or 0)
-        res = store.read_steps_after(tx_path, base_idx, base_size)
-        if not res.ok:
-            return False, f"Unable to read delta after baseline ({res.reason})"
-        verdict, detail = channels.evaluate_delta(res.steps, expected_delta_types)
-        if verdict != "candidate_ok":
-            return False, f"M1 delta verification failed ({detail})"
-        return True, "baseline_delta_verified"
+        return False, "Baseline host mismatch", -1
 
-    # Without pre-recorded baseline: inspect full tail after the last '/compact' USER_INPUT
-    res = store.read_steps_after(tx_path, -1, 0)
-    if not res.ok or not res.steps:
-        return False, f"Unable to read transcript ({res.reason})"
-    last_compact_pos = -1
-    for i, st in enumerate(res.steps):
-        if st.get("type") == "USER_INPUT" and store.is_exact_compact_command(st.get("content")):
-            last_compact_pos = i
-    if last_compact_pos < 0:
-        # Check if there is any trailing CHECKPOINT without subsequent model reply/tool call
-        last_cp_pos = -1
-        for i, st in enumerate(res.steps):
-            if st.get("type") == "CHECKPOINT":
-                last_cp_pos = i
-        if last_cp_pos < 0:
-            return False, "No CHECKPOINT step found in verified conversation"
-        tail_steps = res.steps[last_cp_pos:]
-    else:
-        tail_steps = res.steps[last_compact_pos:]
+    rec_store_root = baseline_rec.get("storeRoot")
+    if (
+        not isinstance(rec_store_root, str)
+        or not rec_store_root.strip()
+        or not winpath.is_same_path(rec_store_root, store_root)
+    ):
+        return False, "Baseline store root mismatch", -1
 
-    verdict, detail = channels.evaluate_delta(tail_steps, expected_delta_types)
+    rec_agy_ver = baseline_rec.get("agyVersion")
+    if not isinstance(rec_agy_ver, str) or not rec_agy_ver.strip() or rec_agy_ver != agy_ver:
+        return False, "Baseline agyVersion mismatch", -1
+
+    if app_dir == "antigravity":
+        rec_ls_ver = baseline_rec.get("lsVersion")
+        if (
+            not isinstance(rec_ls_ver, str)
+            or not rec_ls_ver.strip()
+            or not ls_ver
+            or rec_ls_ver != ls_ver
+        ):
+            return False, "Baseline lsVersion mismatch", -1
+
+    base_idx = baseline_rec.get("baselineLastStepIndex")
+    base_size = baseline_rec.get("baselineFileSize")
+    base_sha = baseline_rec.get("baselinePrefixSha256")
+    if (
+        not isinstance(base_idx, int)
+        or isinstance(base_idx, bool)
+        or base_idx < 0
+        or not isinstance(base_size, int)
+        or isinstance(base_size, bool)
+        or base_size <= 0
+        or not _is_valid_sha256_hex(base_sha)
+    ):
+        return False, "Invalid baseline continuity metadata", -1
+
+    res = store.read_steps_after(
+        tx_path,
+        base_idx,
+        base_size,
+        baseline_prefix_sha256=str(base_sha),
+    )
+    if not res.ok:
+        return False, f"Unable to verify delta after baseline ({res.reason})", -1
+
+    verdict, detail = channels.evaluate_delta(res.steps, expected_delta_types)
     if verdict != "candidate_ok":
-        return False, f"M1 verification failed ({detail})"
-    return True, "tail_checkpoint_verified"
+        return False, f"M1 delta verification failed ({detail})", -1
+    return True, "baseline_delta_verified", base_idx
 
 
 def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
@@ -169,13 +264,18 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             _emit_json(
                 {
                     "ok": False,
-                    "error": "Desktop antigravity requires detectable lsVersion (or AGC_LS_VERSION)",
+                    "error": "Desktop antigravity requires detectable PE lsVersion",
                 }
             )
             return 2
 
-    gdir = agc_env.gemini_dir(env)
-    store_root = ntpath.join(gdir, app_dir)
+    host = (socket.gethostname() or "").strip()
+    if not host:
+        _emit_json({"ok": False, "error": "Unable to determine local hostname"})
+        return 2
+
+    gdir = winpath.normalize(agc_env.gemini_dir(env))
+    store_root = winpath.normalize(ntpath.join(gdir, app_dir))
     tx_path = store.transcript_path_for(store_root, cid)
 
     with lock_mod.FileLock(environ=env) as fl:
@@ -183,20 +283,34 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             _emit_json({"ok": False, "error": "Global lock is busy"})
             return 1
         ch_data = state_mod.load_channels(env)
-        baseline_rec = ch_data.get("baselines", {}).get(state_mod.make_compacted_key(app_dir, cid))
-        ok_m1, m1_reason = _verify_m1_evidence(tx_path, baseline_rec, expected_types)
+        baseline_key = state_mod.make_compacted_key(app_dir, cid)
+        baseline_rec = ch_data.get("baselines", {}).get(baseline_key)
+        ok_m1, m1_reason, base_idx = _verify_m1_evidence(
+            tx_path=tx_path,
+            app_dir=app_dir,
+            cid=cid,
+            store_root=store_root,
+            host=host,
+            agy_ver=agy_ver,
+            ls_ver=ls_ver,
+            baseline_rec=baseline_rec,
+            expected_delta_types=expected_types,
+        )
         if not ok_m1:
             _emit_json({"ok": False, "error": m1_reason})
             return 2
 
+        now_iso = _utc_now_iso()
         entry = {
             "channel": "acp",
             "appDir": app_dir,
+            "storeRoot": store_root,
             "agyVersion": agy_ver,
             "lsVersion": ls_ver,
-            "host": socket.gethostname(),
-            "verifiedAt": _utc_now_iso(),
+            "host": host,
+            "verifiedAt": now_iso,
             "verifiedConversation": cid,
+            "baselineStepIndex": base_idx,
             "expectedDeltaTypes": expected_types,
             "enabled": True,
         }
@@ -204,6 +318,10 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             _emit_json({"ok": True, "dryRun": True, "verification": m1_reason, "entry": entry})
             return 0
 
+        # Immediately consume the one-time baseline so it cannot be reused
+        if isinstance(baseline_rec, dict):
+            baseline_rec["consumed"] = True
+            baseline_rec["consumedAt"] = now_iso
         ch_data["channels"][app_dir] = entry
         state_mod.save_channels(ch_data, env)
 
@@ -290,6 +408,13 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
                         continue
                 rec["status"] = "resolved"
                 rec["resolvedAt"] = _utc_now_iso()
+                state_mod.update_dedup_entry(
+                    state,
+                    key,
+                    status="resolved",
+                    last_step_index=rec.get("lastStepIndex"),
+                    attempted_at=rec.get("attemptedAt"),
+                )
                 resolved_keys.append(key)
 
         remaining_unresolved = sum(
@@ -346,8 +471,8 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
         agy_bin = discover.discover_agy_bin(env)
         if agy_bin:
             agy_ver = discover.get_agy_version(agy_bin, env)
-    except Exception as exc:
-        agy_error = str(exc)
+    except Exception:
+        agy_error = "agy_discovery_error"
 
     ls_ver = discover.get_desktop_ls_version(env)
 
@@ -360,6 +485,11 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
             state_status = "ok"
         except state_mod.StateCorruptError:
             state_status = "corrupt"
+            state_obj["channelHealth"]["acp"] = {
+                "consecutiveErrors": 0,
+                "disabled": True,
+                "reason": "channel_health_corrupt",
+            }
 
     channels_status = "missing"
     channels_obj: dict[str, Any] = state_mod.default_channels()
@@ -420,6 +550,20 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
         if isinstance(rec, dict) and rec.get("status") == "pending_manual"
     )
 
+    sanitized_health: dict[str, Any] = {}
+    raw_health = state_obj.get("channelHealth")
+    if isinstance(raw_health, dict):
+        for ch_name, ch_rec in raw_health.items():
+            if isinstance(ch_rec, dict):
+                sanitized_health[ch_name] = {
+                    "consecutiveErrors": int(ch_rec.get("consecutiveErrors", 0))
+                    if isinstance(ch_rec.get("consecutiveErrors"), int)
+                    and not isinstance(ch_rec.get("consecutiveErrors"), bool)
+                    else 0,
+                    "disabled": bool(ch_rec.get("disabled", True)),
+                    "reason": channels.sanitize_error_reason(ch_rec.get("reason", "")),
+                }
+
     log_path = ntpath.join(sdir, "logs", "agc.log")
     out = {
         "ok": True,
@@ -435,7 +579,7 @@ def _cmd_status(args: argparse.Namespace, env: dict[str, str]) -> int:
         "stateStatus": state_status,
         "channelsStatus": channels_status,
         "inFlight": state_obj.get("inFlight"),
-        "channelHealth": state_obj.get("channelHealth"),
+        "channelHealth": sanitized_health,
         "channels": channels_obj.get("channels", {}),
         "unresolvedCount": unresolved_count,
         "pendingManualRecordedCount": pending_manual_recorded,

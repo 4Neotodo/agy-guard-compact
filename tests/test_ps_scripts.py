@@ -279,15 +279,43 @@ class TestPowerShellScripts(IsolatedTestCase):
         status_script = os.path.join(SCRIPTS_DIR, "Get-AgcStatus.ps1")
         set_script = os.path.join(SCRIPTS_DIR, "Set-AgcChannel.ps1")
 
-        # Get-AgcStatus.ps1 MUST be strictly read-only (does not create nonexistent state_dir)
+        # Get-AgcStatus.ps1 MUST fail-closed under AGC_TEST_MODE=1 without -ImplOverrides GetScheduledTask stub,
+        # and with an explicit GetScheduledTask stub MUST be strictly read-only (does not create nonexistent state_dir).
         ro_state = os.path.join(self.temp_dir, "ps_ro_state")
         ro_env = self.make_env(AGC_STATE_DIR=ro_state)
+        status_with_stub_cmd = (
+            f"$ov = @{{ GetScheduledTask = {{ param($p,$n) $null }} }}; "
+            f"& '{status_script}' -Json -PythonPath '{sys.executable}' -ImplOverrides $ov"
+        )
+        status_bad_stub_cmd = (
+            f"& '{status_script}' -Json -PythonPath '{sys.executable}' "
+            "-ImplOverrides @{ GetScheduledTask = 'not_a_scriptblock' }"
+        )
         for sh in _available_shells():
-            r_st = self._run_ps(
+            # Fail-closed when omitting -ImplOverrides under AGC_TEST_MODE=1
+            r_no_stub = self._run_ps(
                 sh,
                 ["-File", status_script, "-Json", "-PythonPath", sys.executable],
                 env=ro_env,
             )
+            self.assertNotEqual(
+                r_no_stub.returncode,
+                0,
+                f"{sh} Get-AgcStatus without -ImplOverrides must fail-closed under AGC_TEST_MODE=1",
+            )
+            self.assertIn("AGC_TEST_MODE", r_no_stub.stdout + "\n" + r_no_stub.stderr)
+
+            # Fail-closed when GetScheduledTask override is not a scriptblock
+            r_bad_stub = self._run_ps(sh, ["-Command", status_bad_stub_cmd], env=ro_env)
+            self.assertNotEqual(
+                r_bad_stub.returncode,
+                0,
+                f"{sh} Get-AgcStatus with non-scriptblock override must fail-closed under AGC_TEST_MODE=1",
+            )
+            self.assertIn("AGC_TEST_MODE", r_bad_stub.stdout + "\n" + r_bad_stub.stderr)
+
+            # Explicit GetScheduledTask stub succeeds read-only without creating state_dir
+            r_st = self._run_ps(sh, ["-Command", status_with_stub_cmd], env=ro_env)
             self.assertEqual(r_st.returncode, 0, f"{sh} Get-AgcStatus failed: {r_st.stderr}")
             rep = json.loads(r_st.stdout)
             self.assertTrue(rep["readOnly"])

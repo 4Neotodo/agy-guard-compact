@@ -21,6 +21,24 @@ $TaskPath = "\"
 $TaskName = "agy-guard-compact-IdleScan"
 $MarkerPrefix = "agy-guard-compact:v1:"
 
+$callerImpl = @{}
+if ((Test-Path -Path "variable:script:Impl") -and ($null -ne $script:Impl) -and ($script:Impl -is [hashtable])) {
+    foreach ($k in $script:Impl.Keys) {
+        $callerImpl[$k] = $script:Impl[$k]
+    }
+}
+if ($null -ne $ImplOverrides) {
+    foreach ($k in $ImplOverrides.Keys) {
+        $callerImpl[$k] = $ImplOverrides[$k]
+    }
+}
+
+if ([string]$env:AGC_TEST_MODE -eq "1") {
+    if ((-not $callerImpl.ContainsKey("GetScheduledTask")) -or (-not ($callerImpl["GetScheduledTask"] -is [scriptblock]))) {
+        throw "AGC_TEST_MODE=1 fail-closed guard: refusing to query real Windows Task Scheduler without explicit -ImplOverrides scriptblock (missing: GetScheduledTask)."
+    }
+}
+
 function Test-IsWindowsAppsStub {
     param([string]$CandidatePath)
     if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
@@ -65,6 +83,9 @@ $defaultImpl = @{
     }
     GetScheduledTask = {
         param([string]$Path, [string]$Name)
+        if ([string]$env:AGC_TEST_MODE -eq "1") {
+            throw "AGC_TEST_MODE=1 forbids calling real Get-ScheduledTask without -ImplOverrides."
+        }
         try {
             return Get-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction SilentlyContinue
         } catch {
@@ -81,18 +102,12 @@ $defaultImpl = @{
     }
 }
 
-if (-not (Test-Path -Path "variable:script:Impl") -or $null -eq $script:Impl) {
-    $script:Impl = @{}
-}
+$script:Impl = @{}
 foreach ($k in $defaultImpl.Keys) {
-    if (-not $script:Impl.ContainsKey($k)) {
-        $script:Impl[$k] = $defaultImpl[$k]
-    }
+    $script:Impl[$k] = $defaultImpl[$k]
 }
-if ($null -ne $ImplOverrides) {
-    foreach ($k in $ImplOverrides.Keys) {
-        $script:Impl[$k] = $ImplOverrides[$k]
-    }
+foreach ($k in $callerImpl.Keys) {
+    $script:Impl[$k] = $callerImpl[$k]
 }
 
 $resolvedRoot = if ([string]::IsNullOrWhiteSpace($PluginRoot)) {

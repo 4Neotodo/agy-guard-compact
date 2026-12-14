@@ -228,6 +228,74 @@ class TestGuardVcsSql(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
 
+    def test_r3_n5_shared_piped_sql_unwrap_and_n7_call_git_redirs(self) -> None:
+        from agc.guard import rules_vcs_sql, tripwire
+
+        # N5 structural requirement: rules_vcs_sql and tripwire MUST share the exact same extractor
+        self.assertIs(tripwire.extract_piped_sql_payload, rules_vcs_sql.extract_piped_sql_payload)
+        self.assertIs(tripwire.has_dangerous_sql, rules_vcs_sql.has_dangerous_sql)
+
+        for cmd in (
+            "'DROP TABLE t;' | psql",
+            "'DROP TABLE t;' | sqlite3",
+            '"DROP TABLE t;" | psql',
+            "Write-Output 'DROP TABLE t;' | psql",
+            "printf 'DROP TABLE t;' | sqlite3",
+            "'SELECT ''ok''; DROP TABLE t;' | psql",
+            "'DROP TABLE t;' | call psql",
+            "\u2018DROP TABLE t;\u2019 | psql",
+        ):
+            self._assert_hit(cmd, "force_ask", "A-SQL")
+
+        self._assert_hit("'TRUNCATE TABLE t;' | xrun psql", "force_ask", "A-TRIP")
+
+        for safe_sql in (
+            "'SELECT ''DROP TABLE t;''' | psql",
+            "'SELECT 1;' | psql",
+            "'SELECT ''a; DROP TABLE t;''' | psql",
+            "'SELECT ''DROP TABLE t;''' | xrun psql",
+        ):
+            self.assertIsNone(self._run(safe_sql), safe_sql)
+
+        # N7: cmd CALL + adjacent redirections for git destructive / force push
+        for cmd in (
+            'cmd /c "call git reset --hard>out.txt"',
+            "call git reset --hard>out.txt",
+            "CALL call git reset --hard>>out.txt",
+        ):
+            self._assert_hit(cmd, "force_ask", "A-GITD")
+
+        for cmd in (
+            'cmd /c "call git push origin feat --force>out.txt"',
+            "call git push origin feat --force>out.txt",
+            "call call git push origin feat -f>out.txt",
+        ):
+            self._assert_hit(cmd, "force_ask", "A-PUSHF")
+
+        # N4: dynamic git/SQL arguments & R3-ADV-G1/G3 comma-arrays, here-strings, static PS concat
+        self._assert_hit("git reset (echo --hard)", "force_ask", "A-TRIP")
+        self._assert_hit('git reset ("--ha" + "rd")', "force_ask", "A-GITD")
+        self._assert_hit('git push ("--fo" + "rce") origin feat', "force_ask", "A-PUSHF")
+        self._assert_hit('psql -c (echo "DROP TABLE t;")', "force_ask", "A-SQL")
+        self._assert_hit('psql -c ("DROP" + " TABLE t;")', "force_ask", "A-SQL")
+        self._assert_hit('Invoke-Sqlcmd -Query:("DROP" + " TABLE t;")', "force_ask", "A-SQL")
+        self._assert_hit('xrun psql -c ("DROP" + " TABLE t;")', "force_ask", "A-TRIP")
+        self._assert_hit("'SELECT 1;', 'DROP TABLE t;' | psql", "force_ask", "A-SQL")
+        self._assert_hit("'SELECT 1;' , 'DROP TABLE t;' | psql", "force_ask", "A-SQL")
+        self._assert_hit("echo 'SELECT 1;', 'DROP TABLE t;' | psql", "force_ask", "A-SQL")
+        self._assert_hit("'SELECT 1;', 'TRUNCATE TABLE t;' | xrun psql", "force_ask", "A-TRIP")
+        self._assert_hit("@'\nDROP TABLE t;\n'@ | psql", "force_ask", "A-SQL")
+        self._assert_hit('@"\nDROP TABLE t;\n"@ | psql', "force_ask", "A-SQL")
+        self._assert_hit("@'\nTRUNCATE TABLE t;\n'@ | xrun psql", "force_ask", "A-TRIP")
+
+        for safe_adv in (
+            "'SELECT ''DROP TABLE t;''', 'SELECT 1;' | psql",
+            "@'\nSELECT 'DROP TABLE t;';\n'@ | psql",
+            'psql -c ("SELECT " + "\'DROP TABLE t;\'")',
+            'xrun psql -c ("SELECT " + "\'DROP TABLE t;\'")',
+        ):
+            self.assertIsNone(self._run(safe_adv), safe_adv)
+
 
 if __name__ == "__main__":
     unittest.main()

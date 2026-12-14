@@ -98,6 +98,33 @@ def _assess_to_hit(kind: str) -> tuple[str, str, str] | None:
     return _RULE_SPEC.get(kind)
 
 
+def _has_dynamic_arg(args: list[lexer.Token], shell: str) -> bool:
+    """Return True if any argument token contains an unquoted dynamic expression or subexpression."""
+    for tok in args:
+        v = tok.value.strip()
+        if not v:
+            continue
+        if shell == "ps":
+            if tok.quote_char == "'":
+                continue
+            if "$(" in v:
+                return True
+            if not tok.quoted and (
+                v.startswith(("(", "@(", "{"))
+                or (v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"))
+            ):
+                return True
+        elif shell == "posix":
+            if tok.quote_char == "'":
+                continue
+            if "$(" in v or "`" in v:
+                return True
+        elif shell == "cmd":
+            if not tok.quoted and ("(" in v or ")" in v):
+                return True
+    return False
+
+
 def _is_ps_recurse_flag(name: str, has_colon: bool, val: str) -> tuple[bool, bool]:
     """Return (matched, recurse_enabled)."""
     if name in ("r",) or (len(name) >= 2 and "recurse".startswith(name)):
@@ -279,9 +306,12 @@ def _eval_ps_delete(
         targets.extend(items)
         i = next_i
 
-    if is_whatif:
+    if is_whatif and not seg.has_splat:
+        seg.verified_delete_safe = True
         return None
     if not is_recurse and not seg.has_splat:
+        if not _has_dynamic_arg(args, "ps"):
+            seg.verified_delete_safe = True
         return None
 
     best: tuple[str, str, str] | None = None
@@ -305,6 +335,8 @@ def _eval_ps_delete(
             quoted=tgt.quoted,
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
+    if best is None and not seg.has_splat and targets:
+        seg.verified_delete_safe = True
     return best
 
 
@@ -329,6 +361,8 @@ def _eval_cmd_delete(
             targets.append(tok)
 
     if not is_recurse:
+        if not _has_dynamic_arg(args, "cmd"):
+            seg.verified_delete_safe = True
         return None
 
     if not targets:
@@ -347,6 +381,8 @@ def _eval_cmd_delete(
             quoted_single=False,
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
+    if best is None and targets:
+        seg.verified_delete_safe = True
     return best
 
 
@@ -377,6 +413,8 @@ def _eval_posix_rm(
             targets.append(tok)
 
     if not is_recurse:
+        if not _has_dynamic_arg(args, "posix"):
+            seg.verified_delete_safe = True
         return None
 
     if not targets:
@@ -395,6 +433,8 @@ def _eval_posix_rm(
             quoted_single=(tgt.quote_char == "'"),
         )
         best = _pick_stricter(best, _assess_to_hit(res.kind))
+    if best is None and targets:
+        seg.verified_delete_safe = True
     return best
 
 
@@ -423,6 +463,8 @@ def _eval_robocopy(
             positionals.append(tok)
 
     if not has_destructive_flag and not seg.has_splat:
+        if not _has_dynamic_arg(args, seg.shell):
+            seg.verified_delete_safe = True
         return None
 
     best: tuple[str, str, str] | None = None
@@ -445,7 +487,10 @@ def _eval_robocopy(
         shell=seg.shell,
         quoted_single=(dst.quote_char == "'" and seg.shell == "ps"),
     )
-    return _pick_stricter(best, _assess_to_hit(res.kind))
+    final = _pick_stricter(best, _assess_to_hit(res.kind))
+    if final is None and not seg.has_splat:
+        seg.verified_delete_safe = True
+    return final
 
 
 def evaluate(
@@ -481,11 +526,14 @@ def evaluate(
 
         best = _pick_stricter(best, hit)
 
+    inline_seg_status: dict[int, tuple[lexer.CommandSegment, bool]] = {}
     for idel in plan.inline_deletes:
         eff_base, eff_unknown = _resolve_effective_base(
             idel.cwd_override, unit_base, unit_unknown, environ
         )
+        idel_safe = True
         if idel.unresolved or not idel.targets:
+            idel_safe = False
             best = _pick_stricter(best, _assess_to_hit("unresolved"))
         for tgt in idel.targets:
             res = paths.assess_delete_target(
@@ -498,6 +546,20 @@ def evaluate(
                 shell=idel.shell,
                 quoted_single=False,
             )
-            best = _pick_stricter(best, _assess_to_hit(res.kind))
+            hit_t = _assess_to_hit(res.kind)
+            if hit_t is not None:
+                idel_safe = False
+            best = _pick_stricter(best, hit_t)
+        if idel.source_seg is not None:
+            sid = id(idel.source_seg)
+            prev_entry = inline_seg_status.get(sid)
+            if prev_entry is None:
+                inline_seg_status[sid] = (idel.source_seg, idel_safe)
+            else:
+                inline_seg_status[sid] = (idel.source_seg, prev_entry[1] and idel_safe)
+
+    for src_seg, all_safe in inline_seg_status.values():
+        if all_safe:
+            src_seg.verified_delete_safe = True
 
     return best

@@ -12,6 +12,8 @@ from agc.common import winpath
 MAX_NEST_DEPTH = 4
 MAX_CLI_COMMANDS = 64
 MAX_CLI_CMD_BYTES = 32 * 1024
+MAX_FOR_STATIC_ITEMS = MAX_CLI_COMMANDS
+_MAX_CHAINED_CALLS = 8
 
 PS_SINGLE_QUOTES = frozenset({"'", "\u2018", "\u2019", "\u201a", "\u201b"})
 PS_DOUBLE_QUOTES = frozenset({'"', "\u201c", "\u201d", "\u201e", "\u201f"})
@@ -141,6 +143,10 @@ class CommandSegment:
         "prev_raw",
         "expanded_wrapper",
         "verified_inline_delete",
+        "verified_secret_safe",
+        "verified_delete_safe",
+        "verified_git_safe",
+        "verified_sql_safe",
     )
 
     def __init__(
@@ -156,6 +162,10 @@ class CommandSegment:
         prev_raw: str = "",
         expanded_wrapper: bool = False,
         verified_inline_delete: bool = False,
+        verified_secret_safe: bool = False,
+        verified_delete_safe: bool = False,
+        verified_git_safe: bool = False,
+        verified_sql_safe: bool = False,
     ) -> None:
         self.shell = shell
         self.tokens = tokens
@@ -168,10 +178,14 @@ class CommandSegment:
         self.prev_raw = prev_raw
         self.expanded_wrapper = expanded_wrapper
         self.verified_inline_delete = verified_inline_delete
+        self.verified_secret_safe = verified_secret_safe
+        self.verified_delete_safe = verified_delete_safe
+        self.verified_git_safe = verified_git_safe
+        self.verified_sql_safe = verified_sql_safe
 
 
 class InlineDelete:
-    __slots__ = ("targets", "unresolved", "after_cd", "shell", "cwd_override")
+    __slots__ = ("targets", "unresolved", "after_cd", "shell", "cwd_override", "source_seg")
 
     def __init__(
         self,
@@ -180,12 +194,14 @@ class InlineDelete:
         after_cd: bool,
         shell: str,
         cwd_override: str | None = None,
+        source_seg: CommandSegment | None = None,
     ) -> None:
         self.targets = targets
         self.unresolved = unresolved
         self.after_cd = after_cd
         self.shell = shell
         self.cwd_override = cwd_override
+        self.source_seg = source_seg
 
 
 class ExpandedPlan:
@@ -196,6 +212,7 @@ class ExpandedPlan:
         "depth_exceeded_delete",
         "raw_texts",
         "cli_cmd_count",
+        "for_item_count",
     )
 
     def __init__(self) -> None:
@@ -205,6 +222,7 @@ class ExpandedPlan:
         self.depth_exceeded_delete: bool = False
         self.raw_texts: list[tuple[str, str, str | None]] = []
         self.cli_cmd_count: int = 0
+        self.for_item_count: int = 0
 
 
 def normalize_cmd_name(raw_name: str) -> str:
@@ -297,6 +315,47 @@ def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str, she
     return -1
 
 
+def _find_ps_herestring_end(text: str, start: int) -> tuple[int, int, int, bool] | None:
+    """If text[start:] begins a PowerShell here-string (@'\\n...\\n'@ or @"\\n...\\n"@),
+    return (body_start, body_end, after_end, is_single). Otherwise return None.
+    """
+    n = len(text)
+    if start + 2 >= n or text[start] != "@" or text[start + 1] not in PS_QUOTE_CHARS:
+        return None
+    is_single = text[start + 1] in PS_SINGLE_QUOTES
+    qset = PS_SINGLE_QUOTES if is_single else PS_DOUBLE_QUOTES
+    i = start + 2
+    while i < n and is_ps_hspace(text[i]):
+        i += 1
+    if i >= n or text[i] not in _PS_LINE_BREAKS:
+        return None
+    if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
+        body_start = i + 2
+    else:
+        body_start = i + 1
+
+    pos = body_start
+    while pos < n:
+        if pos + 1 < n and text[pos] in qset and text[pos + 1] == "@":
+            body_end = pos
+            if body_end > body_start and text[body_end - 1] == "\n":
+                body_end -= 1
+                if body_end > body_start and text[body_end - 1] == "\r":
+                    body_end -= 1
+            elif body_end > body_start and text[body_end - 1] == "\r":
+                body_end -= 1
+            return body_start, body_end, pos + 2, is_single
+        while pos < n and text[pos] not in _PS_LINE_BREAKS:
+            pos += 1
+        if pos >= n:
+            break
+        if text[pos] == "\r" and pos + 1 < n and text[pos + 1] == "\n":
+            pos += 2
+        else:
+            pos += 1
+    return None
+
+
 def _strip_ps_block_comments(text: str) -> str:
     """Replace unquoted PowerShell <# ... #> block comments with spaces without touching string literals."""
     if "<#" not in text:
@@ -339,6 +398,12 @@ def _strip_ps_block_comments(text: str) -> str:
             out.append(text[i + 1])
             i += 2
             continue
+        if ch == "@":
+            hs = _find_ps_herestring_end(text, i)
+            if hs is not None:
+                out.append(text[i : hs[2]])
+                i = hs[2]
+                continue
         if (
             i + 2 < n
             and ch in PS_DASH_CHARS
@@ -452,6 +517,30 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
         if ch == "`" and i + 1 < n:
             i += 2
             continue
+        if ch == "@":
+            hs = _find_ps_herestring_end(text, i)
+            if hs is not None:
+                b0, b1, after_end, is_sq = hs
+                if not is_sq:
+                    # Double-quoted here-string still evaluates embedded $(...)
+                    body = text[b0:b1]
+                    j = 0
+                    bn = len(body)
+                    while j < bn:
+                        if body[j] == "`" and j + 1 < bn:
+                            j += 2
+                            continue
+                        if body[j] == "$" and j + 1 < bn and body[j + 1] == "(":
+                            end = _find_matching_delim(body, j + 1, "(", ")", "ps")
+                            if end != -1:
+                                inner = body[j + 2 : end].strip()
+                                if inner:
+                                    out.append(inner)
+                                j = end + 1
+                                continue
+                        j += 1
+                i = after_end
+                continue
         if ch in PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
@@ -643,6 +732,11 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
                 continue
             i += 2
             continue
+        if ch == "@":
+            hs = _find_ps_herestring_end(text, i)
+            if hs is not None:
+                i = hs[2]
+                continue
         if ch in PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
@@ -840,6 +934,13 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
     buf: list[str] = []
     whole_quoted = False
     qchar = ""
+
+    if i < n and s[i] == "@":
+        hs = _find_ps_herestring_end(s, i)
+        if hs is not None:
+            b0, b1, after_end, is_sq = hs
+            if after_end == n or is_ps_hspace(s[after_end]) or s[after_end] in (">", "<"):
+                return s[b0:b1], after_end, True, ("'" if is_sq else '"')
 
     if i < n and s[i] in PS_QUOTE_CHARS:
         is_single = s[i] in PS_SINGLE_QUOTES
@@ -1203,7 +1304,8 @@ def _unwrap_ps_expr_item(raw_item: str, depth: int = 0) -> list[Token]:
     if "+" in s:
         collapsed = _collapse_static_ps_concat(s)
         if collapsed != s:
-            return [Token(collapsed, s, True, "'")]
+            has_dq = any(ch in PS_DOUBLE_QUOTES for ch in s)
+            return [Token(collapsed, s, True, '"' if has_dq else "'")]
 
     # Pure variable reference ($env:TEMP expands; $dir stays unresolved)
     if s.startswith("$") and _get_ps_pure_var_re().match(s):
@@ -1497,6 +1599,85 @@ def _is_cmd_for_var(tok: str) -> bool:
     return False
 
 
+def _normalize_cmd_for_set(in_set: str) -> str:
+    """Replace unquoted cmd FOR set separators (',', ';', '=') with spaces."""
+    out: list[str] = []
+    n = len(in_set)
+    i = 0
+    in_dq = False
+    while i < n:
+        ch = in_set[i]
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "^" and i + 1 < n:
+            out.append(ch)
+            out.append(in_set[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch in (",", ";", "="):
+            out.append(" ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def strip_leading_cmd_call(raw: str, shell: str = "cmd") -> tuple[str, int, bool]:
+    """Strip one or more leading cmd `call` wrapper prefixes (case-insensitive).
+
+    Returns (remaining_text, stripped_count, exceeded_chain_limit).
+    Handles cmd `@` echo-suppression, cmd `^` escapes (e.g. `c^all`), and PS backticks (`ca`ll`).
+    """
+    cur = raw.strip()
+    count = 0
+    while cur:
+        if shell == "cmd":
+            while cur.startswith("@"):
+                cur = cur[1:].lstrip()
+            if not cur:
+                break
+            tok, _, end_pos, _ = _scan_cmd_raw_token(cur, 0)
+            if not tok:
+                break
+            unquoted = tok.replace('"', "")
+            # Unescape cmd '^' escapes inside token
+            chars: list[str] = []
+            j = 0
+            while j < len(unquoted):
+                if unquoted[j] == "^" and j + 1 < len(unquoted):
+                    chars.append(unquoted[j + 1])
+                    j += 2
+                else:
+                    chars.append(unquoted[j])
+                    j += 1
+            word = "".join(chars).lower()
+            if word != "call":
+                break
+            if end_pos < len(cur) and cur[end_pos] not in (" ", "\t"):
+                break
+        else:
+            val, end_pos, quoted, _ = _read_ps_token(cur, 0)
+            if quoted or val.lower() != "call":
+                break
+            if end_pos < len(cur) and not is_ps_hspace(cur[end_pos]):
+                break
+
+        count += 1
+        if count > _MAX_CHAINED_CALLS:
+            return cur, count, True
+        cur = cur[end_pos:].strip()
+    return cur, count, False
+
+
 def _parse_cmd_for_body(
     raw_seg: str,
 ) -> tuple[str | None, str | None, list[str], str | None, str | None, bool]:
@@ -1591,9 +1772,9 @@ def _parse_cmd_for_body(
             f_inner_cmd = in_set[1:-1].strip()
         elif len(in_set) >= 2 and in_set[0] == "`" and in_set[-1] == "`" and usebackq:
             f_inner_cmd = in_set[1:-1].strip()
-    elif not is_l and not is_r and in_set:
-        set_toks, _ = tokenize_cmd(in_set.replace(",", " ").replace(";", " "))
-        for st in set_toks[:16]:
+    elif not is_l and in_set:
+        set_toks, _ = tokenize_cmd(_normalize_cmd_for_set(in_set))
+        for st in set_toks:
             if st.value.strip():
                 static_items.append(st.value.strip())
 
@@ -2145,7 +2326,13 @@ def _extract_first_str_literal(code: str, open_paren_pos: int, lang: str) -> tup
     return "".join(buf), True
 
 
-def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> bool:
+def _inspect_inline_python(
+    code: str,
+    after_cd: bool,
+    cwd_override: str | None,
+    plan: ExpandedPlan,
+    source_seg: CommandSegment | None = None,
+) -> bool:
     global _PY_DELETE_CALL_RE, _PY_PATHLIB_DEL_RE
     if _PY_DELETE_CALL_RE is None:
         _PY_DELETE_CALL_RE = re.compile(
@@ -2178,11 +2365,19 @@ def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, 
             unresolved = True
 
     if found:
-        plan.inline_deletes.append(InlineDelete(targets, unresolved, after_cd, "ps", cwd_override))
+        plan.inline_deletes.append(
+            InlineDelete(targets, unresolved, after_cd, "ps", cwd_override, source_seg=source_seg)
+        )
     return found
 
 
-def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> bool:
+def _inspect_inline_node(
+    code: str,
+    after_cd: bool,
+    cwd_override: str | None,
+    plan: ExpandedPlan,
+    source_seg: CommandSegment | None = None,
+) -> bool:
     global _NODE_DELETE_CALL_RE
     if _NODE_DELETE_CALL_RE is None:
         _NODE_DELETE_CALL_RE = re.compile(
@@ -2203,29 +2398,22 @@ def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, pl
             unresolved = True
 
     if found:
-        plan.inline_deletes.append(InlineDelete(targets, unresolved, after_cd, "ps", cwd_override))
+        plan.inline_deletes.append(
+            InlineDelete(targets, unresolved, after_cd, "ps", cwd_override, source_seg=source_seg)
+        )
     return found
 
 
 def _record_depth_exceeded(text: str, plan: ExpandedPlan) -> None:
-    global _HIGH_RISK_DELETE_RE, _HIGH_RISK_OTHER_RE
+    global _HIGH_RISK_DELETE_RE
     if _HIGH_RISK_DELETE_RE is None:
         _HIGH_RISK_DELETE_RE = re.compile(
             r"(?i)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|rmtree|rmsync|rimraf|robocopy|"
             r"unlink|unlinksync|rmdirsync|removedirs)\b"
         )
-    if _HIGH_RISK_OTHER_RE is None:
-        _HIGH_RISK_OTHER_RE = re.compile(
-            r"(?i)(?:\b(?:format-volume|clear-disk|initialize-disk|diskpart|format|"
-            r"git|docker|psql|mysql|sqlite3|sqlcmd|duckdb|mongosh|clickhouse|invoke-sqlcmd|"
-            r"get-content|select-string|format-hex|certutil|findstr|copy-item|cat|type|"
-            r"drop\s+(?:database|schema|table)|truncate)\b|"
-            r"\.env\b|id_rsa|id_ed25519|id_ecdsa|oauth|credentials|readall)"
-        )
     if _HIGH_RISK_DELETE_RE.search(text):
         plan.depth_exceeded_delete = True
-    elif _HIGH_RISK_OTHER_RE.search(text):
-        plan.uncheckable_notes.append("nested command depth exceeded on high-risk payload")
+    plan.uncheckable_notes.append("nested command expansion depth limit exceeded")
 
 
 def _is_abs_cwd(p: str) -> bool:
@@ -2593,6 +2781,7 @@ def _try_expand_agy_fast_cli(
         seg.expanded_wrapper = True
         return True
 
+    had_uncheckable = bool(saw_from_file or saw_stdin or saw_uncheckable)
     if saw_from_file:
         plan.uncheckable_notes.append("agy-fast CLI reads executable payload from external file")
     if saw_stdin:
@@ -2604,6 +2793,7 @@ def _try_expand_agy_fast_cli(
         and not saw_stdin
         and (is_edit or not has_positionals)
     ):
+        had_uncheckable = True
         plan.uncheckable_notes.append("agy-fast CLI reads executable payload from implicit stdin")
     if saw_uncheckable:
         plan.uncheckable_notes.append("agy-fast CLI contains uninspectable or oversized command batch")
@@ -2613,17 +2803,21 @@ def _try_expand_agy_fast_cli(
     raw_top = cli_cwd if cli_cwd is not None else json_top_cwd
     top_cwd = _combine_cwd(parent_cwd, raw_top)
     plan.cli_cmd_count += len(extracted)
-    seg.expanded_wrapper = True
 
+    hit_depth = False
     for cmd_text, item_cwd in extracted:
         eff_cwd = _combine_cwd(top_cwd, item_cwd)
         child_after_cd = False if (eff_cwd and _is_abs_cwd(eff_cwd)) else seg.after_cd
         if depth >= MAX_NEST_DEPTH:
+            hit_depth = True
             _record_depth_exceeded(cmd_text, plan)
             continue
         # agy-fast commands may run under PowerShell or cmd -> expand under BOTH lexers
         _expand_into(cmd_text, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         _expand_into(cmd_text, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+
+    if not had_uncheckable and not hit_depth:
+        seg.expanded_wrapper = True
 
     return True
 
@@ -2740,18 +2934,21 @@ def _expand_wrapper_segment(
     cmd = normalize_cmd_name(seg.tokens[0].value)
     args = seg.tokens[1:]
 
-    # 0. cmd IF / FOR control-flow branches
+    # 0. cmd IF / FOR control-flow branches and cmd/bare CALL wrapper
     if seg.shell == "cmd" and cmd == "if":
         branches, ok = _parse_cmd_if_branches(seg.raw)
         if not ok:
             plan.uncheckable_notes.append("cmd IF control-flow statement could not be reliably parsed")
             return
-        seg.expanded_wrapper = True
+        hit_limit = False
         for branch in branches:
             if depth >= MAX_NEST_DEPTH:
+                hit_limit = True
                 _record_depth_exceeded(branch, plan)
             else:
                 _expand_into(branch, "cmd", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
+        if not hit_limit:
+            seg.expanded_wrapper = True
         return
 
     if seg.shell == "cmd" and cmd == "for":
@@ -2759,23 +2956,71 @@ def _expand_wrapper_segment(
         if not ok or not body:
             plan.uncheckable_notes.append("cmd FOR control-flow statement could not be reliably parsed")
             return
-        seg.expanded_wrapper = True
+        hit_limit = False
         eff_cwd = _combine_cwd(seg.cwd_override, r_root) if r_root else seg.cwd_override
         child_after_cd = False if (r_root and _is_abs_cwd(r_root)) else seg.after_cd
         if f_inner_cmd:
             if depth >= MAX_NEST_DEPTH:
+                hit_limit = True
                 _record_depth_exceeded(f_inner_cmd, plan)
             else:
                 _expand_into(f_inner_cmd, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         if depth >= MAX_NEST_DEPTH:
+            hit_limit = True
             _record_depth_exceeded(body, plan)
         else:
             _expand_into(body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             if loop_var and static_items:
-                for item in static_items:
+                remaining = max(MAX_FOR_STATIC_ITEMS - plan.for_item_count, 0)
+                if len(static_items) > remaining:
+                    hit_limit = True
+                    plan.uncheckable_notes.append(
+                        "cmd FOR static list exceeds inspectable item limit"
+                    )
+                    items_to_scan = static_items[:remaining]
+                else:
+                    items_to_scan = static_items
+                plan.for_item_count += len(items_to_scan)
+                for item in items_to_scan:
                     sub_body = _subst_cmd_for_var(body, loop_var, item)
                     if sub_body != body:
                         _expand_into(sub_body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+        if not hit_limit:
+            seg.expanded_wrapper = True
+        return
+
+    if cmd == "call" and seg.shell in ("cmd", "ps") and not seg.tokens[0].quoted:
+        inner, call_count, exceeded_chain = strip_leading_cmd_call(seg.raw, seg.shell)
+        if exceeded_chain:
+            _record_depth_exceeded(inner, plan)
+            return
+        if call_count == 0:
+            # Fallback when leading redirections preceded `call` (e.g. `>out.txt call type .env`)
+            rem_toks = list(args)
+            c_idx = 0
+            while rem_toks and not rem_toks[0].quoted and normalize_cmd_name(rem_toks[0].value) == "call":
+                c_idx += 1
+                if c_idx >= _MAX_CHAINED_CALLS:
+                    _record_depth_exceeded(" ".join(t.raw for t in rem_toks), plan)
+                    return
+                rem_toks = rem_toks[1:]
+            inner = " ".join(t.raw for t in rem_toks).strip()
+        if not inner or inner.startswith(":"):
+            return
+        if depth >= MAX_NEST_DEPTH:
+            _record_depth_exceeded(inner, plan)
+            return
+        seg.expanded_wrapper = True
+        _expand_into(
+            inner,
+            seg.shell,
+            depth + 1,
+            seg.cwd_override,
+            plan,
+            after_cd=seg.after_cd,
+            pipe_in=seg.has_pipe_in,
+            initial_prev_raw=seg.prev_raw,
+        )
         return
 
     # 1. cmd /c or cmd /k
@@ -2795,12 +3040,19 @@ def _expand_wrapper_segment(
                     else:
                         inner = " ".join(t.raw for t in rem)
                 if inner.strip():
-                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner, plan)
                     else:
+                        seg.expanded_wrapper = True
                         _expand_into(
-                            inner, "cmd", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
+                            inner,
+                            "cmd",
+                            depth + 1,
+                            seg.cwd_override,
+                            plan,
+                            after_cd=seg.after_cd,
+                            pipe_in=seg.has_pipe_in,
+                            initial_prev_raw=seg.prev_raw,
                         )
                 return
         return
@@ -2836,10 +3088,10 @@ def _expand_wrapper_segment(
                 if decoded is None:
                     plan.uncheckable_notes.append("encoded PowerShell command failed Base64/UTF-16LE decode")
                     return
-                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(decoded, plan)
                 else:
+                    seg.expanded_wrapper = True
                     _expand_into(decoded, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
@@ -2856,10 +3108,10 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell -Command variable payload cannot be inspected")
                         return
-                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
+                        seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
                 return
 
@@ -2905,10 +3157,10 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell variable payload cannot be inspected")
                         return
-                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
+                        seg.expanded_wrapper = True
                         _expand_into(inner_s, "ps", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
             return
 
@@ -2927,10 +3179,10 @@ def _expand_wrapper_segment(
                 if i + 1 < len(args):
                     inner = args[i + 1].value
                     if inner.strip():
-                        seg.expanded_wrapper = True
                         if depth >= MAX_NEST_DEPTH:
                             _record_depth_exceeded(inner, plan)
                         else:
+                            seg.expanded_wrapper = True
                             _expand_into(
                                 inner, "posix", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd
                             )
@@ -2970,10 +3222,10 @@ def _expand_wrapper_segment(
             inner = " ".join(t.raw for t in rem)
             eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
             child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
-            seg.expanded_wrapper = True
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
+                seg.expanded_wrapper = True
                 _expand_into(inner, "posix", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
@@ -3001,10 +3253,10 @@ def _expand_wrapper_segment(
             plan.uncheckable_notes.append("Invoke-Expression variable payload cannot be statically inspected")
             return
         if inner:
-            seg.expanded_wrapper = True
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
+                seg.expanded_wrapper = True
                 _expand_into(inner, "ps", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
         return
 
@@ -3112,10 +3364,10 @@ def _expand_wrapper_segment(
                 )
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
-                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
+                    seg.expanded_wrapper = True
                     _expand_into(joined, sub_sh, depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         else:
             # cmd start [/B] [/WAIT] [/D path] ["title"] exe args...
@@ -3142,10 +3394,10 @@ def _expand_wrapper_segment(
                 joined = " ".join(t.raw for t in rem)
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
-                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
+                    seg.expanded_wrapper = True
                     _expand_into(joined, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
         return
 
@@ -3157,11 +3409,15 @@ def _expand_wrapper_segment(
         while i < len(args):
             tl = args[i].value.lower()
             if tl in ("-e", "--eval", "-p", "--print") and i + 1 < len(args):
-                if _inspect_inline_node(args[i + 1].value, seg.after_cd, seg.cwd_override, plan):
+                if _inspect_inline_node(
+                    args[i + 1].value, seg.after_cd, seg.cwd_override, plan, source_seg=seg
+                ):
                     seg.verified_inline_delete = True
                 return
             if tl.startswith(("--eval=", "--print=")):
-                if _inspect_inline_node(args[i].value.split("=", 1)[1], seg.after_cd, seg.cwd_override, plan):
+                if _inspect_inline_node(
+                    args[i].value.split("=", 1)[1], seg.after_cd, seg.cwd_override, plan, source_seg=seg
+                ):
                     seg.verified_inline_delete = True
                 return
             i += 1
@@ -3173,11 +3429,15 @@ def _expand_wrapper_segment(
         while i < len(args):
             tv = args[i].value
             if tv == "-c" and i + 1 < len(args):
-                if _inspect_inline_python(args[i + 1].value, seg.after_cd, seg.cwd_override, plan):
+                if _inspect_inline_python(
+                    args[i + 1].value, seg.after_cd, seg.cwd_override, plan, source_seg=seg
+                ):
                     seg.verified_inline_delete = True
                 return
             if tv.startswith("-c") and len(tv) > 2:
-                if _inspect_inline_python(tv[2:], seg.after_cd, seg.cwd_override, plan):
+                if _inspect_inline_python(
+                    tv[2:], seg.after_cd, seg.cwd_override, plan, source_seg=seg
+                ):
                     seg.verified_inline_delete = True
                 return
             i += 1
@@ -3191,6 +3451,8 @@ def _expand_into(
     cwd_override: str | None,
     plan: ExpandedPlan,
     after_cd: bool = False,
+    pipe_in: bool = False,
+    initial_prev_raw: str = "",
 ) -> bool:
     if not text or not text.strip():
         return after_cd
@@ -3215,8 +3477,9 @@ def _expand_into(
         raw_segs = _split_posix_raw_segments(work_text)
 
     cd_seen = after_cd
-    prev_raw = ""
-    for raw_seg, has_pipe_in in raw_segs:
+    prev_raw = initial_prev_raw if pipe_in else ""
+    for seg_idx, (raw_seg, seg_pipe_in) in enumerate(raw_segs):
+        has_pipe_in = (pipe_in or seg_pipe_in) if seg_idx == 0 else seg_pipe_in
         # Handle parenthesized compound cmd group like `(a & b) & c`
         if (
             shell == "cmd"

@@ -320,8 +320,25 @@ def _eval_git_destructive(subcmd: str, rest: list[lexer.Token]) -> tuple[str, st
     return None
 
 
-def _eval_git(args: list[lexer.Token]) -> tuple[str, str, str] | None:
-    subcmd, rest = _skip_git_globals(args)
+def expand_ps_arg_tokens(tok: lexer.Token, shell: str) -> list[lexer.Token]:
+    """Expand static PowerShell parenthesized/concat/array argument expressions."""
+    if shell == "ps" and not tok.quoted:
+        rs = tok.raw.strip()
+        if rs.startswith(("(", "@(")):
+            expanded = lexer.expand_ps_target_tokens(tok)
+            if expanded:
+                return expanded
+    return [tok]
+
+
+def _eval_git(args: list[lexer.Token], shell: str = "ps") -> tuple[str, str, str] | None:
+    if shell == "ps":
+        eff_args: list[lexer.Token] = []
+        for tok in args:
+            eff_args.extend(expand_ps_arg_tokens(tok, "ps"))
+    else:
+        eff_args = args
+    subcmd, rest = _skip_git_globals(eff_args)
     if not subcmd:
         return None
     if subcmd == "push":
@@ -437,27 +454,184 @@ def _strip_sql_comments(sql: str) -> str:
     return sanitize_sql_for_match(sql)
 
 
-def _has_dangerous_sql(text: str) -> bool:
+def has_dangerous_sql(text: str) -> bool:
+    """Return True if SQL text contains unmasked DROP/TRUNCATE after comment stripping & literal masking."""
     if not text:
         return False
     return bool(_DANGEROUS_SQL_RE.search(sanitize_sql_for_match(text)))
 
 
-def _extract_piped_sql_payload(prev_raw: str, shell: str) -> str:
-    """Extract emitted SQL text from an upstream echo/write-output/printf command when piped."""
+def _has_dangerous_sql(text: str) -> bool:
+    return has_dangerous_sql(text)
+
+
+def _unwrap_quoted_string_expr(text: str) -> str | None:
+    """Unwrap one outer layer of a PS/shell string literal, here-string, comma-array, or static concat.
+
+    Supports PS single-quoted strings (including '' -> ' unescaping and Unicode curly quotes),
+    double-quoted strings, PS here-strings (@'\\n...\\n'@ / @"\\n...\\n"@, preserving literal ''
+    inside single-quoted here-strings), bare comma-separated string arrays, parenthesized literals,
+    and static '+' concatenations.
+    Returns None if text is not a string/array expression.
+    """
+    s = text.strip()
+    if not s:
+        return None
+    if s.startswith("@"):
+        hs = lexer._find_ps_herestring_end(s, 0)
+        if hs is not None and hs[2] == len(s):
+            return s[hs[0] : hs[1]]
+    if s[0] in lexer.PS_QUOTE_CHARS:
+        val, end_i, quoted, _ = lexer._read_ps_token(s, 0)
+        if quoted and end_i == len(s):
+            return val
+    if s.startswith(("(", "@(")):
+        expanded = lexer.expand_ps_target_tokens(lexer.Token(s, s, False, ""))
+        if expanded and all(t.quoted for t in expanded):
+            return "\n".join(t.value for t in expanded)
+    if "," in s:
+        pieces = lexer._split_ps_expr_items(s, split_semicolon=False)
+        if len(pieces) >= 2:
+            unwrapped_parts: list[str] = []
+            any_unwrapped = False
+            for piece in pieces:
+                sub = _unwrap_quoted_string_expr(piece)
+                if sub is not None:
+                    unwrapped_parts.append(sub)
+                    any_unwrapped = True
+                else:
+                    unwrapped_parts.append(piece)
+            if any_unwrapped:
+                return "\n".join(unwrapped_parts)
+    if "+" in s and s[0] in lexer.PS_QUOTE_CHARS:
+        collapsed = lexer._collapse_static_ps_concat(s)
+        if collapsed != s:
+            return collapsed
+    return None
+
+
+def _strip_print_flags(cname: str, payload_toks: list[lexer.Token], shell: str) -> list[lexer.Token]:
+    """Skip leading print command formatting flags such as -n / -NoNewline / -InputObject."""
+    i = 0
+    while i < len(payload_toks):
+        tok = payload_toks[i]
+        if tok.quoted:
+            break
+        vl = tok.value.lower()
+        if shell == "posix" and cname == "echo" and vl in ("-n", "-e", "-ne", "-en"):
+            i += 1
+            continue
+        if shell == "ps" and cname in ("echo", "write-output", "write-host"):
+            if vl in ("-nonewline", "-inputobject"):
+                i += 1
+                continue
+        break
+    return payload_toks[i:] if i < len(payload_toks) else payload_toks
+
+
+def extract_piped_sql_payload(prev_raw: str, shell: str = "ps") -> str:
+    """Shared piped-SQL extractor for both rules_vcs_sql and tripwire.
+
+    Unwraps one outer shell quote layer from upstream string expressions ('...' with ''
+    unescaping, "..." strings, PS here-strings @'...'@/@"..."@, bare comma arrays, static PS
+    concat/parens) and print commands (echo / Write-Output / Write-Host / printf) BEFORE SQL
+    literal masking runs.
+    """
     if not prev_raw:
         return ""
+    raw = prev_raw.strip()
+    if not raw:
+        return ""
+
     if shell == "cmd":
-        toks, _ = lexer.tokenize_cmd(prev_raw)
-    elif shell == "posix":
-        toks, _ = lexer.tokenize_posix(prev_raw)
-    else:
-        toks, _ = lexer.tokenize_ps(prev_raw)
+        unwrapped_whole = _unwrap_quoted_string_expr(raw)
+        if unwrapped_whole is not None:
+            return unwrapped_whole
+        toks, _ = lexer.tokenize_cmd(raw)
+        if toks:
+            cname = lexer.normalize_cmd_name(toks[0].value)
+            if cname in ("echo", "write-output", "write-host", "printf") and len(toks) >= 2:
+                ptoks = _strip_print_flags(cname, toks[1:], "cmd")
+                joined = " ".join(t.value for t in ptoks)
+                if not any(t.quoted for t in ptoks):
+                    unwrapped = _unwrap_quoted_string_expr(joined)
+                    if unwrapped is not None:
+                        return unwrapped
+                return joined
+            if len(toks) == 1 and toks[0].quoted:
+                return toks[0].value
+        return raw
+
+    if shell == "posix":
+        toks, _ = lexer.tokenize_posix(raw)
+        if toks:
+            cname = lexer.normalize_cmd_name(toks[0].value)
+            if cname in ("echo", "printf") and len(toks) >= 2:
+                ptoks = _strip_print_flags(cname, toks[1:], "posix")
+                return " ".join(t.value for t in ptoks)
+            if len(toks) == 1 and toks[0].quoted:
+                return toks[0].value
+        return raw
+
+    # PowerShell (default)
+    toks, _ = lexer.tokenize_ps(raw)
     if toks:
         cname = lexer.normalize_cmd_name(toks[0].value)
         if cname in ("echo", "write-output", "write-host", "printf") and len(toks) >= 2:
-            return " ".join(t.value for t in toks[1:])
-    return prev_raw
+            ptoks = _strip_print_flags(cname, toks[1:], "ps")
+            parts: list[str] = []
+            for t in ptoks:
+                if not t.quoted and (t.raw.strip().startswith(("(", "@(")) or "," in t.raw):
+                    expanded = lexer.expand_ps_target_tokens(t)
+                    parts.extend(sub.value for sub in expanded)
+                else:
+                    parts.append(t.value)
+            return "\n".join(parts)
+        if len(toks) == 1 and toks[0].quoted:
+            return toks[0].value
+
+    unwrapped_expr = _unwrap_quoted_string_expr(raw)
+    if unwrapped_expr is not None:
+        return unwrapped_expr
+    return raw
+
+
+def _extract_piped_sql_payload(prev_raw: str, shell: str) -> str:
+    return extract_piped_sql_payload(prev_raw, shell)
+
+
+def _has_dynamic_arg(args: list[lexer.Token], shell: str) -> bool:
+    """Return True if any argument token remains dynamic/unresolved after static PS expansion."""
+    for tok in args:
+        sub_toks: list[lexer.Token]
+        if shell == "ps" and not tok.quoted and tok.value.startswith("-") and ":" in tok.raw:
+            val_tok = lexer.split_ps_colon_value(tok)
+            sub_toks = expand_ps_arg_tokens(val_tok, "ps") if val_tok is not None else [tok]
+        else:
+            sub_toks = expand_ps_arg_tokens(tok, shell)
+        for sub in sub_toks:
+            v = sub.value.strip()
+            if not v:
+                continue
+            if shell == "ps":
+                if sub.quote_char == "'":
+                    continue
+                if "$(" in v:
+                    return True
+                if not sub.quoted and (
+                    v.startswith(("(", "@(", "{"))
+                    or (v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"))
+                ):
+                    return True
+            elif shell == "posix":
+                if sub.quote_char == "'":
+                    continue
+                if "$(" in v or "`" in v:
+                    return True
+            elif shell == "cmd":
+                if not sub.quoted and ("(" in v or ")" in v):
+                    return True
+    return False
 
 
 def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
@@ -467,7 +641,7 @@ def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
         v = tok.value
         if not v:
             continue
-        if v.startswith("-"):
+        if v.startswith("-") and not tok.quoted:
             if _PURE_CLI_FLAG_RE.match(v):
                 continue
             if "=" in v:
@@ -475,9 +649,16 @@ def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
                 if rhs and _has_dangerous_sql(rhs):
                     return _HIT_SQL
             if ":" in v:
-                _, _, rhs = v.partition(":")
-                if rhs and _has_dangerous_sql(rhs):
-                    return _HIT_SQL
+                if seg.shell == "ps":
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is not None:
+                        for sub in expand_ps_arg_tokens(val_tok, "ps"):
+                            if sub.value and _has_dangerous_sql(sub.value):
+                                return _HIT_SQL
+                else:
+                    _, _, rhs = v.partition(":")
+                    if rhs and _has_dangerous_sql(rhs):
+                        return _HIT_SQL
             # Compact short option with inline SQL payload: -e"DROP ...", -c"DROP ...", -Q"DROP ..."
             if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
                 if _has_dangerous_sql(v[2:]):
@@ -486,12 +667,13 @@ def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
             if _has_dangerous_sql(v):
                 return _HIT_SQL
             continue
-        if _has_dangerous_sql(v):
-            return _HIT_SQL
+        for sub in expand_ps_arg_tokens(tok, seg.shell):
+            if sub.value and _has_dangerous_sql(sub.value):
+                return _HIT_SQL
 
     # Also check piped stdin if previous segment emits SQL text directly into the DB CLI
     if seg.has_pipe_in and seg.prev_raw:
-        piped_sql = _extract_piped_sql_payload(seg.prev_raw, seg.shell)
+        piped_sql = extract_piped_sql_payload(seg.prev_raw, seg.shell)
         if _has_dangerous_sql(piped_sql):
             return _HIT_SQL
     return None
@@ -587,9 +769,13 @@ def evaluate(plan: lexer.ExpandedPlan) -> tuple[str, str, str] | None:
         if cmd in _DISK_CMDS or cmd == "format":
             hit = _eval_disk(cmd, args)
         elif cmd == "git":
-            hit = _eval_git(args)
+            hit = _eval_git(args, seg.shell)
+            if hit is None and not seg.has_splat and not _has_dynamic_arg(args, seg.shell):
+                seg.verified_git_safe = True
         elif cmd in _SQL_CLI_CMDS:
             hit = _eval_sql(seg)
+            if hit is None and not seg.has_splat and not _has_dynamic_arg(args, seg.shell):
+                seg.verified_sql_safe = True
         elif cmd == "docker":
             hit = _eval_docker(args)
         elif cmd == "docker-compose":

@@ -4,7 +4,7 @@ Lazily imported ONLY after exact analysis returns 0-byte passthrough (None).
 NEVER emits deny; ONLY emits force_ask with rule ID A-TRIP when an uncovered
 command segment matches one of the 5 high-risk intent token pairs.
 
-Hot-path safe: only imports re and agc.guard.lexer.
+Hot-path safe: only imports re, agc.guard.lexer, and agc.guard.rules_vcs_sql.
 """
 
 from __future__ import annotations
@@ -12,6 +12,11 @@ from __future__ import annotations
 import re
 
 from agc.guard import lexer
+from agc.guard.rules_vcs_sql import (
+    expand_ps_arg_tokens,
+    extract_piped_sql_payload,
+    has_dangerous_sql,
+)
 
 _TRIP_HIT = (
     "force_ask",
@@ -62,47 +67,8 @@ _UNICODE_TRANS = str.maketrans(
 
 _SAFE_PRINT_CMDS = frozenset({"echo", "write-output", "write-host", "printf"})
 
-_EXACT_DELETE_CMDS = frozenset(
-    {"remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "robocopy"}
-)
 _CMD_EXACT_DELETE_CMDS = frozenset({"rmdir", "rd", "del", "erase", "robocopy"})
 _PS_ONLY_DELETE_CMDS = frozenset({"remove-item", "ri", "rm"})
-_EXACT_SECRET_CMDS = frozenset(
-    {
-        "cat",
-        "type",
-        "gc",
-        "get-content",
-        "more",
-        "less",
-        "head",
-        "tail",
-        "nl",
-        "bat",
-        "strings",
-        "format-hex",
-        "fhx",
-        "grep",
-        "egrep",
-        "fgrep",
-        "rg",
-        "ripgrep",
-        "findstr",
-        "find",
-        "sls",
-        "select-string",
-        "sed",
-        "awk",
-        "gawk",
-        "mawk",
-        "nawk",
-        "certutil",
-        "copy-item",
-        "cp",
-        "cpi",
-        "copy",
-    }
-)
 _SQL_CLIENTS = frozenset(
     {
         "psql",
@@ -189,16 +155,13 @@ _EXACT_SECRET_NAMES = frozenset(
 _SECRET_EXTS = (".ppk", ".pem", ".key", ".pfx", ".p12")
 
 _BACKTICK_WORD_RE = re.compile(r"`(?=[A-Za-z0-9_./\\-])")
-_TOKEN_SPLIT_RE = re.compile(r"""[\s;|&(){}\[\],'"`]+""")
 _SHORT_RM_REC_RE = re.compile(r"^-[rfivdRFIVD]{2,6}$")
 _SHORT_GIT_CLEAN_F_RE = re.compile(r"^-[A-Za-z]*f[A-Za-z]*$")
 _SHORT_GIT_PUSH_FD_RE = re.compile(r"^-[A-Za-z]*[fd][A-Za-z]*$")
-_DANGEROUS_SQL_RE = re.compile(
-    r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE(?:\s+TABLE)?)\b",
-    re.IGNORECASE,
-)
 _PURE_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9_-]+$")
 _READALL_RE = re.compile(r"(?i)\bReadAll(?:Text|Lines|Bytes)\b")
+_SEP_CHARS = frozenset(" \t\r\n;|&(){}[],\'\"`")
+_STREAM_NUM_CHARS = frozenset("0123456789*")
 
 
 def normalize_for_tripwire(text: str) -> str:
@@ -251,6 +214,12 @@ def normalize_for_tripwire(text: str) -> str:
             out.append(s[i + 1])
             i += 2
             continue
+        if ch == "@":
+            hs = lexer._find_ps_herestring_end(s, i)
+            if hs is not None:
+                out.append(s[i : hs[2]])
+                i = hs[2]
+                continue
         if ch == "<" and i + 1 < n and s[i + 1] == "#":
             end_c = s.find("#>", i + 2)
             if end_c == -1:
@@ -359,94 +328,25 @@ def _is_tripwire_secret_path(raw_tok: str) -> bool:
     return False
 
 
-def _sanitize_sql(sql: str) -> str:
-    """Strip SQL comments and mask balanced single-quoted SQL string literals (fail-safe on \\')."""
-    if "/*" not in sql and "--" not in sql and "'" not in sql:
-        return sql
-    mask_sq = "\\'" not in sql
-    out: list[str] = []
-    n = len(sql)
+def _strip_tripwire_call_prefix(norm_text: str, shell: str = "ps") -> str:
+    """Strip one or more leading cmd `call` wrapper prefixes before tripwire matching."""
+    cur = norm_text.strip()
+    if not cur:
+        return ""
+    for sh in (shell, "cmd" if shell != "cmd" else "ps"):
+        rem, cnt, _ = lexer.strip_leading_cmd_call(cur, sh)
+        if cnt > 0 and rem and not rem.startswith(":"):
+            return rem
+    return cur
+
+
+def _strip_leading_call_tokens(toks: list[lexer.Token]) -> list[lexer.Token]:
     i = 0
-    in_dq = False
-    mysql_exec_depth = 0
-    while i < n:
-        ch = sql[i]
-        if in_dq:
-            out.append(ch)
-            if ch == '"':
-                if i + 1 < n and sql[i + 1] == '"':
-                    out.append('"')
-                    i += 2
-                    continue
-                in_dq = False
-            i += 1
-            continue
-        if ch == "'" and mask_sq:
-            j = i + 1
-            closed = False
-            while j < n:
-                if sql[j] == "'":
-                    if j + 1 < n and sql[j + 1] == "'":
-                        j += 2
-                        continue
-                    closed = True
-                    j += 1
-                    break
-                j += 1
-            if closed:
-                out.append("''")
-                i = j
-            else:
-                out.append(ch)
-                i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            if i + 2 < n and sql[i + 2] == "!":
-                mysql_exec_depth += 1
-                out.append(" ")
-                i += 3
-                while i < n and sql[i].isdigit():
-                    i += 1
-                continue
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            out.append(" ")
-            continue
-        if mysql_exec_depth > 0 and ch == "*" and i + 1 < n and sql[i + 1] == "/":
-            mysql_exec_depth -= 1
-            out.append(" ")
-            i += 2
-            continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            nl = sql.find("\n", i + 2)
-            out.append(" ")
-            if nl == -1:
-                break
-            i = nl + 1
-            continue
-        out.append(ch)
+    while i < len(toks) and not toks[i].quoted and lexer.normalize_cmd_name(toks[i].value) == "call":
+        if i + 1 < len(toks) and toks[i + 1].value.startswith(":"):
+            break
         i += 1
-    return "".join(out)
-
-
-def _has_dangerous_sql(text: str) -> bool:
-    if not text:
-        return False
-    return bool(_DANGEROUS_SQL_RE.search(_sanitize_sql(text)))
+    return toks[i:] if i < len(toks) else toks
 
 
 def _is_recurse_flag_token(tok: str) -> bool:
@@ -477,8 +377,60 @@ def _is_recurse_flag_token(tok: str) -> bool:
 
 
 def _split_words(norm_text: str) -> list[str]:
+    """Split normalized text into tokens, separating adjacent redirection operators lexically.
+
+    Splits adjacent >, >>, <, <<, |, and boundary-anchored stream redirections (2>, 2>>, 2>&1,
+    1>, 0<, *>&1) from neighboring target/flag tokens without chopping trailing digits off
+    filenames such as `id_ed25519>out.txt` or `key.p12>out.txt`.
+    """
     clean = _BACKTICK_WORD_RE.sub("", norm_text)
-    return [w for w in _TOKEN_SPLIT_RE.split(clean) if w]
+    out: list[str] = []
+    buf: list[str] = []
+    n = len(clean)
+    i = 0
+
+    def _flush() -> None:
+        if buf:
+            out.append("".join(buf))
+            buf.clear()
+
+    while i < n:
+        ch = clean[i]
+        if ch in _SEP_CHARS:
+            _flush()
+            i += 1
+            continue
+        # Stream-prefixed redirection only at token start (buffer empty): 2>, 2>>, 2>&1, 1>, 0<, *>&1
+        if not buf and ch in _STREAM_NUM_CHARS and i + 1 < n and clean[i + 1] in (">", "<"):
+            op_start = i
+            op = clean[i + 1]
+            i += 2
+            if i < n and clean[i] == op:
+                i += 1
+            if op == ">" and i < n and clean[i] == "&":
+                i += 1
+                while i < n and (clean[i].isdigit() or clean[i] == "-"):
+                    i += 1
+            out.append(clean[op_start:i])
+            continue
+        # Adjacent redirection operator: .env>out.txt -> .env, >, out.txt; --force>>out.txt -> --force, >>, out.txt
+        if ch in (">", "<"):
+            _flush()
+            op_start = i
+            i += 1
+            if i < n and clean[i] == ch:
+                i += 1
+            if ch == ">" and i < n and clean[i] == "&":
+                i += 1
+                while i < n and (clean[i].isdigit() or clean[i] == "-"):
+                    i += 1
+            out.append(clean[op_start:i])
+            continue
+        buf.append(ch)
+        i += 1
+
+    _flush()
+    return out
 
 
 def _check_cat1_secret(norm_text: str, words: list[str]) -> bool:
@@ -585,7 +537,8 @@ def _check_cat4_git_destructive(words: list[str]) -> bool:
     return False
 
 
-def _check_sql_tokens_after_client(toks: list[lexer.Token]) -> bool:
+def _check_sql_tokens_after_client(toks: list[lexer.Token], shell: str = "ps") -> bool:
+    toks = _strip_leading_call_tokens(toks)
     sql_idx = -1
     for idx, tok in enumerate(toks):
         if _strip_cmd_basename(tok.value) in _SQL_CLIENTS:
@@ -597,43 +550,34 @@ def _check_sql_tokens_after_client(toks: list[lexer.Token]) -> bool:
         v = tok.value
         if not v:
             continue
-        if v.startswith("-"):
+        if v.startswith("-") and not tok.quoted:
             if _PURE_CLI_FLAG_RE.match(v):
                 continue
             if "=" in v:
                 _, _, rhs = v.partition("=")
-                if rhs and _has_dangerous_sql(rhs):
+                if rhs and has_dangerous_sql(rhs):
                     return True
             if ":" in v:
-                _, _, rhs = v.partition(":")
-                if rhs and _has_dangerous_sql(rhs):
-                    return True
+                if shell == "ps":
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is not None:
+                        for sub in expand_ps_arg_tokens(val_tok, "ps"):
+                            if sub.value and has_dangerous_sql(sub.value):
+                                return True
+                else:
+                    _, _, rhs = v.partition(":")
+                    if rhs and has_dangerous_sql(rhs):
+                        return True
             if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
-                if _has_dangerous_sql(v[2:]):
+                if has_dangerous_sql(v[2:]):
                     return True
-            if _has_dangerous_sql(v):
+            if has_dangerous_sql(v):
                 return True
             continue
-        if _has_dangerous_sql(v):
-            return True
+        for sub in expand_ps_arg_tokens(tok, shell):
+            if sub.value and has_dangerous_sql(sub.value):
+                return True
     return False
-
-
-def _extract_piped_sql_payload(prev_raw: str, shell: str) -> str:
-    """Extract emitted SQL text from an upstream echo/write-output/printf command when piped."""
-    if not prev_raw:
-        return ""
-    if shell == "cmd":
-        toks, _ = lexer.tokenize_cmd(prev_raw)
-    elif shell == "posix":
-        toks, _ = lexer.tokenize_posix(prev_raw)
-    else:
-        toks, _ = lexer.tokenize_ps(prev_raw)
-    if toks:
-        cname = lexer.normalize_cmd_name(toks[0].value)
-        if cname in _SAFE_PRINT_CMDS and len(toks) >= 2:
-            return " ".join(t.value for t in toks[1:])
-    return prev_raw
 
 
 def _check_cat5_sql(
@@ -647,25 +591,25 @@ def _check_cat5_sql(
 ) -> bool:
     if not any(_strip_cmd_basename(w) in _SQL_CLIENTS for w in words):
         return False
-    # Check piped SQL payload (e.g. `echo "DROP TABLE users" | xrun psql`)
+    # Check piped SQL payload via shared rules_vcs_sql extractor (e.g. `'TRUNCATE TABLE t;' | xrun psql`)
     if has_pipe_in and prev_raw:
-        piped_sql = _extract_piped_sql_payload(prev_raw, shell)
-        if _has_dangerous_sql(piped_sql):
+        piped_sql = extract_piped_sql_payload(normalize_for_tripwire(prev_raw), shell)
+        if has_dangerous_sql(piped_sql):
             return True
     # Prefer shell-tokenized arguments so shell single quotes around SQL payloads are unwrapped
     # while SQL single-quoted string literals inside the SQL payload remain masked.
     if seg_tokens:
-        if _check_sql_tokens_after_client(seg_tokens):
+        if _check_sql_tokens_after_client(seg_tokens, shell=shell):
             return True
         # Also inspect nested quoted strings containing a SQL client invocation (e.g. xrun "psql -c 'DROP ...'")
         for tok in seg_tokens:
             if tok.quoted and any(_strip_cmd_basename(w) in _SQL_CLIENTS for w in _split_words(tok.value)):
                 inner_toks, _ = lexer.tokenize_ps(normalize_for_tripwire(tok.value))
-                if _check_sql_tokens_after_client(inner_toks):
+                if _check_sql_tokens_after_client(inner_toks, shell="ps"):
                     return True
         return False
     toks, _ = lexer.tokenize_ps(norm_text)
-    return _check_sql_tokens_after_client(toks)
+    return _check_sql_tokens_after_client(toks, shell="ps")
 
 
 def _scan_text_and_tokens(
@@ -677,7 +621,7 @@ def _scan_text_and_tokens(
     prev_raw: str = "",
     shell: str = "ps",
 ) -> set[int]:
-    norm = normalize_for_tripwire(raw_text)
+    norm = _strip_tripwire_call_prefix(normalize_for_tripwire(raw_text), shell)
     if not norm.strip():
         return set()
     words = _split_words(norm)
@@ -784,7 +728,13 @@ def _has_cmd_unquoted_ps_syntax(raw: str) -> bool:
 
 
 def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegment, set[int]]]:
-    """Return list of (segment, hit_categories) for every uncovered segment triggering A-TRIP."""
+    """Return list of (segment, hit_categories) for every uncovered segment triggering A-TRIP.
+
+    A segment is NEVER exempted merely because its verb/reader name is known; exemption requires
+    explicit proof from exact analysis (`verified_secret_safe`, `verified_delete_safe`,
+    `verified_git_safe`, or `verified_sql_safe`) that every target was statically resolved and
+    verified safe.
+    """
     hits: list[tuple[lexer.CommandSegment, set[int]]] = []
     for seg in plan.segments:
         if seg.expanded_wrapper:
@@ -794,24 +744,19 @@ def _collect_plan_hits(plan: lexer.ExpandedPlan) -> list[tuple[lexer.CommandSegm
             continue
 
         covered: set[int] = set()
-        if seg.shell == "ps" and cmd in _EXACT_DELETE_CMDS:
-            covered.update((1, 2, 3, 4, 5))
-        elif seg.shell == "cmd" and cmd in _CMD_EXACT_DELETE_CMDS:
-            covered.update((1, 2, 3, 4, 5))
-        elif seg.shell == "posix" and cmd == "rm":
-            covered.update((1, 2, 3, 4, 5))
-        elif seg.verified_inline_delete:
+        if seg.verified_delete_safe:
             covered.add(2)
-        if cmd in _PURE_READ_OR_SEARCH_CMDS:
-            covered.update((1, 2, 3, 4, 5))
-        elif cmd in _EXACT_SECRET_CMDS:
-            covered.add(1)
-        if cmd == "git":
+        if seg.verified_secret_safe:
+            if cmd in _PURE_READ_OR_SEARCH_CMDS:
+                covered.update((1, 2, 3, 4, 5))
+            else:
+                covered.add(1)
+        if cmd == "git" and seg.verified_git_safe:
             if _git_has_injectable_flag(seg.tokens):
                 covered.update((3, 4))
             else:
                 covered.update((1, 2, 3, 4, 5))
-        if cmd in _SQL_CLIENTS:
+        if cmd in _SQL_CLIENTS and seg.verified_sql_safe:
             covered.add(5)
 
         if len(covered) >= 5:
@@ -841,8 +786,8 @@ def _cmd_plan_excuses_ps_hit(ps_seg: lexer.CommandSegment, cmd_plan: lexer.Expan
     raw0 = ps_seg.tokens[0].value
     cmd0 = lexer.normalize_cmd_name(raw0)
 
-    # 1. cmd IF / FOR control flow expanded & verified safe by cmd_plan
-    if cmd0 in ("if", "for"):
+    # 1. cmd IF / FOR / CALL control flow expanded (without truncation/limit) & verified safe by cmd_plan
+    if cmd0 in ("if", "for", "call"):
         return any(
             cs.shell == "cmd"
             and cs.expanded_wrapper
@@ -858,6 +803,7 @@ def _cmd_plan_excuses_ps_hit(ps_seg: lexer.CommandSegment, cmd_plan: lexer.Expan
         if head_norm in _CMD_EXACT_DELETE_CMDS:
             return any(
                 cs.shell == "cmd"
+                and cs.verified_delete_safe
                 and cs.tokens
                 and lexer.normalize_cmd_name(cs.tokens[0].value) == head_norm
                 for cs in cmd_plan.segments
@@ -936,10 +882,11 @@ def _ps_plan_excuses_cmd_hit(
     raw0 = cmd_seg.tokens[0].value
     cmd0 = lexer.normalize_cmd_name(raw0)
 
-    # 1. PowerShell-only delete cmdlets/aliases (Remove-Item / ri / rm) ONLY if ps_plan actually parsed that cmd
+    # 1. PowerShell-only delete cmdlets/aliases (Remove-Item / ri / rm) ONLY if ps_plan verified safe
     if cmd0 in _PS_ONLY_DELETE_CMDS:
         return any(
             ps.shell == "ps"
+            and ps.verified_delete_safe
             and ps.tokens
             and lexer.normalize_cmd_name(ps.tokens[0].value) == cmd0
             for ps in ps_plan.segments
@@ -971,12 +918,13 @@ def _paired_inline_cli_excuses(seg: lexer.CommandSegment, plan: lexer.ExpandedPl
     if seg.shell == "cmd" and cmd0 in _PS_ONLY_DELETE_CMDS:
         return any(
             other.shell == "ps"
+            and other.verified_delete_safe
             and other.tokens
             and lexer.normalize_cmd_name(other.tokens[0].value) == cmd0
             and other.raw.strip() == seg.raw.strip()
             for other in plan.segments
         )
-    if seg.shell == "ps" and cmd0 in ("if", "for"):
+    if seg.shell == "ps" and cmd0 in ("if", "for", "call"):
         return any(
             other.shell == "cmd"
             and other.expanded_wrapper

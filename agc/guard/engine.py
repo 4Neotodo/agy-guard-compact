@@ -39,7 +39,6 @@ _UNCHK_NOTE = "executable tool payload or encoded command could not be fully ins
 _DELETE_TRIGGER_CMDS = frozenset(
     {"remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "robocopy"}
 )
-_GIT_DANGEROUS_SUBCMDS = frozenset({"push", "reset", "clean", "checkout", "restore"})
 
 _VCS_SQL_TRIGGER_CMDS = frozenset(
     {
@@ -322,13 +321,7 @@ def _evaluate_unit(
             if cname in _DELETE_TRIGGER_CMDS:
                 need_delete = True
             if cname in _VCS_SQL_TRIGGER_CMDS:
-                if cname == "git":
-                    if len(seg.tokens) >= 2:
-                        arg1 = seg.tokens[1].value
-                        if arg1.startswith("-") or arg1.lower() in _GIT_DANGEROUS_SUBCMDS:
-                            need_vcs_sql = True
-                else:
-                    need_vcs_sql = True
+                need_vcs_sql = True
             if cname in _SECRET_TRIGGER_CMDS:
                 need_secret = True
 

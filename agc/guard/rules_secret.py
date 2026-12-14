@@ -180,6 +180,49 @@ _QUOTED_STR_CLEAN_RE = re.compile(
     r"""|([^\s,)]+)"""
 )
 _CON_DEVICE_RE = re.compile(r"^(?:\\\\\.\\)?con:?$", re.IGNORECASE)
+_CMD_LOOP_VAR_RE = re.compile(r"%%?(?:~[A-Za-z$]+)?[A-Za-z0-9*]")
+_CMD_DELAYED_VAR_RE = re.compile(r"![A-Za-z_][A-Za-z0-9_]*!")
+
+
+def _is_secret_target_resolved(tok: lexer.Token, shell: str, environ: dict[str, str]) -> bool:
+    """Return True iff tok is statically resolvable (no dynamic expressions, splats, or unexpanded vars)."""
+    v = tok.value.strip()
+    if not v:
+        return True
+    if shell == "ps":
+        if tok.quote_char == "'":
+            return True
+        if not tok.quoted:
+            if v.startswith(("(", "@(", "{")):
+                return False
+            if v.startswith("@") and len(v) > 1 and (v[1].isalpha() or v[1] == "_"):
+                return False
+        if "$(" in v:
+            return False
+        expanded = winpath.expand_vars(v, environ)
+        if winpath.has_unexpanded_vars(expanded):
+            return False
+        return True
+    if shell == "cmd":
+        if not tok.quoted and ("(" in v or ")" in v):
+            return False
+        expanded = winpath.expand_vars(v, environ)
+        if winpath.has_unexpanded_vars(expanded):
+            return False
+        if "%" in expanded and _CMD_LOOP_VAR_RE.search(expanded):
+            return False
+        if "!" in expanded and _CMD_DELAYED_VAR_RE.search(expanded):
+            return False
+        return True
+    # posix
+    if tok.quote_char == "'":
+        return True
+    if "$(" in v or "`" in v:
+        return False
+    expanded = winpath.expand_vars(v, environ)
+    if winpath.has_unexpanded_vars(expanded):
+        return False
+    return True
 
 
 def _check_path_components(p: str, user_home: str | None) -> bool:
@@ -300,10 +343,10 @@ def _resolve_effective_base(
     return None
 
 
-def _expand_target_tokens(tok: lexer.Token, shell: str) -> list[str]:
+def _expand_target_tokens(tok: lexer.Token, shell: str) -> list[lexer.Token]:
     if shell == "ps":
-        return [t.value for t in lexer.expand_ps_target_tokens(tok) if t.value.strip()]
-    return [tok.value] if tok.value.strip() else []
+        return [t for t in lexer.expand_ps_target_tokens(tok) if t.value.strip()]
+    return [tok] if tok.value.strip() else []
 
 
 def _collect_ps_colon_or_list_targets(
@@ -311,9 +354,9 @@ def _collect_ps_colon_or_list_targets(
     args: list[lexer.Token],
     idx: int,
     has_colon: bool,
-) -> tuple[list[str], int]:
+) -> tuple[list[lexer.Token], int]:
     """Collect PowerShell -Path targets for either colon-bound or space-separated forms."""
-    out: list[str] = []
+    out: list[lexer.Token] = []
     if has_colon:
         val_tok = lexer.split_ps_colon_value(tok)
         if val_tok is not None:
@@ -368,17 +411,37 @@ def _collect_ps_colon_or_list_targets(
     return out, i
 
 
-def _any_target_secret(targets: list[str], base_cwd: str | None, environ: dict[str, str]) -> bool:
+def _any_target_secret(
+    targets: list[lexer.Token],
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> bool:
+    for t in targets:
+        if is_secret_path(t.value, base_cwd, environ):
+            return True
+    return False
+
+
+def _any_raw_secret(
+    targets: list[str],
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> bool:
     for t in targets:
         if is_secret_path(t, base_cwd, environ):
             return True
     return False
 
 
-def _extract_direct_reader_targets(seg: lexer.CommandSegment) -> list[str]:
+def _extract_direct_reader_targets(
+    seg: lexer.CommandSegment,
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> tuple[list[lexer.Token], bool]:
     cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
     short_val_flags, long_val_flags = _DIRECT_VAL_FLAGS_BY_CMD.get(cmd, (frozenset(), frozenset()))
-    targets: list[str] = []
+    targets: list[lexer.Token] = []
+    args_ok = True
     args = seg.tokens[1:]
     i = 0
     positional_only = False
@@ -401,10 +464,29 @@ def _extract_direct_reader_targets(seg: lexer.CommandSegment) -> list[str]:
                 or (len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl)))
             ):
                 more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                if not more:
+                    args_ok = False
                 targets.extend(more)
                 i = next_i
                 continue
+            if sep and seg.shell == "ps":
+                val_tok = lexer.split_ps_colon_value(tok)
+                if val_tok is not None:
+                    for sub in _expand_target_tokens(val_tok, "ps"):
+                        if not _is_secret_target_resolved(sub, "ps", environ):
+                            args_ok = False
+                        elif nl in ("filter", "include") and is_secret_path(sub.value, base_cwd, environ):
+                            args_ok = False
+                i += 1
+                continue
             if not sep and "=" not in v and (v in short_val_flags or vl in long_val_flags):
+                if i + 1 < len(args):
+                    val_tok = args[i + 1]
+                    for sub in _expand_target_tokens(val_tok, seg.shell):
+                        if not _is_secret_target_resolved(sub, seg.shell, environ):
+                            args_ok = False
+                        elif vl in ("-filter", "-include") and is_secret_path(sub.value, base_cwd, environ):
+                            args_ok = False
                 i += 2
                 continue
             i += 1
@@ -414,14 +496,14 @@ def _extract_direct_reader_targets(seg: lexer.CommandSegment) -> list[str]:
             continue
         targets.extend(_expand_target_tokens(tok, seg.shell))
         i += 1
-    return targets
+    return targets, args_ok
 
 
-def _extract_grep_targets(seg: lexer.CommandSegment) -> list[str]:
+def _extract_grep_targets(seg: lexer.CommandSegment) -> tuple[list[lexer.Token], bool]:
     cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
     args = seg.tokens[1:]
-    targets: list[str] = []
-    positionals: list[str] = []
+    targets: list[lexer.Token] = []
+    positionals: list[lexer.Token] = []
     has_explicit_pattern = False
 
     i = 0
@@ -440,9 +522,9 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> list[str]:
                     has_explicit_pattern = True
                 elif vl.startswith("/g:"):
                     has_explicit_pattern = True
-                    targets.append(v[3:])
+                    targets.append(lexer.Token(v[3:], v[3:], False, ""))
                 elif vl.startswith("/f:"):
-                    targets.append(v[3:])
+                    targets.append(lexer.Token(v[3:], v[3:], False, ""))
                 elif vl == "/c" and i + 1 < len(args):
                     has_explicit_pattern = True
                     i += 2
@@ -450,7 +532,7 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> list[str]:
                 elif vl in ("/g", "/f") and i + 1 < len(args):
                     if vl == "/g":
                         has_explicit_pattern = True
-                    targets.append(args[i + 1].value)
+                    targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
                     i += 2
                     continue
                 elif vl == "/d" and i + 1 < len(args):
@@ -471,17 +553,18 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> list[str]:
                 if v == "-f" or vl == "--file":
                     has_explicit_pattern = True
                     if i + 1 < len(args):
-                        targets.append(args[i + 1].value)
+                        targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
                     i += 2
                     continue
                 if v.startswith("-f") and len(v) > 2:
                     has_explicit_pattern = True
-                    targets.append(v[2:])
+                    targets.append(lexer.Token(v[2:], v[2:], False, ""))
                     i += 1
                     continue
                 if vl.startswith("--file="):
                     has_explicit_pattern = True
-                    targets.append(v.split("=", 1)[1])
+                    rhs = v.split("=", 1)[1]
+                    targets.append(lexer.Token(rhs, rhs, False, ""))
                     i += 1
                     continue
                 if "=" not in v and (v in _GREP_SHORT_VALUE_FLAGS or vl in _GREP_LONG_VALUE_FLAGS):
@@ -497,14 +580,19 @@ def _extract_grep_targets(seg: lexer.CommandSegment) -> list[str]:
         targets.extend(positionals)
     elif len(positionals) >= 2:
         targets.extend(positionals[1:])
-    return targets
+    return targets, True
 
 
-def _extract_sls_targets(seg: lexer.CommandSegment) -> list[str]:
+def _extract_sls_targets(
+    seg: lexer.CommandSegment,
+    base_cwd: str | None,
+    environ: dict[str, str],
+) -> tuple[list[lexer.Token], bool]:
     args = seg.tokens[1:]
-    targets: list[str] = []
-    positionals: list[str] = []
+    targets: list[lexer.Token] = []
+    positionals: list[lexer.Token] = []
     has_pattern = False
+    args_ok = True
 
     i = 0
     while i < len(args):
@@ -524,10 +612,28 @@ def _extract_sls_targets(seg: lexer.CommandSegment) -> list[str]:
                 len(nl) >= 2 and ("path".startswith(nl) or "literalpath".startswith(nl))
             ):
                 more, next_i = _collect_ps_colon_or_list_targets(tok, args, i, bool(sep))
+                if not more:
+                    args_ok = False
                 targets.extend(more)
                 i = next_i
                 continue
+            if sep and nl == "include":
+                val_tok = lexer.split_ps_colon_value(tok)
+                if val_tok is not None:
+                    for sub in _expand_target_tokens(val_tok, "ps"):
+                        if not _is_secret_target_resolved(sub, "ps", environ) or is_secret_path(
+                            sub.value, base_cwd, environ
+                        ):
+                            args_ok = False
+                i += 1
+                continue
             if not sep and nl in ("encoding", "context", "include", "exclude", "culture"):
+                if nl == "include" and i + 1 < len(args):
+                    for sub in _expand_target_tokens(args[i + 1], "ps"):
+                        if not _is_secret_target_resolved(sub, "ps", environ) or is_secret_path(
+                            sub.value, base_cwd, environ
+                        ):
+                            args_ok = False
                 i += 2
                 continue
             i += 1
@@ -540,13 +646,16 @@ def _extract_sls_targets(seg: lexer.CommandSegment) -> list[str]:
         targets.extend(positionals)
     elif len(positionals) >= 2:
         targets.extend(positionals[1:])
-    return targets
+    return targets, args_ok
 
 
-def _extract_sed_awk_targets(seg: lexer.CommandSegment, is_sed: bool) -> list[str]:
+def _extract_sed_awk_targets(
+    seg: lexer.CommandSegment,
+    is_sed: bool,
+) -> tuple[list[lexer.Token], bool]:
     args = seg.tokens[1:]
-    targets: list[str] = []
-    positionals: list[str] = []
+    targets: list[lexer.Token] = []
+    positionals: list[lexer.Token] = []
     has_explicit_prog = False
 
     i = 0
@@ -572,17 +681,18 @@ def _extract_sed_awk_targets(seg: lexer.CommandSegment, is_sed: bool) -> list[st
             if v == "-f" or vl == "--file":
                 has_explicit_prog = True
                 if i + 1 < len(args):
-                    targets.append(args[i + 1].value)
+                    targets.extend(_expand_target_tokens(args[i + 1], seg.shell))
                 i += 2
                 continue
             if v.startswith("-f") and len(v) > 2:
                 has_explicit_prog = True
-                targets.append(v[2:])
+                targets.append(lexer.Token(v[2:], v[2:], False, ""))
                 i += 1
                 continue
             if vl.startswith("--file="):
                 has_explicit_prog = True
-                targets.append(v.split("=", 1)[1])
+                rhs = v.split("=", 1)[1]
+                targets.append(lexer.Token(rhs, rhs, False, ""))
                 i += 1
                 continue
             if not is_sed and (v in ("-v", "-F") or vl in ("--assign", "--field-separator")):
@@ -597,36 +707,47 @@ def _extract_sed_awk_targets(seg: lexer.CommandSegment, is_sed: bool) -> list[st
         targets.extend(positionals)
     elif len(positionals) >= 2:
         targets.extend(positionals[1:])
-    return targets
+    return targets, True
 
 
-def _extract_certutil_targets(seg: lexer.CommandSegment) -> list[str]:
+def _extract_certutil_targets(
+    seg: lexer.CommandSegment,
+    environ: dict[str, str],
+) -> tuple[list[lexer.Token], bool]:
     args = seg.tokens[1:]
     is_read_mode = False
-    targets: list[str] = []
+    targets: list[lexer.Token] = []
+    args_ok = True
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if vl.startswith(("-", "/")):
+        if not tok.quoted and vl.startswith(("-", "/")):
             sw = vl[1:]
             if sw in ("dump", "encode", "encodehex"):
                 is_read_mode = True
             continue
-        targets.append(v)
-    return targets if is_read_mode else []
+        expanded = _expand_target_tokens(tok, seg.shell)
+        if not is_read_mode:
+            for sub in expanded:
+                if not _is_secret_target_resolved(sub, seg.shell, environ):
+                    args_ok = False
+        targets.extend(expanded)
+    return (targets if is_read_mode else []), args_ok
 
 
-def _extract_copy_to_con_targets(seg: lexer.CommandSegment) -> list[str]:
+def _extract_copy_to_con_targets(
+    seg: lexer.CommandSegment,
+    environ: dict[str, str],
+) -> tuple[list[lexer.Token], bool]:
     args = seg.tokens[1:]
-    sources: list[str] = []
-    destination: str = ""
-    positionals: list[str] = []
+    sources: list[lexer.Token] = []
+    dest_tok: lexer.Token | None = None
+    positionals: list[lexer.Token] = []
 
     i = 0
     while i < len(args):
         tok = args[i]
         v = tok.value
-        vl = v.lower()
         if not tok.quoted and seg.shell == "ps" and tok.raw.strip() == ",":
             i += 1
             continue
@@ -642,10 +763,10 @@ def _extract_copy_to_con_targets(seg: lexer.CommandSegment) -> list[str]:
                 continue
             if len(nl) >= 2 and "destination".startswith(nl):
                 if sep:
-                    destination = val
+                    dest_tok = lexer.split_ps_colon_value(tok)
                     i += 1
                 elif i + 1 < len(args):
-                    destination = args[i + 1].value
+                    dest_tok = args[i + 1]
                     i += 2
                 else:
                     i += 1
@@ -658,15 +779,21 @@ def _extract_copy_to_con_targets(seg: lexer.CommandSegment) -> list[str]:
         positionals.extend(_expand_target_tokens(tok, seg.shell))
         i += 1
 
-    if not destination and len(positionals) >= 2:
-        destination = positionals[-1]
+    if dest_tok is None and len(positionals) >= 2:
+        dest_tok = positionals[-1]
         sources.extend(positionals[:-1])
-    elif destination:
+    elif dest_tok is not None:
         sources.extend(positionals)
 
-    if destination and _CON_DEVICE_RE.match(destination.strip()):
-        return sources
-    return []
+    if dest_tok is not None:
+        dest_expanded = _expand_target_tokens(dest_tok, seg.shell)
+        if not dest_expanded or any(
+            not _is_secret_target_resolved(dt, seg.shell, environ) for dt in dest_expanded
+        ):
+            return [], False
+        if any(_CON_DEVICE_RE.match(dt.value.strip()) for dt in dest_expanded):
+            return sources, True
+    return [], True
 
 
 def _check_ps_var_path(
@@ -833,31 +960,53 @@ def evaluate(
         eff_base = _resolve_effective_base(seg.cwd_override, unit_base, environ)
 
         # Input redirection targets (< .env)
-        if seg.redirs_in and _any_target_secret(seg.redirs_in, eff_base, environ):
+        if seg.redirs_in and _any_raw_secret(seg.redirs_in, eff_base, environ):
             return _SECRET_HIT
 
         if not seg.tokens:
             continue
         cmd = lexer.normalize_cmd_name(seg.tokens[0].value)
 
-        targets: list[str] = []
+        is_reader = False
+        is_direct_reader = False
+        targets: list[lexer.Token] = []
+        args_ok = True
         if cmd in _DIRECT_READERS:
-            targets = _extract_direct_reader_targets(seg)
+            is_reader = True
+            is_direct_reader = True
+            targets, args_ok = _extract_direct_reader_targets(seg, eff_base, environ)
         elif cmd in _GREP_LIKE:
-            targets = _extract_grep_targets(seg)
+            is_reader = True
+            targets, args_ok = _extract_grep_targets(seg)
         elif cmd in _SLS_LIKE:
-            targets = _extract_sls_targets(seg)
+            is_reader = True
+            targets, args_ok = _extract_sls_targets(seg, eff_base, environ)
         elif cmd in _SED_LIKE:
-            targets = _extract_sed_awk_targets(seg, is_sed=True)
+            is_reader = True
+            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=True)
         elif cmd in _AWK_LIKE:
-            targets = _extract_sed_awk_targets(seg, is_sed=False)
+            is_reader = True
+            targets, args_ok = _extract_sed_awk_targets(seg, is_sed=False)
         elif cmd == "certutil":
-            targets = _extract_certutil_targets(seg)
+            is_reader = True
+            targets, args_ok = _extract_certutil_targets(seg, environ)
         elif cmd in _COPY_READERS:
-            targets = _extract_copy_to_con_targets(seg)
+            is_reader = True
+            targets, args_ok = _extract_copy_to_con_targets(seg, environ)
 
         if targets and _any_target_secret(targets, eff_base, environ):
             return _SECRET_HIT
+
+        if is_reader and args_ok and not seg.has_splat:
+            redirs_ok = all(
+                _is_secret_target_resolved(lexer.Token(r, r, False, ""), seg.shell, environ)
+                for r in seg.redirs_in
+            )
+            targets_ok = all(
+                _is_secret_target_resolved(t, seg.shell, environ) for t in targets
+            )
+            if redirs_ok and targets_ok and (not is_direct_reader or bool(targets)):
+                seg.verified_secret_safe = True
 
     # PowerShell expression readers: [IO.File]::ReadAll* and ${path}
     for raw_text, shell, cwd_override in plan.raw_texts:

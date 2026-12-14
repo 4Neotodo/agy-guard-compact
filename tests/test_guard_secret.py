@@ -227,6 +227,120 @@ class TestGuardSecret(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
 
+    def test_r3_n4_dynamic_targets_n6_for_limits_and_n7_call_redirs(self) -> None:
+        from agc.guard import lexer
+
+        # N4: Dynamic/unresolved reader targets must NEVER be exempted by A-TRIP
+        dynamic_cases = (
+            "gc (Join-Path . .env)",
+            "Get-Content -Path (Join-Path $PWD '.env')",
+            "Get-Content -LiteralPath (Join-Path $PWD '.env')",
+            "gc (Resolve-Path .env)",
+            'gc "$(Join-Path . .env)"',
+            "gc (Get-Item .env).FullName",
+            "gc .env.example, (Join-Path . .env)",
+            r"Get-Content -Path .\* -Include .env",
+            "rg KEY (Join-Path . .env)",
+            "Select-String -Pattern KEY -Path (Join-Path . .env)",
+            "certutil -dump (Join-Path . .env)",
+        )
+        for cmd in dynamic_cases:
+            for mcp in (False, True):
+                res = self._run(cmd, origin_mcp=mcp)
+                self.assertIsNotNone(res, f"Expected hit for dynamic target ({mcp=}): {cmd}")
+                self.assertIn(
+                    res["decision"],
+                    ("deny", "force_ask"),
+                    f"Unexpected decision for {cmd}: {res!r}",
+                )
+                self.assertTrue(
+                    "D-SECRET cmd#" in res["reason"] or "A-TRIP cmd#" in res["reason"],
+                    f"Expected D-SECRET or A-TRIP for {cmd} ({mcp=}), got {res!r}",
+                )
+
+        # Static non-secret targets & regex search patterns remain 0-byte passthrough
+        for safe_cmd in (
+            "gc README.md",
+            "Get-Content .env.example",
+            "gc ('README' + '.md')",
+            "rg '(foo|bar)$' src/",
+            "awk '{print $1}' .env.example",
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+            self.assertIsNone(self._run(safe_cmd, origin_mcp=True), f"mcp {safe_cmd}")
+
+        # N6: cmd FOR static list up to 64 items inspected; >64 emits A-UNCHK and never sets expanded_wrapper
+        cmd_17 = 'cmd /c "for %i in (f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 .env) do type %i"'
+        self._assert_secret_deny(cmd_17, origin_mcp=False)
+        self._assert_secret_deny(cmd_17, origin_mcp=True)
+
+        items_64_env = " ".join([*(f"f{i}" for i in range(63)), ".env"])
+        self._assert_secret_deny(f'cmd /c "for %i in ({items_64_env}) do type %i"')
+
+        items_70_prefix_env = " ".join(["f0", ".env", *(f"f{i}" for i in range(2, 70))])
+        self._assert_secret_deny(f'cmd /c "for %i in ({items_70_prefix_env}) do type %i"')
+
+        items_70_safe = " ".join(f"f{i}" for i in range(70))
+        cmd_70 = f'cmd /c "for %i in ({items_70_safe}) do type %i"'
+        for mcp in (False, True):
+            res_70 = self._run(cmd_70, origin_mcp=mcp)
+            self.assertIsNotNone(res_70, f"Expected A-UNCHK for 70-item FOR ({mcp=})")
+            self.assertEqual(res_70["decision"], "force_ask")
+            self.assertIn("A-UNCHK cmd#1:", res_70["reason"])
+
+        plan_70 = lexer.expand_command(f"for %i in ({items_70_safe}) do type %i", shell="cmd")
+        self.assertTrue(plan_70.uncheckable_notes)
+        self.assertFalse(plan_70.segments[0].expanded_wrapper)
+
+        nested_10x10 = (
+            'cmd /c "for %i in (a b c d e f g h i j) do '
+            'for %j in (0 1 2 3 4 5 6 7 8 9) do type %i%j"'
+        )
+        res_nested = self._run(nested_10x10)
+        self.assertIsNotNone(res_nested)
+        self.assertEqual(res_nested["decision"], "force_ask")
+        self.assertIn("A-UNCHK cmd#1:", res_nested["reason"])
+
+        self.assertIsNone(self._run('cmd /c "for %i in (f0 f1 f2 f3 f4) do type %i"'))
+
+        # R3-ADV-G2: cmd FOR /R static set & limit enforcement
+        self._assert_secret_deny('cmd /c "for /r %i in (.env) do type %i"', origin_mcp=False)
+        self._assert_secret_deny('cmd /c "for /r . %i in (.env) do type %i"', origin_mcp=True)
+        res_for_r_70 = self._run(f'cmd /c "for /r . %i in ({items_70_safe}) do type %i"')
+        self.assertIsNotNone(res_for_r_70)
+        self.assertEqual(res_for_r_70["decision"], "force_ask")
+        self.assertIn("A-UNCHK cmd#1:", res_for_r_70["reason"])
+        self.assertIsNone(self._run('cmd /c "for /r . %i in (README.md) do type %i"'))
+
+        # N7: cmd CALL wrapper (case-insensitive, chained) + adjacent redirections
+        for cmd in (
+            'cmd /c "call type .env>out.txt"',
+            'cmd /c "CALL CALL type .env>out.txt"',
+            'cmd /c "call c^all type .env>>out.txt"',
+            'cmd /c "call type .env 2>&1"',
+            'cmd /c "call type<.env"',
+        ):
+            self._assert_secret_deny(cmd)
+
+        for trip_cmd in (
+            'cmd /c "call xrun type .env>out.txt"',
+            'cmd /c "call xrun type id_ed25519>out.txt"',
+            'cmd /c "call xrun type key.p12>out.txt"',
+            'cmd /c "call xrun type .env 1>out.txt"',
+            'cmd /c "call xrun type .env 2>err.txt"',
+        ):
+            res_t = self._run(trip_cmd)
+            self.assertIsNotNone(res_t, trip_cmd)
+            self.assertEqual(res_t["decision"], "force_ask", f"{trip_cmd}: {res_t!r}")
+            self.assertIn("A-TRIP cmd#1:", res_t["reason"], f"{trip_cmd}: {res_t!r}")
+
+        for safe_call in (
+            'cmd /c "call echo hello>out.txt"',
+            "call echo hello>out.txt",
+        ):
+            self.assertIsNone(self._run(safe_call), safe_call)
+            self.assertIsNone(self._run(safe_call, origin_mcp=True), f"mcp {safe_call}")
+
 
 if __name__ == "__main__":
     unittest.main()

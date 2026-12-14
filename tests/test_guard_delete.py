@@ -632,6 +632,15 @@ class TestGuardDelete(IsolatedTestCase):
         self.assertIsNone(self._run('cmd /c "if exist C:\\Nope echo ok"'))
         self.assertIsNone(self._run('cmd /c "for %i in (a b) do echo %i"'))
 
+    def test_r3_n4_dynamic_delete_args_and_double_quoted_concat_never_exempted(self) -> None:
+        self._assert_hit(self._run('Remove-Item -r ("$dir" + "\\sub")'), "force_ask", "A-UNRES")
+        self._assert_hit(self._run("Remove-Item -WhatIf @splat"), "force_ask", "A-UNRES")
+        self._assert_hit(
+            self._run(r"Remove-Item (echo -Recurse) C:\Outside"),
+            "force_ask",
+            "A-TRIP",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

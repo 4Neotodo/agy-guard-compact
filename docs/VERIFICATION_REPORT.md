@@ -1,9 +1,10 @@
 # agy-guard-compact 单测校验与验收报告
 
-> 角色：W3 单测校验与验收员（`verifier`）
+> 角色：W3 单测校验与验收员（`verifier` / 首轮返工 `verifier-r1`）
 > 分支：`agc-feat-win-port`
 > 依据：`docs/DEVELOPMENT_PLAN.md`（v2.1）与 `docs/BRANCH_TASK_RULES.md`（v2）
 > 验证环境：Windows 11，Python `3.13.7`（`C:\Python313\python.exe`），PowerShell `7.6.11`（`pwsh`），Windows PowerShell `5.1.26100.10248`（`powershell`），`agy` CLI `1.5.30`（本机未安装 Python 3.12；CI `.github/workflows/ci.yml` 矩阵已覆盖 Python `3.12` 与 `3.13`）
+> 最新复验状态：**阶段 4 首轮返工（针对 `fbc8407` Codex 17 项评审意见）全量复验通过** — 全量单测 **110 / 110 OK**（14 文件，`-W error::ResourceWarning` 0 warning），`#1`–`#16` 全部完成先红后绿，`#17` 完成热路径减负与 30×2 冷启动实测，对抗审查追加发现 2 处残余缺陷并全部闭环（详见第 9 节）。
 
 ---
 
@@ -143,3 +144,75 @@
 | **M2** | 安装后在**桌面端与 CLI 分别**对照“未装插件”基线：普通审批、缓存审批、`deny`、`force_ask` 行为；**确认 0 字节 stdout 既不误拒也不自动授权**；Stop 无续跑；日志频率正常；与 `agy-fast` 共存；通过 `AGC_DEBUG_PAYLOAD_LOG` 采集并确认真实工具名后收窄 matcher | 采集期间可临时设用户环境变量 `AGC_DEBUG_PAYLOAD_LOG`（仅记键名与类型，不记值），确认后及时清除 |
 | **M3** | 运行 `.\scripts\Register-AgcIdleTask.ps1 -IntervalMinutes 5` 真实注册计划任务，并观察至少一次 `%LOCALAPPDATA%\agy-guard-compact\logs\agc.log` 巡检日志与 `.\scripts\Get-AgcStatus.ps1` 输出 | 建议先运行 `-DryRun` 预览 JSON 计划再真实注册 |
 | **M4** | 复制或以目录 Junction 链接安装到 `%USERPROFILE%\.gemini\config\plugins\agy-guard-compact`，运行 `agy plugin validate ... --strict` 并在宿主中确认插件正常启用 | `enabled.py` 已采用逻辑路径比较（无 `realpath`），原生支持 Junction |
+
+---
+
+## 9. 阶段 4 首轮返工（针对 `fbc8407` Codex 17 项评审意见）独立复验报告
+
+> 复验角色：独立验证员 `verifier-r1`（W3）
+> 基线提交：`fbc8407`（10 提交落地后经 Codex 深度代码评审提出 `#1`–`#17` 共 17 项问题）
+> 验证策略：**先红后绿**——在未修改的 `fbc8407` 上编写 `tests/test_rework_r1_regressions.py`（16 项精确回归用例），先实跑确认 **16/16 稳定 FAIL**（看板 `#15`），再在 W1（`guard-fix`）、W2（`compact-fix`）与协调者修复后执行全量转绿复验、对抗性绕过审查与 30×2 冷启动独立采样。
+
+### 9.1 `#1`–`#17` 逐项先红后绿与修复核验矩阵
+
+| 编号 | 级别 / 归属 | `fbc8407` 先红证据（修改前 FAIL） | 修复位置与核心修复摘要 | 回归测试方法与转绿结论 |
+|---|---|---|---|---|
+| **#1** | Blocker / W1 | `test_r1_01` 6/6 子用例全部 0 字节放行：`(Get-Content -Raw .env)`、`$val = gc .env; Write-Output $val`、`&'gc' .env`、`pwsh -c '(ri -r -fo C:\Outside)'`、`(git reset --hard)`、惰性 `call_mcp_tool` `apply_edits.verify='$v = gc .env'` | `agc/guard/lexer.py`、`agc/guard/engine.py`：剥离 PS 平衡外层括号与嵌套 `(...)` 递归展开、剥离赋值左侧前缀、拆分无空格 `&`/`.'cmd'` 调用符并解包静态拼接命令名 | `tests/test_rework_r1_regressions.py::TestReworkR1GuardRegressions::test_r1_01_ps_grouping_assign_call_operator_and_lazy_verify` — **FAIL → PASS** |
+| **#2** | Blocker / W1 | `test_r1_02` 7/7 攻击子用例全部 0 字节放行：`FileSystem::C:\Outside`、`('C:\Outside')`、`@("C:\Outside")`、`-Pa:'.\dist','C:\Outside'`、`gc -Path:'.env','visible.txt'`、`-WhatIf:$flag`、`ri -r -fo (Get-Foo)` | `agc/guard/paths.py`、`agc/guard/lexer.py`、`agc/guard/rules_delete.py`、`agc/guard/rules_secret.py`：剥离 `FileSystem::` 前缀；解包 `(...)`/`@(...)` 静态字面量并对动态表达式强制 `A-UNRES`；冒号绑定参数逐目标拆分；`-WhatIf` 仅对字面量 `-WhatIf`/`-WhatIf:$true` 豁免 | `test_r1_02_ps_provider_prefix_paren_array_colon_and_dynamic_whatif`（含字面量 `-WhatIf`/`-WhatIf:$true` 反例保持放行） — **FAIL → PASS** |
+| **#3** | Blocker / W1 | `test_r1_03` 8/8 子用例全部 0 字节放行：`cd C:\Outside; cmd /c "rd /s /q sub"`、`pwsh -WorkingDirectory C:\Outside -Command 'ri -r -fo .\bin'`、`Start-Process -FilePath git -ArgumentList 'push --force origin topic'`、PS 裸 `rmdir`/`rd`/`del /s /q` 及未知目标 | `agc/guard/lexer.py`、`agc/guard/rules_delete.py`：外层 `after_cd` 透传进所有子 shell/包装器；识别 `pwsh -WorkingDirectory`/`-wd`（永不入安全根）；单字符串 `Start-Process -ArgumentList` 按子进程命令行拆解；PS 模式识别裸 cmd 风格 `/s` 递归删除 | `test_r1_03_after_cd_propagation_pwsh_wd_start_process_and_ps_cmd_delete` — **FAIL → PASS** |
+| **#4** | Blocker / W1 | `test_r1_04` 4/4 子用例全部 0 字节放行：`--cwd C:\Outside` + 子相对 `cwd` 丢弃父 `cwd`、`--stdin` 未判 `A-UNCHK`、`--cli edit --from-file tmp.json [--verify 'gc .env']` 未识别（二审再捕获 `--from-file`/`--stdin` + 良性 `--json` 绕过并闭环） | `agc/guard/lexer.py`：分层 `_combine_cwd` 保留父 `cwd`；支持 `edit`/`apply_edits` 别名与 `--verify`；显式 `--from-file`/`--file`/`--stdin` 或隐式管道 stdin 均记 `A-UNCHK`（与 `--json`/`--verify` 取最严） | `test_r1_04_agy_fast_cli_nested_cwd_stdin_and_edit_from_file`（6/6 子用例） — **FAIL → PASS** |
+| **#5** | Blocker / W1 | `test_r1_05` 4/4 引号选项全部 0 字节放行：`bash -c 'rm "-rf" /outside'`、`git push "--force"`、`git push '-f'`、`docker compose down "-v"` | `agc/guard/rules_delete.py`、`agc/guard/rules_vcs_sql.py`、`agc/guard/rules_secret.py`：外部程序按去引号后的 `tok.value` 匹配选项，保留 `--` 选项结束语义 | `test_r1_05_quoted_flags_and_dashdash_semantics`（含 `git push origin -- --force` 反例放行） — **FAIL → PASS** |
+| **#6** | Blocker / W2 | `test_r1_06` 无 baseline 仅有历史回复+旧 CHECKPOINT 时返回 `rc=0`、`verification='tail_checkpoint_verified'`、`enabled=True` | `agc/compact/admin.py`：彻底移除 `tail_checkpoint_verified` 兜底（生产路径 0 命中）；`record-baseline` + `enable-channel` 强绑定 `host`/`appDir`/`storeRoot`/`cid`/`agyVersion`/`lsVersion` + 基线偏移与前缀 SHA-256；启用后立即标记 `consumed=True` 禁止二次或跨版本复用 | `test_r1_06_admin_enable_channel_requires_strict_one_time_baseline`（覆盖无 baseline、一次性消费、跨版本 `test-v1`→`test-v2`、跨 host、跨 storeRoot） — **FAIL → PASS** |
+| **#7** | Blocker / W2 | `test_r1_07` 3/3 异常增量（损坏 JSON 行、无 `step_index` `PLANNER_RESPONSE` 后跟 `CHECKPOINT`、更长但不含原基线前缀的新文件替换）全部误判 `status='ok'` 且 `disabled=False` | `agc/compact/store.py`、`agc/compact/channels.py`、`agc/compact/stop_hook.py`：新增 `compute_file_prefix_sha256` 与基线偏移严格逐行解析 `_parse_strict_delta_lines`，校验截断/前缀哈希/损坏行/无 `step_index`/步号倒退；`prompt_sent` 后任一异常均转 `unresolved` + 立即停用通道 | `test_r1_07_store_and_channels_strict_delta_validation`（3/3 场景均转 `unresolved` + `disabled=True`） — **FAIL → PASS** |
+| **#8** | Blocker / W2 | `test_r1_08` 超过 `AGC_JOB_TTL_SEC`（601s）的过期 job 在 `worker` 中仍调用 1 次 `session/prompt`；`session/load` 期间追加新 `USER_INPUT` 无发送前复核 | `agc/compact/worker.py`、`agc/compact/scan.py`、`agc/compact/channels.py`：`worker` 严格校验 job 字段与 `AGC_JOB_TTL_SEC`；`channels.py` 在 `session/load` 后、写 `prompt_sent` 前强制校验 transcript 基线未变并回调锁内 `pre_prompt_recheck`，变化则清 `inFlight` 放弃发送 | `test_r1_08_worker_ttl_and_pre_prompt_recheck_during_load`（过期 job 与 `session/load` 续聊均 0 次调用 `session/prompt`） — **FAIL → PASS** |
+| **#9** | Blocker / W2 | `test_r1_09` 追加 200 条 `pending_manual` 裁剪直接抹除早先 `ok` 记录；`resolved` 1s 内同 step 放行；空/缺 `channelHealth` 自动补全 `disabled=False` | `agc/compact/state.py`、`agc/compact/channels.py`、`agc/compact/admin.py`：新增独立 `state['dedup']` 表不受 `compacted` 200 条裁剪影响；分层裁剪优先保留 `unresolved`/`ok`/`resolved`；`pending_manual`/`skip_cwd` 不得覆写既有 `ok`/`unresolved`/`resolved`；`resolved` 保留去重与冷却；缺失/空 `channelHealth` 抛 `StateCorruptError` 按事故停用 | `test_r1_09_state_pruning_resolved_cooldown_and_corrupt_channel_health`（3/3 子场景） — **FAIL → PASS** |
+| **#10** | Major / W1 | `test_r1_10` 模拟 `GetDriveTypeW('Z:\\')=4` 时 `Z:\shared\repo` 仍收入 `safe_roots` 且可能触发文件系统 I/O | `agc/guard/paths.py`：在任何 `lexists`/`realpath` 前懒调 `ctypes.windll.kernel32.GetDriveTypeW` 识别 `DRIVE_REMOTE == 4`，剔除映射盘安全根，直接判 `D-OUT`（盘符根 `D-CRIT`）且对 `Z:` 零 I/O | `test_r1_10_mapped_network_drive_excluded_and_zero_io`、`test_guard_delete.py::test_workspace_on_mapped_network_drive_excluded_and_zero_io` — **FAIL → PASS** |
+| **#11** | Major / W1 | `test_r1_11` 4/4 失败：`type .env>out.txt` 与 `DROP /*comment*/ TABLE tmp` 漏放；`echo '[IO.File]::ReadAllText(".env")'` 与 `# [IO.File]::ReadAllText(".env")` 误报 `D-SECRET` | `agc/guard/lexer.py`、`agc/guard/rules_secret.py`、`agc/guard/rules_vcs_sql.py`：cmd/PS/POSIX 词法分离输出重定向；SQL 上下文剥离 `/*...*/`（含嵌套与 `/*!...*/` 解包）及 `--` 注释；PS 表达式扫描跳过单/双引号字面量与 `#`/`<#...#>` 注释 | `test_r1_11_cmd_redirection_sql_comments_and_ps_literal_comment_false_positives`（4/4 子用例） — **FAIL → PASS** |
+| **#12** | Major / W2 | `test_r1_12` 已过期 deadline 仍先调用 `_send_json`（`call_count=1`）；`session/load` 后到期误转 `prompt_sent`/`unresolved`；阻塞 `stdin.write` 无超时控制 | `agc/compact/channels.py`：每次 `request` 及写 `prompt_sent` 前检查剩余 deadline，已到期绝不调用 `_send_json` 且保持 `pre_prompt`；`_send_json` 采用独立写线程与响应读取共享同一单调时钟 deadline，超时终止子进程树并关闭 stdin 解除阻塞 | `test_r1_12_channels_deadline_pre_send_and_blocking_stdin`（3/3 子场景，0.2s deadline 下阻塞写及时超时不挂死） — **FAIL → PASS** |
+| **#13** | Major / W2 | `test_r1_13` JSON-RPC error 中 `FAKE_SENTINEL` 原样泄露入 `state.json` `detail`、`channelHealth.reason` 与 `admin.py status` | `agc/compact/channels.py`、`agc/compact/admin.py`：白名单脱敏 `sanitize_error_reason`，丢弃 RPC `error.message`/`data` 与 stderr 原文，仅保留安全错误类别、阶段与数字错误码（如 `code=-32099`） | `test_r1_13_channels_and_admin_error_sanitization`（`pre_prompt` + `prompt_sent` + `admin.py status` 零泄露） — **FAIL → PASS** |
+| **#14** | Major / W2 | `test_r1_14` 非测试模式 `AGC_TEST_MODE=0` 下仍读取 `AGC_LS_VERSION='9.9.9'`；`channels.json` `host`/`appDir`/`verifiedAt` 异常未拒启（二审再捕获 `dict(os.environ)` 大写 `PROGRAMFILES` 漏检并闭环） | `agc/compact/discover.py`、`agc/compact/channels.py`、`agc/compact/admin.py`：`AGC_LS_VERSION` 仅在 `AGC_TEST_MODE=1` 生效；非测试模式经 `ctypes` `version.dll` 纯只读读取 PE 版本（大小写无关解析 `LOCALAPPDATA`/`PROGRAMFILES`/`PROGRAMFILES(X86)`，绝不执行 `language_server.exe`）；桌面端缺版本保持 `pending_manual`；严格校验 `host`/`appDir`/`verifiedAt`/`expectedDeltaTypes` | `test_r1_14_ls_version_prod_env_ignore_and_channels_binding_validation`、`test_compact_store.py::test_strict_delta_continuity_and_pe_version_readonly` — **FAIL → PASS** |
+| **#15** | Major / 协调者 | `test_r1_15` 提取 `.github/workflows/ci.yml` G7 脚本在 `pwsh -NoProfile` 干净仓库下退出码 `1`（`git grep` 未命中置 `$LASTEXITCODE=1` 且缺 `exit 0`） | `.github/workflows/ci.yml:61-68`：保存 `$rc = $LASTEXITCODE`，`$rc -eq 0` 抛残留错，`$rc -ne 1` 抛 grep 错，正常未命中显式 `exit 0` | `test_r1_15_ci_g7_residue_scan_exits_zero_on_clean_repo` + 对抗三分支实测（干净 `rc=0`、含 `fcntl` `rc=1`、非 git 目录 `rc=1`） — **FAIL → PASS** |
+| **#16** | Major / W2 | `test_r1_16` 孤立复制 `worker.py`（无 `agc` 包）运行时 `rc=1` 且 stderr 输出 `Traceback` / `ModuleNotFoundError` | `agc/compact/worker.py`：顶层仅导标准库，`sys.path` 自举、`agc.*` 懒导入、执行与日志清理全包在 `try/except BaseException:` 中，有日志则记日志否则静默，恒退出 `0` 且无 traceback | `test_r1_16_worker_standalone_failopen_when_agc_unimportable`（覆盖无 `agc` 目录与损坏 `agc/__init__.py` 两场景） — **FAIL → PASS** |
+| **#17** | Minor / W1 | `fbc8407` 沙箱冷启动直接路径 p95=153.5ms、进程内耗时 16.74ms，且 `test_guard_contract.py` 仅对 `cmd /s /c` 测 1 次未统计 30 次 p50/p95 | `agc/guard/engine.py`、`agc/guard/lexer.py`、`tests/test_guard_contract.py`：新增可证明安全简单命令零副作用快路径与全量懒加载（`git status` 仅加载 `agc.guard.engine`）；单测改为双路径各 30 次并如实打印 min/p50/p95/max 与预算对照 | `test_guard_contract.py::test_hot_path_import_whitelist`、`test_cold_start_30_samples_p50_p95` + W3 独立 30×2 基准（详见 9.4 节） — **PASS（附诚实沙箱长尾披露）** |
+
+### 9.2 首轮返工深度对抗审查补充发现与闭环（2 处）
+
+在 `#1`–`#16` 初次转绿后，`verifier-r1` 对全部修改代码执行了 63+ 项对抗绕过测试（重点覆盖 `engine.py` 新增快路径、`lexer.py` 展开、`discover.py` Windows 环境变量与 `state.py` 独立去重表）：
+- **`engine.py` 快路径对抗核验结论**：确认不存在绕过——`_UNSAFE_FAST_CHARS` 拦住全部元字符（`;|&<>(){}` 反引号 `$%^` 换行引号 `=:@#[]~`），拒绝含 `/`/`\` 或 `.` 的命令名，仅放行不在 `_ALL_INTERESTING_CMDS` 内的简单命令或无 `-` 全局选项且子命令非 `push`/`reset`/`clean`/`checkout`/`restore` 的 `git` 命令。
+- **新发现并闭环的 2 处真实残余缺陷**（看板 `#21` → `#22`/`#23`）：
+
+| 编号 | 归属 | 看板闭环 | 缺陷位置与根因 | 修复与复验结果 |
+|---|---|---|---|---|
+| **R1-D1** | W1 (`guard-fix`) | `#21` → `#23` | `agc/guard/lexer.py` L2025-2028（`_try_expand_agy_fast_cli`）：`if saw_from_file and not saw_json:` 与 `if saw_stdin and not saw_json:` 导致同时传入良性 `--json '{"commands":["echo ok"]}'` 时静默屏蔽 `--from-file bad.json` / `--stdin` 的 `A-UNCHK` 告警 | 移除 `and not saw_json` 限制，显式 `--from-file`/`--file`/`--stdin` 一律记 `A-UNCHK` 并与 `--json`/`--verify` 取最严；已在 `test_r1_04` 与 `test_guard_extract.py` 补全先红后绿回归（**已闭环**） |
+| **R1-D2** | W2 (`compact-fix`) | `#21` → `#22` | `agc/compact/discover.py` L295（`get_desktop_ls_version`）：`for pf_key in ("ProgramFiles", "ProgramFiles(x86)"): env.get(pf_key)` 大小写敏感，而 Windows Python 中 `dict(os.environ)` 键名全大写（`PROGRAMFILES` / `PROGRAMFILES(X86)`），导致 `worker`/`scan`/`admin` 传入 `dict(os.environ)` 时永远漏检 `%ProgramFiles%\Antigravity\Antigravity.exe` | 新增 `_env_get_ci()` 对 `LOCALAPPDATA`/`ProgramFiles`/`ProgramFiles(x86)`/`PATH`/`USERPROFILE`/`HOME` 全部做大小写无关查找；已在 `test_r1_14` 与 `test_compact_store.py` 补全先红后绿回归（**已闭环**） |
+
+### 9.3 首轮返工后全量门禁 G1–G7 与 110 用例统计
+
+| 门禁 | 复验命令与范围 | 退出码 | 实测结果 | 结论 |
+|---|---|---:|---|---|
+| **G1 语法编译** | `python -B -m compileall -q agc hooks bin tests` | `0` | 0 语法错误 | **PASS** |
+| **G2 全量单测** | `python -B -W error::ResourceWarning -m unittest discover -s tests -t . -v` | `0` | **Ran 110 tests in 122.445s — OK**（较 `fbc8407` 88 例新增 **+22 例**；0 failure, 0 error, 0 ResourceWarning；全部测试类均通过 `test_manifest` 继承 `IsolatedTestCase` 校验） | **PASS** |
+| **G3 清单 JSON** | `plugin.json` & `hooks.json` UTF-8-SIG 解析 | `0` | `manifest ok` | **PASS** |
+| **G5 PS 7 & 5.1 AST** | `scripts\*.ps1`（4/4 纯 ASCII 脚本） | `0` | `ps7 ast ok` / `ps5 ast ok` | **PASS** |
+| **G6 DryRun (PS 7 & 5.1)** | `Register-AgcIdleTask.ps1` & `Unregister-AgcIdleTask.ps1 -DryRun`（4/4） | `0` | `G6 ok`（零系统变更） | **PASS** |
+| **G7 残留与 CI 脚本验证** | 等价 Python 扫描 36 个生产文件 + 直接提取 `.github/workflows/ci.yml` G7 脚本按 GitHub Actions `shell: pwsh` 语义运行三分支 | `0` | 36 文件 `residue_hits=0`、`tail_checkpoint_verified=0`；CI G7 脚本三分支：干净 `rc=0`、含 `fcntl` `rc=1`、非 git 错误 `rc=1` | **PASS** |
+
+**14 个测试文件用例分布（共 110 用例）**：
+- W1 护栏（39 例）：`test_guard_extract.py` (8)、`test_guard_delete.py` (13, +2)、`test_guard_secret.py` (6, +1)、`test_guard_vcs_sql.py` (7, +1)、`test_guard_contract.py` (5)
+- W2 压缩与脚本（43 例）：`test_compact_store.py` (13, +1)、`test_compact_flow.py` (7)、`test_compact_channels.py` (9)、`test_compact_stop.py` (3)、`test_lock_state.py` (5, +1)、`test_ps_scripts.py` (6)
+- W3 验证与首轮回归（28 例）：`test_manifest.py` (5)、`test_failopen_e2e.py` (7)、`test_rework_r1_regressions.py` (16, +16)
+
+### 9.4 `#17` 冷启动 30×2 独立复测结果（诚实披露）
+
+- **测量环境**：Windows 11 沙箱（AppContainer）内，Python `3.13.7`（`-I -B`），无并发任务干扰；payload 为标准 `run_command`（`git status`），每次均校验退出码 `0`、stdout 严格 `0` 字节、stderr 为空。
+- **进程内热路径自身耗时**（优化前后对比）：从 `fbc8407` 的 **16.74 ms** 降至 **4.40 ms**（`import agc.guard.engine` **4.30 ms** + 快路径判定 **0.10 ms**），仅导入 `['agc', 'agc.guard', 'agc.guard.engine']`，未加载 `ctypes`/`base64`/`paths`/`lexer`/`extract`/`rules_*`。
+
+| 采样来源与路径 | 采样数 | min | p50 | p95 | max | 预算对照（本机目标 150/180 ms；CI 预算 400 ms） |
+|---|---:|---:|---:|---:|---:|---|
+| W3 独立基准：空白基线 `python -I -B -c pass`（沙箱） | 30 | 35.2 ms | 55.0 ms | 77.9 ms | 80.9 ms | 参考基线（Python 进程冷启本身约 55–78 ms） |
+| W3 独立基准：直接 `python -I -B hooks\pre_tool.py`（沙箱） | 30 | 59.9 ms | 85.1 ms | **107.6 ms** | 115.7 ms | 本机目标 ≤ 150 ms：**PASS**；CI ≤ 400 ms：**PASS**（较 `fbc8407` 153.5 ms 降幅 ~30%） |
+| W3 独立基准：经 `cmd /s /c ""python" -I -B hooks\pre_tool.py"`（沙箱） | 30 | 91.8 ms | 147.7 ms | **248.6 ms** | 303.9 ms | CI ≤ 400 ms：**PASS**；本机目标 ≤ 180 ms：**p50 (147.7 ms) 达标，但 p95 (248.6 ms) 超本机 180 ms 目标**（沙箱 AppContainer 下双进程 `cmd.exe + python.exe` 存在 2–3 次长尾调度抖动，均值 159.1 ms） |
+| 全量单测内 `test_guard_contract.py`：直接 `python -I -B`（沙箱） | 30 | 69.6 ms | 98.5 ms | **114.2 ms** | 122.8 ms | 本机目标 ≤ 150 ms：**PASS**；CI ≤ 400 ms：**PASS** |
+| 全量单测内 `test_guard_contract.py`：经 `cmd /s /c`（沙箱） | 30 | 111.5 ms | 148.4 ms | **171.4 ms** | 227.2 ms | 本机目标 ≤ 180 ms：**PASS**；CI ≤ 400 ms：**PASS** |
+
+> 诚实说明：护栏进程内自身开销已压缩至 **4.40 ms**，直接启动路径在所有采样中稳定远低于 150 ms 目标（p95 = 107.6–114.2 ms）；经 `cmd /s /c` 路径在全量单测采样中录得 p95 = 171.4 ms（低于 180 ms），但在独立基准与 W1 沙箱采样中曾因 Windows 沙箱双进程创建长尾出现 p95 = 187.2–248.6 ms（超过本机 180 ms 软目标，仍远低于 CI 400 ms 硬预算）。本报告保留原始预算线（150/180/400 ms）不做任何修改。

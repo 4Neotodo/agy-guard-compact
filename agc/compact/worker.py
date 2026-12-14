@@ -235,11 +235,11 @@ def run_job(
             "tokens": parsed["tokens"],
             "pluginRoot": plugin_root,
             "storeChannel": "acp",
+            "channel": "acp",
         }
         gate_ctx = {
             "environ": env,
             "state": state,
-            "channels_data": channels_data,
             "reload_channels": True,
             "plugin_root": plugin_root,
             "db_path": db_path,
@@ -247,6 +247,14 @@ def run_job(
             "check_enabled": True,
             "check_sqlite": True,
             "require_ttl": True,
+            "expected_target": {
+                "cid": cid,
+                "appDir": app_dir,
+                "channel": "acp",
+                "transcriptPath": transcript_path,
+                "lastStepIndex": job_step_idx,
+                "fileSize": job_file_size,
+            },
         }
 
         gate = channels.final_send_gate(gate_job, gate_ctx, now_fn=now_fn)
@@ -257,11 +265,13 @@ def run_job(
                     state,
                     key,
                     {
+                        "cid": cid,
+                        "appDir": app_dir,
+                        "channel": "acp",
+                        "status": "skip_cwd",
                         "lastStepIndex": job_step_idx,
                         "attemptedAt": gate.now if gate.now > 0.0 else now,
                         "tokensBefore": gate.tokens or parsed["tokens"],
-                        "channel": "acp",
-                        "status": "skip_cwd",
                         "detail": gate.reason,
                     },
                 )
@@ -276,11 +286,13 @@ def run_job(
                     state,
                     key,
                     {
+                        "cid": cid,
+                        "appDir": app_dir,
+                        "channel": "acp",
+                        "status": "pending_manual",
                         "lastStepIndex": job_step_idx,
                         "attemptedAt": gate.now if gate.now > 0.0 else now,
                         "tokensBefore": gate.tokens or parsed["tokens"],
-                        "channel": "acp",
-                        "status": "pending_manual",
                         "detail": gate.reason,
                     },
                 )
@@ -293,22 +305,25 @@ def run_job(
             logger.info("Worker skipped %s:%s (%s)", app_dir, cid, gate.reason)
             return 0
 
-        gate_job["cwd"] = gate.cwd
+        bound_target = channels.CompactionTarget(
+            cid=gate.cid,
+            app_dir=gate.app_dir,
+            channel="acp",
+            store_root=gate.store_root,
+            transcript_path=gate.transcript_path,
+            cwd=gate.cwd,
+            baseline_step_index=gate.baseline_step_index,
+            baseline_file_size=gate.baseline_file_size,
+            baseline_prefix_sha256=gate.baseline_prefix_sha256,
+            tokens=gate.tokens,
+            plugin_root=plugin_root,
+            stop_ts=stop_ts,
+        )
         channels.execute_compaction_transaction(
             state=state,
-            channels_data=channels_data,
-            app_dir=app_dir,
-            store_channel="acp",
-            cid=cid,
-            cwd=gate.cwd,
-            transcript_path=transcript_path,
-            baseline_step_index=job_step_idx,
-            baseline_file_size=job_file_size,
-            baseline_prefix_sha256=job_prefix_sha,
-            tokens=gate.tokens,
+            target=bound_target,
             environ=env,
             now_fn=now_fn,
-            gate_job=gate_job,
             gate_ctx=gate_ctx,
         )
         return 0

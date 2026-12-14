@@ -340,6 +340,7 @@ def run_scan(
                 tx_base_step = matched_job.last_step_index
                 tx_base_size = matched_job.file_size
                 baseline_prefix_sha = matched_job.prefix_sha256
+                cand_stop_ts: float | None = matched_job.stop_ts
                 gate_job: dict[str, Any] = {
                     "cid": fresh_row.conversation_id,
                     "storeRoot": matched_job.store_root,
@@ -352,11 +353,11 @@ def run_scan(
                     "tokens": fresh_analysis.tokens,
                     "pluginRoot": root,
                     "storeChannel": fresh_row.channel,
+                    "channel": fresh_row.channel,
                 }
                 gate_ctx: dict[str, Any] = {
                     "environ": env,
                     "state": state,
-                    "channels_data": channels_data,
                     "reload_channels": True,
                     "plugin_root": root,
                     "db_path": fresh_row.db_path,
@@ -365,6 +366,14 @@ def run_scan(
                     "check_sqlite": True,
                     "require_ttl": True,
                     "min_idle_sec": FALLBACK_MIN_IDLE_SEC,
+                    "expected_target": {
+                        "cid": fresh_row.conversation_id,
+                        "appDir": fresh_row.app_dir,
+                        "channel": fresh_row.channel,
+                        "transcriptPath": matched_job.transcript_path,
+                        "lastStepIndex": tx_base_step,
+                        "fileSize": tx_base_size,
+                    },
                 }
             else:
                 tx_base_step = fresh_analysis.last_step_index
@@ -372,6 +381,7 @@ def run_scan(
                 baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
                 if not baseline_prefix_sha:
                     continue
+                cand_stop_ts = None
                 gate_job = {
                     "cid": fresh_row.conversation_id,
                     "storeRoot": fresh_row.store_root,
@@ -383,11 +393,11 @@ def run_scan(
                     "tokens": fresh_analysis.tokens,
                     "pluginRoot": root,
                     "storeChannel": fresh_row.channel,
+                    "channel": fresh_row.channel,
                 }
                 gate_ctx = {
                     "environ": env,
                     "state": state,
-                    "channels_data": channels_data,
                     "reload_channels": True,
                     "plugin_root": root,
                     "db_path": fresh_row.db_path,
@@ -395,9 +405,17 @@ def run_scan(
                     "check_enabled": True,
                     "check_sqlite": True,
                     "require_ttl": False,
+                    "expected_target": {
+                        "cid": fresh_row.conversation_id,
+                        "appDir": fresh_row.app_dir,
+                        "channel": fresh_row.channel,
+                        "transcriptPath": tx_path,
+                        "lastStepIndex": tx_base_step,
+                        "fileSize": tx_base_size,
+                    },
                 }
 
-            # Single authoritative gate per candidate with fresh live version/SQLite/transcript checks (N1, N2, N8-N10)
+            # Single authoritative 3-stage gate per candidate with live version/SQLite/transcript checks
             gate = channels.final_send_gate(gate_job, gate_ctx, now_fn=now_fn)
             if not gate.ok:
                 if gate.reason.startswith("disabled:"):
@@ -413,11 +431,13 @@ def run_scan(
                             state,
                             key,
                             {
+                                "cid": fresh_row.conversation_id,
+                                "appDir": fresh_row.app_dir,
+                                "channel": "acp",
+                                "status": "pending_manual",
                                 "lastStepIndex": tx_base_step,
                                 "attemptedAt": gate.now if gate.now > 0.0 else now_send,
                                 "tokensBefore": gate.tokens or fresh_analysis.tokens,
-                                "channel": "acp",
-                                "status": "pending_manual",
                                 "detail": gate.reason,
                             },
                         )
@@ -433,11 +453,13 @@ def run_scan(
                             state,
                             key,
                             {
+                                "cid": fresh_row.conversation_id,
+                                "appDir": fresh_row.app_dir,
+                                "channel": fresh_row.channel or "acp",
+                                "status": "skip_cwd",
                                 "lastStepIndex": tx_base_step,
                                 "attemptedAt": gate.now if gate.now > 0.0 else now_send,
                                 "tokensBefore": gate.tokens or fresh_analysis.tokens,
-                                "channel": fresh_row.channel,
-                                "status": "skip_cwd",
                                 "detail": gate.reason,
                             },
                         )
@@ -471,22 +493,25 @@ def run_scan(
                 if not _claim_job(matched_job):
                     continue
 
-            gate_job["cwd"] = gate.cwd
+            bound_target = channels.CompactionTarget(
+                cid=gate.cid,
+                app_dir=gate.app_dir,
+                channel=fresh_row.channel or "acp",
+                store_root=gate.store_root,
+                transcript_path=gate.transcript_path,
+                cwd=gate.cwd,
+                baseline_step_index=gate.baseline_step_index,
+                baseline_file_size=gate.baseline_file_size,
+                baseline_prefix_sha256=gate.baseline_prefix_sha256,
+                tokens=gate.tokens,
+                plugin_root=root,
+                stop_ts=cand_stop_ts,
+            )
             channels.execute_compaction_transaction(
                 state=state,
-                channels_data=channels_data,
-                app_dir=fresh_row.app_dir,
-                store_channel=fresh_row.channel,
-                cid=fresh_row.conversation_id,
-                cwd=gate.cwd,
-                transcript_path=tx_path,
-                baseline_step_index=tx_base_step,
-                baseline_file_size=tx_base_size,
-                baseline_prefix_sha256=baseline_prefix_sha,
-                tokens=gate.tokens,
+                target=bound_target,
                 environ=env,
                 now_fn=now_fn,
-                gate_job=gate_job,
                 gate_ctx=gate_ctx,
             )
 

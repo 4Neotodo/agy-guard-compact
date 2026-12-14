@@ -106,6 +106,43 @@ class AcpPreWriteCancelledError(AcpError):
 
 
 @dataclass(frozen=True)
+class CompactionTarget:
+    """Single immutable target binding shared by final_send_gate() and ACP execution."""
+
+    cid: str
+    app_dir: str
+    channel: str
+    store_root: str
+    transcript_path: str
+    cwd: str
+    baseline_step_index: int
+    baseline_file_size: int
+    baseline_prefix_sha256: str
+    tokens: int
+    plugin_root: str = ""
+    stop_ts: float | None = None
+
+    def to_gate_job(self) -> dict[str, Any]:
+        job: dict[str, Any] = {
+            "cid": self.cid,
+            "appDir": self.app_dir,
+            "storeChannel": self.channel,
+            "channel": self.channel,
+            "storeRoot": self.store_root,
+            "transcriptPath": self.transcript_path,
+            "cwd": self.cwd,
+            "lastStepIndex": self.baseline_step_index,
+            "fileSize": self.baseline_file_size,
+            "prefixSha256": self.baseline_prefix_sha256,
+            "tokens": self.tokens,
+            "pluginRoot": self.plugin_root,
+        }
+        if self.stop_ts is not None:
+            job["stopTs"] = self.stop_ts
+        return job
+
+
+@dataclass(frozen=True)
 class GateResult:
     """Authoritative result of final_send_gate() evaluation."""
 
@@ -368,6 +405,7 @@ class AcpClient:
         self._notification_count = 0
         self._next_id = 0
         self.rejected_server_requests: list[str] = []
+        self.last_gate_result: GateResult | None = None
 
     def start(self) -> None:
         agc_env.assert_not_real_root(self._agy_bin, self._environ)
@@ -481,7 +519,6 @@ class AcpClient:
         obj: dict[str, Any],
         *,
         deadline: float | None = None,
-        pre_write_gate: Callable[[], GateResult] | None = None,
         on_before_write: Callable[[], None] | None = None,
     ) -> None:
         proc = self._proc
@@ -491,20 +528,9 @@ class AcpClient:
             raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
 
         data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        # Recheck deadline immediately after JSON encoding before pre_write_gate / writer thread
+        # Recheck deadline immediately after JSON encoding before starting writer thread
         if deadline is not None and (deadline - time.monotonic()) <= 0:
             raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
-
-        if pre_write_gate is not None:
-            gate_res = pre_write_gate()
-            if not isinstance(gate_res, GateResult):
-                raise AcpPreWriteCancelledError(
-                    GateResult(ok=False, status="skipped", reason="invalid_pre_write_gate_result")
-                )
-            if not gate_res.ok:
-                raise AcpPreWriteCancelledError(gate_res)
-            if deadline is not None and (deadline - time.monotonic()) <= 0:
-                raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
 
         stdin_stream = proc.stdin
         write_lock = threading.Lock()
@@ -577,16 +603,21 @@ class AcpClient:
         except AcpTransportError:
             pass
 
-    def request(
+    def _request(
         self,
         method: str,
         params: dict[str, Any],
         deadline: float,
         *,
-        pre_write_gate: Callable[[], GateResult] | None = None,
         on_before_write: Callable[[], None] | None = None,
+        _verified_gate: GateResult | None = None,
     ) -> Any:
         safe_method = _safe_method_name(method)
+        if method == "session/prompt":
+            if not isinstance(_verified_gate, GateResult) or not _verified_gate.ok:
+                raise AcpPreWriteCancelledError(
+                    GateResult(ok=False, status="skipped", reason="missing_final_send_gate")
+                )
         if (deadline - time.monotonic()) <= 0:
             raise AcpTimeoutError(f"acp_timeout:{safe_method}", write_started=False)
 
@@ -601,7 +632,6 @@ class AcpClient:
                     "params": params,
                 },
                 deadline=deadline,
-                pre_write_gate=pre_write_gate,
                 on_before_write=on_before_write,
             )
         except AcpTimeoutError as exc:
@@ -643,14 +673,14 @@ class AcpClient:
                 return payload.get("result")
 
     def initialize(self, deadline: float) -> Any:
-        return self.request(
+        return self._request(
             "initialize",
             {"protocolVersion": 1, "clientCapabilities": {}},
             deadline,
         )
 
     def session_load(self, cid: str, cwd: str, deadline: float) -> Any:
-        return self.request(
+        return self._request(
             "session/load",
             {"sessionId": cid, "cwd": cwd, "mcpServers": []},
             deadline,
@@ -661,18 +691,121 @@ class AcpClient:
         cid: str,
         deadline: float,
         *,
-        pre_write_gate: Callable[[], GateResult] | None = None,
+        gate_job: dict[str, Any] | None = None,
+        gate_ctx: dict[str, Any] | None = None,
+        now_fn: Callable[[], float] = time.time,
         on_before_write: Callable[[], None] | None = None,
     ) -> Any:
-        return self.request(
+        """Sole public prompt write path; unconditionally executes final_send_gate() before any stdin byte."""
+        if (deadline - time.monotonic()) <= 0:
+            raise AcpTimeoutError("acp_timeout:session/prompt", write_started=False)
+
+        checked_job: dict[str, Any]
+        if isinstance(gate_job, dict):
+            checked_job = dict(gate_job)
+        else:
+            checked_job = {
+                "cid": cid,
+                "appDir": self._app_dir,
+                "storeChannel": "acp",
+                "channel": "acp",
+                "cwd": self._cwd,
+            }
+
+        checked_ctx: dict[str, Any] = dict(gate_ctx) if isinstance(gate_ctx, dict) else {}
+        env_raw = checked_ctx.get("environ") if checked_ctx.get("environ") is not None else checked_ctx.get("env")
+        gate_env = self._environ if env_raw is None else env_raw
+        checked_ctx["environ"] = gate_env
+        checked_ctx["reload_channels"] = True
+        checked_ctx["check_enabled"] = True
+        checked_ctx["check_sqlite"] = True
+
+        if not isinstance(checked_ctx.get("state"), dict):
+            try:
+                checked_ctx["state"] = state_mod.load_state(gate_env)
+            except state_mod.StateCorruptError:
+                handle_state_corrupt(gate_env)
+                raise AcpPreWriteCancelledError(
+                    GateResult(ok=False, status="skipped", reason="state_corrupt", cid=cid, app_dir=self._app_dir)
+                )
+
+        existing_target = checked_ctx.get("expected_target") or checked_ctx.get("target")
+        if isinstance(existing_target, CompactionTarget):
+            if (
+                existing_target.cid != cid
+                or existing_target.app_dir != self._app_dir
+                or existing_target.channel != "acp"
+            ):
+                raise AcpPreWriteCancelledError(
+                    GateResult(
+                        ok=False,
+                        status="skipped",
+                        reason="target_binding_mismatch",
+                        cid=cid,
+                        app_dir=self._app_dir,
+                    )
+                )
+        elif isinstance(existing_target, dict):
+            et_cid = existing_target.get("cid")
+            et_app = existing_target.get("appDir")
+            et_ch = existing_target.get("channel") or existing_target.get("storeChannel")
+            if (
+                (et_cid is not None and et_cid != cid)
+                or (et_app is not None and et_app != self._app_dir)
+                or (et_ch is not None and et_ch != "acp")
+            ):
+                raise AcpPreWriteCancelledError(
+                    GateResult(
+                        ok=False,
+                        status="skipped",
+                        reason="target_binding_mismatch",
+                        cid=cid,
+                        app_dir=self._app_dir,
+                    )
+                )
+            merged_target = dict(existing_target)
+            merged_target["cid"] = cid
+            merged_target["appDir"] = self._app_dir
+            merged_target["channel"] = "acp"
+            checked_ctx["expected_target"] = merged_target
+        else:
+            checked_ctx["expected_target"] = {
+                "cid": cid,
+                "appDir": self._app_dir,
+                "channel": "acp",
+            }
+
+        gate_res = final_send_gate(checked_job, checked_ctx, now_fn=now_fn)
+        if not isinstance(gate_res, GateResult):
+            raise AcpPreWriteCancelledError(
+                GateResult(ok=False, status="skipped", reason="invalid_pre_write_gate_result")
+            )
+        if not gate_res.ok:
+            raise AcpPreWriteCancelledError(gate_res)
+        if gate_res.cid != cid or gate_res.app_dir != self._app_dir:
+            raise AcpPreWriteCancelledError(
+                GateResult(
+                    ok=False,
+                    status="skipped",
+                    reason="target_binding_mismatch",
+                    cid=cid,
+                    app_dir=self._app_dir,
+                )
+            )
+
+        self.last_gate_result = gate_res
+        if (deadline - time.monotonic()) <= 0:
+            raise AcpTimeoutError("acp_timeout:session/prompt", write_started=False)
+
+        return self._request(
             "session/prompt",
             {
                 "sessionId": cid,
                 "prompt": [{"type": "text", "text": "/compact"}],
             },
             deadline,
-            pre_write_gate=pre_write_gate,
             on_before_write=on_before_write,
+            _verified_gate=gate_res,
         )
 
     def close(self, *, force_kill: bool = False) -> None:
@@ -778,6 +911,7 @@ def recover_stale_in_flight(
     phase = inf["phase"]
     cid = inf["cid"]
     app_dir = inf["appDir"]
+    inf_channel = inf["channel"]
     baseline_idx = inf["baselineLastStepIndex"]
     raw_tokens = inf.get("tokensBefore")
     tokens_before = (
@@ -798,11 +932,13 @@ def recover_stale_in_flight(
             state,
             key,
             {
+                "cid": cid,
+                "appDir": app_dir,
+                "channel": inf_channel,
+                "status": "error",
                 "lastStepIndex": baseline_idx,
                 "attemptedAt": ts,
                 "tokensBefore": tokens_before,
-                "channel": "acp",
-                "status": "error",
                 "detail": "stale_in_flight_pre_prompt",
             },
         )
@@ -814,11 +950,13 @@ def recover_stale_in_flight(
             state,
             key,
             {
+                "cid": cid,
+                "appDir": app_dir,
+                "channel": inf_channel,
+                "status": "unresolved",
                 "lastStepIndex": baseline_idx,
                 "attemptedAt": ts,
                 "tokensBefore": tokens_before,
-                "channel": "acp",
-                "status": "unresolved",
                 "detail": "stale_in_flight:prompt_sent",
             },
         )
@@ -847,6 +985,132 @@ def _validate_expected_delta_types_field(raw: Any) -> bool:
     return has_checkpoint
 
 
+def _resolve_channel_eligibility_with_bin(
+    app_dir: str,
+    store_channel: str,
+    state: dict[str, Any],
+    channels_data: dict[str, Any],
+    environ: dict[str, str] | None = None,
+) -> tuple[str, str, dict[str, Any] | None, str | None]:
+    """Compute effective channel status and live agy binary path with fresh version probes (no caching)."""
+    if store_channel != "acp" or app_dir not in discover.STANDARD_APP_DIRS:
+        return "none", "unsupported_store", None, None
+
+    ch_health = state.get("channelHealth")
+    acp_health = ch_health.get("acp") if isinstance(ch_health, dict) else None
+    if not isinstance(acp_health, dict) or not isinstance(acp_health.get("disabled"), bool):
+        return "disabled", "channel_health_corrupt", None, None
+    if acp_health["disabled"] is True:
+        safe_reason = sanitize_error_reason(acp_health.get("reason") or "channel_disabled")
+        return "disabled", safe_reason or "channel_disabled", None, None
+
+    ch_map = channels_data.get("channels", {})
+    entry = ch_map.get(app_dir) if isinstance(ch_map, dict) else None
+    if not isinstance(entry, dict):
+        return "pending_manual", "no_verification_record", None, None
+    if entry.get("enabled") is not True:
+        return "pending_manual", "channel_not_enabled", None, None
+    if entry.get("channel") != "acp":
+        return "pending_manual", "invalid_channel_type", None, None
+
+    entry_app_dir = entry.get("appDir")
+    if not isinstance(entry_app_dir, str) or entry_app_dir.strip() != app_dir:
+        return "pending_manual", "app_dir_mismatch", None, None
+
+    entry_host = entry.get("host")
+    cur_host = (socket.gethostname() or "").strip()
+    if (
+        not isinstance(entry_host, str)
+        or not entry_host.strip()
+        or not cur_host
+        or entry_host.strip().lower() != cur_host.lower()
+    ):
+        return "pending_manual", "host_mismatch", None, None
+
+    verified_at = entry.get("verifiedAt")
+    if (
+        not isinstance(verified_at, str)
+        or not verified_at.strip()
+        or store.parse_timestamp(verified_at) is None
+    ):
+        return "pending_manual", "invalid_verified_at", None, None
+
+    verified_cid = entry.get("verifiedConversation")
+    if not store.is_valid_conversation_id(verified_cid):
+        return "pending_manual", "invalid_verified_conversation", None, None
+
+    if not _validate_expected_delta_types_field(entry.get("expectedDeltaTypes")):
+        return "pending_manual", "invalid_expected_delta_types", None, None
+
+    # Strict F6 binding validation: all M1 verification continuity fields are mandatory;
+    # legacy records missing any of these fields downgrade to pending_manual.
+    entry_store_root = entry.get("storeRoot")
+    expected_store_root = winpath.normalize(ntpath.join(agc_env.gemini_dir(environ), app_dir))
+    if (
+        not isinstance(entry_store_root, str)
+        or not entry_store_root.strip()
+        or not winpath.is_same_path(entry_store_root, expected_store_root)
+    ):
+        return "pending_manual", "store_root_mismatch", None, None
+
+    try:
+        store.transcript_path_for(expected_store_root, verified_cid)
+    except ValueError:
+        return "pending_manual", "invalid_verified_conversation", None, None
+
+    base_step = entry.get("baselineStepIndex")
+    if not isinstance(base_step, int) or isinstance(base_step, bool) or base_step < 0:
+        return "pending_manual", "invalid_baseline_step_index", None, None
+
+    base_size = entry.get("baselineFileSize")
+    if not isinstance(base_size, int) or isinstance(base_size, bool) or base_size <= 0:
+        return "pending_manual", "invalid_baseline_file_size", None, None
+
+    base_sha = entry.get("baselinePrefixSha256")
+    if not store.is_valid_sha256_hex(base_sha):
+        return "pending_manual", "invalid_baseline_prefix_sha256", None, None
+
+    verified_step = entry.get("verifiedStepIndex")
+    if (
+        not isinstance(verified_step, int)
+        or isinstance(verified_step, bool)
+        or verified_step <= base_step
+    ):
+        return "pending_manual", "invalid_verified_step_index", None, None
+
+    if entry.get("verification") != "baseline_delta_verified":
+        return "pending_manual", "invalid_verification_mode", None, None
+
+    if entry.get("baselineConsumed") is not True:
+        return "pending_manual", "baseline_not_consumed", None, None
+
+    expected_agy_ver = entry.get("agyVersion")
+    if not isinstance(expected_agy_ver, str) or not expected_agy_ver.strip():
+        return "pending_manual", "missing_agy_version", None, None
+
+    # Live per-candidate version checks (N2: never cached across candidates)
+    agy_bin = discover.discover_agy_bin(environ)
+    if not agy_bin:
+        return "unavailable", "agy_bin_missing", None, None
+
+    cur_agy_ver = discover.get_agy_version(agy_bin, environ)
+    if not cur_agy_ver or cur_agy_ver != expected_agy_ver:
+        return "pending_manual", "agy_version_mismatch", None, None
+
+    if app_dir == "antigravity":
+        expected_ls_ver = entry.get("lsVersion")
+        cur_ls_ver = discover.get_desktop_ls_version(environ)
+        if (
+            not isinstance(expected_ls_ver, str)
+            or not expected_ls_ver.strip()
+            or not cur_ls_ver
+            or cur_ls_ver != expected_ls_ver
+        ):
+            return "pending_manual", "ls_version_mismatch", None, None
+
+    return "acp", "ok", entry, agy_bin
+
+
 def resolve_channel_eligibility(
     app_dir: str,
     store_channel: str,
@@ -862,122 +1126,14 @@ def resolve_channel_eligibility(
     PE version with zero cross-candidate batch caching (N2).
     """
     _ = version_cache  # Explicitly never reuse batch version cache (N2)
-    if store_channel != "acp" or app_dir not in discover.STANDARD_APP_DIRS:
-        return "none", "unsupported_store", None
-
-    ch_health = state.get("channelHealth")
-    acp_health = ch_health.get("acp") if isinstance(ch_health, dict) else None
-    if not isinstance(acp_health, dict) or not isinstance(acp_health.get("disabled"), bool):
-        return "disabled", "channel_health_corrupt", None
-    if acp_health["disabled"] is True:
-        safe_reason = sanitize_error_reason(acp_health.get("reason") or "channel_disabled")
-        return "disabled", safe_reason or "channel_disabled", None
-
-    ch_map = channels_data.get("channels", {})
-    entry = ch_map.get(app_dir) if isinstance(ch_map, dict) else None
-    if not isinstance(entry, dict):
-        return "pending_manual", "no_verification_record", None
-    if entry.get("enabled") is not True:
-        return "pending_manual", "channel_not_enabled", None
-    if entry.get("channel") != "acp":
-        return "pending_manual", "invalid_channel_type", None
-
-    entry_app_dir = entry.get("appDir")
-    if not isinstance(entry_app_dir, str) or entry_app_dir.strip() != app_dir:
-        return "pending_manual", "app_dir_mismatch", None
-
-    entry_host = entry.get("host")
-    cur_host = (socket.gethostname() or "").strip()
-    if (
-        not isinstance(entry_host, str)
-        or not entry_host.strip()
-        or not cur_host
-        or entry_host.strip().lower() != cur_host.lower()
-    ):
-        return "pending_manual", "host_mismatch", None
-
-    verified_at = entry.get("verifiedAt")
-    if (
-        not isinstance(verified_at, str)
-        or not verified_at.strip()
-        or store.parse_timestamp(verified_at) is None
-    ):
-        return "pending_manual", "invalid_verified_at", None
-
-    verified_cid = entry.get("verifiedConversation")
-    if not store.is_valid_conversation_id(verified_cid):
-        return "pending_manual", "invalid_verified_conversation", None
-
-    if not _validate_expected_delta_types_field(entry.get("expectedDeltaTypes")):
-        return "pending_manual", "invalid_expected_delta_types", None
-
-    # Strict F6 binding validation: all M1 verification continuity fields are mandatory;
-    # legacy records missing any of these fields downgrade to pending_manual.
-    entry_store_root = entry.get("storeRoot")
-    expected_store_root = winpath.normalize(ntpath.join(agc_env.gemini_dir(environ), app_dir))
-    if (
-        not isinstance(entry_store_root, str)
-        or not entry_store_root.strip()
-        or not winpath.is_same_path(entry_store_root, expected_store_root)
-    ):
-        return "pending_manual", "store_root_mismatch", None
-
-    try:
-        store.transcript_path_for(expected_store_root, verified_cid)
-    except ValueError:
-        return "pending_manual", "invalid_verified_conversation", None
-
-    base_step = entry.get("baselineStepIndex")
-    if not isinstance(base_step, int) or isinstance(base_step, bool) or base_step < 0:
-        return "pending_manual", "invalid_baseline_step_index", None
-
-    base_size = entry.get("baselineFileSize")
-    if not isinstance(base_size, int) or isinstance(base_size, bool) or base_size <= 0:
-        return "pending_manual", "invalid_baseline_file_size", None
-
-    base_sha = entry.get("baselinePrefixSha256")
-    if not store.is_valid_sha256_hex(base_sha):
-        return "pending_manual", "invalid_baseline_prefix_sha256", None
-
-    verified_step = entry.get("verifiedStepIndex")
-    if (
-        not isinstance(verified_step, int)
-        or isinstance(verified_step, bool)
-        or verified_step <= base_step
-    ):
-        return "pending_manual", "invalid_verified_step_index", None
-
-    if entry.get("verification") != "baseline_delta_verified":
-        return "pending_manual", "invalid_verification_mode", None
-
-    if entry.get("baselineConsumed") is not True:
-        return "pending_manual", "baseline_not_consumed", None
-
-    expected_agy_ver = entry.get("agyVersion")
-    if not isinstance(expected_agy_ver, str) or not expected_agy_ver.strip():
-        return "pending_manual", "missing_agy_version", None
-
-    # Live per-candidate version checks (N2: never cached across candidates)
-    agy_bin = discover.discover_agy_bin(environ)
-    if not agy_bin:
-        return "unavailable", "agy_bin_missing", None
-
-    cur_agy_ver = discover.get_agy_version(agy_bin, environ)
-    if not cur_agy_ver or cur_agy_ver != expected_agy_ver:
-        return "pending_manual", "agy_version_mismatch", None
-
-    if app_dir == "antigravity":
-        expected_ls_ver = entry.get("lsVersion")
-        cur_ls_ver = discover.get_desktop_ls_version(environ)
-        if (
-            not isinstance(expected_ls_ver, str)
-            or not expected_ls_ver.strip()
-            or not cur_ls_ver
-            or cur_ls_ver != expected_ls_ver
-        ):
-            return "pending_manual", "ls_version_mismatch", None
-
-    return "acp", "ok", entry
+    eff_status, eff_reason, entry, _ = _resolve_channel_eligibility_with_bin(
+        app_dir,
+        store_channel,
+        state,
+        channels_data,
+        environ,
+    )
+    return eff_status, eff_reason, entry
 
 
 def _check_record_dedup_or_cooldown(
@@ -987,67 +1143,41 @@ def _check_record_dedup_or_cooldown(
     now: float,
     cooldown_sec: float,
     table_name: str = "compacted",
+    key: str | None = None,
 ) -> tuple[bool, str]:
     if rec is None:
         return False, ""
-    if not isinstance(rec, dict):
+    if key is not None:
+        try:
+            state_mod.validate_record_entry(key, rec, table_name=table_name)
+        except state_mod.StateCorruptError:
+            return True, "state_corrupt"
+    elif not isinstance(rec, dict):
         return True, "state_corrupt"
 
-    valid_statuses = (
-        state_mod.VALID_DEDUP_STATUSES
-        if table_name == "dedup"
-        else state_mod.VALID_COMPACTED_STATUSES
-    )
-    status = rec.get("status")
-    if not isinstance(status, str) or status not in valid_statuses:
-        return True, "state_corrupt"
-
+    status = rec["status"]
     if status == "unresolved":
         return True, "unresolved_blocked"
 
-    rec_step = rec.get("lastStepIndex")
-    if "lastStepIndex" in rec:
-        if not isinstance(rec_step, int) or isinstance(rec_step, bool) or rec_step < 0:
-            return True, "state_corrupt"
-
+    rec_step = rec["lastStepIndex"]
     max_completed = rec.get("maxCompletedStepIndex")
-    if "maxCompletedStepIndex" in rec:
-        if not isinstance(max_completed, int) or isinstance(max_completed, bool) or max_completed < 0:
-            return True, "state_corrupt"
-        if last_step_index <= max_completed:
-            return True, "resolved_step_dedup" if status == "resolved" else "already_compacted"
+    if max_completed is not None and last_step_index <= max_completed:
+        return True, "resolved_step_dedup" if status == "resolved" else "already_compacted"
 
     completed_steps = rec.get("completedSteps")
-    if "completedSteps" in rec:
-        if not isinstance(completed_steps, list):
-            return True, "state_corrupt"
-        for item in completed_steps:
-            if not isinstance(item, int) or isinstance(item, bool) or item < 0:
-                return True, "state_corrupt"
-
     if status in ("ok", "resolved"):
-        if isinstance(rec_step, int) and not isinstance(rec_step, bool) and last_step_index <= rec_step:
+        if last_step_index <= rec_step:
             return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
         if isinstance(completed_steps, list) and last_step_index in completed_steps:
             return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
     elif isinstance(completed_steps, list) and last_step_index in completed_steps:
         return True, "already_compacted"
 
+    # Non-attempted records never block first-enable compaction after strict schema validation passes.
     if table_name == "compacted" and status in ("pending_manual", "skip_cwd"):
         return False, ""
 
-    # N8: Every attempted/terminal record in compacted and every record in dedup MUST have
-    # a finite positive attemptedAt; missing or null is corruption -> fail closed.
-    if "attemptedAt" not in rec or rec["attemptedAt"] is None:
-        return True, "state_corrupt"
     attempted = rec["attemptedAt"]
-    if (
-        not isinstance(attempted, (int, float))
-        or isinstance(attempted, bool)
-        or not math.isfinite(attempted)
-        or float(attempted) <= 0.0
-    ):
-        return True, "state_corrupt"
     if not isinstance(now, (int, float)) or isinstance(now, bool) or not math.isfinite(now):
         return True, "invalid_now"
     if (float(now) - float(attempted)) < cooldown_sec:
@@ -1064,28 +1194,80 @@ def is_dedup_or_cooldown_blocked(
     now: float,
     cooldown_sec: float,
 ) -> tuple[bool, str]:
-    """Check permanent dedup (ok/unresolved/resolved) and cooldown across both compacted and dedup tables."""
-    if not isinstance(state, dict):
+    """Validate full state schema via state.py's authoritative validator, then check dedup and cooldown."""
+    if (
+        not isinstance(last_step_index, int)
+        or isinstance(last_step_index, bool)
+        or last_step_index < 0
+    ):
         return True, "state_corrupt"
     key = state_mod.make_compacted_key(app_dir, cid)
+    try:
+        state_mod.parse_record_key(key)
+        state_mod.validate_state_schema(state, mutate_defaults=False)
+    except state_mod.StateCorruptError:
+        return True, "state_corrupt"
+
     for table_name in ("compacted", "dedup"):
-        if table_name not in state:
+        table = state.get(table_name)
+        if table is None:
             if table_name == "compacted":
                 return True, "state_corrupt"
             continue
-        table = state.get(table_name)
-        if not isinstance(table, dict):
-            return True, "state_corrupt"
         blocked, reason = _check_record_dedup_or_cooldown(
             table.get(key),
             last_step_index,
             now=now,
             cooldown_sec=cooldown_sec,
             table_name=table_name,
+            key=key,
         )
         if blocked:
             return True, reason
     return False, ""
+
+
+def _safe_clock_now(clock_fn: Callable[[], float], fallback: float) -> float:
+    try:
+        val = float(clock_fn())
+    except Exception:
+        return fallback
+    if math.isfinite(val) and val > 0.0:
+        return val
+    return fallback
+
+
+def _extract_expected_target_fields(
+    raw_target: Any,
+) -> tuple[bool, dict[str, Any]]:
+    if raw_target is None:
+        return True, {}
+    if isinstance(raw_target, CompactionTarget):
+        return True, {
+            "cid": raw_target.cid,
+            "appDir": raw_target.app_dir,
+            "channel": raw_target.channel,
+            "transcriptPath": raw_target.transcript_path,
+            "lastStepIndex": raw_target.baseline_step_index,
+            "fileSize": raw_target.baseline_file_size,
+        }
+    if not isinstance(raw_target, dict):
+        return False, {}
+    out: dict[str, Any] = {}
+    if "cid" in raw_target and raw_target["cid"] is not None:
+        out["cid"] = raw_target["cid"]
+    if "appDir" in raw_target and raw_target["appDir"] is not None:
+        out["appDir"] = raw_target["appDir"]
+    ch_val = raw_target.get("channel") if raw_target.get("channel") is not None else raw_target.get("storeChannel")
+    if ch_val is not None:
+        out["channel"] = ch_val
+    if "transcriptPath" in raw_target and raw_target["transcriptPath"] is not None:
+        out["transcriptPath"] = raw_target["transcriptPath"]
+    if "lastStepIndex" in raw_target and raw_target["lastStepIndex"] is not None:
+        out["lastStepIndex"] = raw_target["lastStepIndex"]
+    if "fileSize" in raw_target and raw_target["fileSize"] is not None:
+        out["fileSize"] = raw_target["fileSize"]
+    return True, out
 
 
 def final_send_gate(
@@ -1093,18 +1275,23 @@ def final_send_gate(
     ctx: dict[str, Any],
     now_fn: Callable[[], float] = time.time,
 ) -> GateResult:
-    """Single authoritative send gate re-validating all 7 fresh preconditions without cross-candidate caching.
+    """Single authoritative send gate enforcing strict R3A 3-stage ordering with zero bypass flags.
 
-    Checks:
-      1. Plugin enablement (`enabled.is_plugin_enabled`);
-      2. Channel verification record completeness & live fresh agy.exe + desktop language_server.exe PE versions;
-      3. Valid single-segment `cid` (prior to any path join) and canonical/real `transcriptPath` strictly inside
-         `<storeRoot>\\brain\\<cid>\\`;
-      4. Fresh SQLite row attribution, CASCADE_RUN_STATUS_IDLE, freshness (>= 2s), not archived, valid workspace `cwd`;
-      5. Exact original job `(lastStepIndex, fileSize, prefixSha256)` matching transcript with zero continuation,
-         compactable, and meeting threshold/idle bounds;
-      6. Stop-job TTL (`0 <= now_fn() - stopTs <= AGC_JOB_TTL_SEC`, finite non-future);
-      7. Strictly validated dedup and cooldown using the same injectable clock `now_fn`.
+    Stage 1 (Cheap structural & target binding):
+      - Single-segment cid, standard appDir/channel, storeRoot, canonical & os.path.realpath
+        transcriptPath ownership, baseline field types, strict state schema, and exact
+        (cid, appDir, channel[, transcriptPath, lastStepIndex, fileSize]) target binding.
+    Stage 2 (ALL slow I/O upfront):
+      - Fresh reload of channels.json from disk & live version probes (discover_agy_bin,
+        get_agy_version, desktop get_desktop_ls_version);
+      - Archive check & read-only SQLite query (attribution, CASCADE_RUN_STATUS_IDLE, workspace cwd);
+      - Transcript analysis, baseline prefix SHA-256 continuity, compactability & token threshold;
+      - Optional pre_prompt_recheck hook.
+    Stage 3 (LAST — immediately before stdin.write, zero slow I/O afterwards):
+      - Fresh live disk read of plugin enablement (enabled.is_plugin_enabled);
+      - Fresh clock sample `now = float(now_fn())` (never reused from before Stage 2);
+      - Using fresh `now`: SQLite freshness (>= 2s) & idle window, Stop-job TTL
+        (0 <= now - stopTs <= ttl), and strictly re-validated dedup & cooldown.
     """
     if not isinstance(job, dict):
         return GateResult(ok=False, status="skipped", reason="invalid_job")
@@ -1113,30 +1300,65 @@ def final_send_gate(
 
     env_raw = ctx.get("environ") if ctx.get("environ") is not None else ctx.get("env")
     env = os.environ if env_raw is None else env_raw
+    plugin_root = ctx.get("plugin_root") or ctx.get("pluginRoot") or job.get("pluginRoot")
 
-    try:
-        cur_now = float(now_fn())
-    except Exception:
-        return GateResult(ok=False, status="skipped", reason="invalid_now")
-    if not math.isfinite(cur_now) or cur_now <= 0.0:
-        return GateResult(ok=False, status="skipped", reason="invalid_now")
+    def _fail_now() -> float:
+        return _safe_clock_now(now_fn, 0.0)
 
-    # 3a. Validate single-segment cid and standard appDir BEFORE any path construction (N1)
+    # =========================================================================
+    # STAGE 1: Cheap structural validation & hard target binding (zero slow I/O)
+    # =========================================================================
     cid_raw = job.get("cid")
     if not store.is_valid_conversation_id(cid_raw):
-        return GateResult(ok=False, status="skipped", reason="invalid_cid", now=cur_now)
+        return GateResult(ok=False, status="skipped", reason="invalid_cid", now=_fail_now())
     cid = cid_raw
 
     app_dir_raw = job.get("appDir")
-    store_channel = str(job.get("storeChannel") or job.get("channel") or "acp")
+    raw_sc = job.get("storeChannel")
+    raw_ch = job.get("channel")
+    if raw_sc is not None and raw_ch is not None and str(raw_sc) != str(raw_ch):
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="target_binding_mismatch",
+            now=_fail_now(),
+            cid=cid,
+        )
+    store_channel = str(raw_sc if raw_sc is not None else (raw_ch if raw_ch is not None else "acp"))
     if (
         store_channel != "acp"
         or not isinstance(app_dir_raw, str)
         or app_dir_raw.strip() != app_dir_raw
         or app_dir_raw not in discover.STANDARD_APP_DIRS
     ):
-        return GateResult(ok=False, status="none", reason="unsupported_store", now=cur_now, cid=cid)
+        return GateResult(ok=False, status="none", reason="unsupported_store", now=_fail_now(), cid=cid)
     app_dir = app_dir_raw
+
+    ok_target_spec, expected_target = _extract_expected_target_fields(
+        ctx.get("expected_target") if ctx.get("expected_target") is not None else ctx.get("target")
+    )
+    if not ok_target_spec:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="target_binding_mismatch",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+        )
+    if (
+        ("cid" in expected_target and expected_target["cid"] != cid)
+        or ("appDir" in expected_target and expected_target["appDir"] != app_dir)
+        or ("channel" in expected_target and expected_target["channel"] != store_channel)
+    ):
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="target_binding_mismatch",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+        )
 
     expected_store_root = winpath.normalize(ntpath.join(agc_env.gemini_dir(env), app_dir))
     raw_store_root = job.get("storeRoot")
@@ -1150,7 +1372,7 @@ def final_send_gate(
                 ok=False,
                 status="skipped",
                 reason="store_root_mismatch",
-                now=cur_now,
+                now=_fail_now(),
                 cid=cid,
                 app_dir=app_dir,
             )
@@ -1165,270 +1387,23 @@ def final_send_gate(
             ok=False,
             status="skipped",
             reason="invalid_last_step_index",
-            now=cur_now,
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
         )
-
-    # 1. Plugin enablement (fresh read)
-    check_enabled = ctx.get("check_enabled", True)
-    plugin_root = ctx.get("plugin_root") or ctx.get("pluginRoot") or job.get("pluginRoot")
-    if check_enabled:
-        ok_en, en_reason = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
-        if not ok_en:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason=f"disabled:{en_reason}",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                baseline_step_index=baseline_step_index,
-            )
-    elif agc_env.bool_env("AGC_DISABLE_COMPACT", False, env):
+    if "lastStepIndex" in expected_target and expected_target["lastStepIndex"] != baseline_step_index:
         return GateResult(
             ok=False,
             status="skipped",
-            reason="disabled:disabled_by_env",
-            now=cur_now,
+            reason="target_binding_mismatch",
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
             baseline_step_index=baseline_step_index,
         )
 
-    # 7. Strictly validated dedup & cooldown using the unified injectable clock (N8, N9)
-    state = ctx.get("state")
-    if not isinstance(state, dict):
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason="state_missing",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-    cooldown_sec = float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
-    blocked, block_reason = is_dedup_or_cooldown_blocked(
-        state,
-        app_dir,
-        cid,
-        baseline_step_index,
-        now=cur_now,
-        cooldown_sec=cooldown_sec,
-    )
-    if blocked:
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason=block_reason,
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-
-    # 2. Channel verification record & fresh real-time agy.exe + desktop language_server.exe PE versions (N1, N2)
-    if ctx.get("reload_channels"):
-        try:
-            channels_data = state_mod.load_channels(env)
-        except state_mod.ChannelsCorruptError:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="channels_corrupt",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                baseline_step_index=baseline_step_index,
-            )
-    else:
-        ch_raw = ctx.get("channels_data") if ctx.get("channels_data") is not None else ctx.get("channelsData")
-        channels_data = ch_raw if isinstance(ch_raw, dict) else state_mod.default_channels()
-
-    eff_status, eff_reason, ch_entry = resolve_channel_eligibility(
-        app_dir,
-        store_channel,
-        state,
-        channels_data,
-        env,
-        version_cache=None,
-    )
-    if eff_status != "acp" or ch_entry is None:
-        return GateResult(
-            ok=False,
-            status=eff_status,
-            reason=eff_reason,
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-
-    # 3b. Canonical and real transcriptPath strictly inside <storeRoot>\brain\<cid>\ (N1)
-    tx_raw = job.get("transcriptPath")
-    if not isinstance(tx_raw, str) or not tx_raw.strip():
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason="missing_transcript_path",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-    tx_path_in = tx_raw.strip()
-    ok_tx, tx_reason = store.is_transcript_within_store(expected_store_root, cid, tx_path_in)
-    if not ok_tx:
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason=tx_reason,
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-    c_root, c_app, c_ch = discover.classify_transcript_store(tx_path_in, env)
-    if c_ch != "acp" or c_app != app_dir or not c_root or not winpath.is_same_path(c_root, expected_store_root):
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason="store_classification_mismatch",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            baseline_step_index=baseline_step_index,
-        )
-    canonical_tx = store.transcript_path_for(expected_store_root, cid)
-
-    # 6. TTL check for Stop jobs (0 <= now - stopTs <= AGC_JOB_TTL_SEC, finite non-future)
-    mode = str(ctx.get("mode") or ("stop_job" if job.get("stopTs") is not None else "idle_scan"))
-    require_ttl = bool(ctx.get("require_ttl", mode == "stop_job"))
-    if require_ttl or ("stopTs" in job and job.get("stopTs") is not None):
-        stop_ts = job.get("stopTs")
-        if not isinstance(stop_ts, (int, float)) or isinstance(stop_ts, bool):
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="invalid_stop_ts",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-        stop_ts_f = float(stop_ts)
-        if not math.isfinite(stop_ts_f) or stop_ts_f <= 0.0:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="invalid_stop_ts",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-        if stop_ts_f > cur_now:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="future_stop_ts",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-        job_ttl_sec = float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
-        if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or (cur_now - stop_ts_f) > job_ttl_sec:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="job_ttl_expired",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-
-    # 4a. Fresh archive check and fresh SQLite row attribution / IDLE / freshness (>= 2s)
-    archived = store.is_archived(expected_store_root, cid, environ=env)
-    if archived is not False:
-        return GateResult(
-            ok=False,
-            status="skipped",
-            reason="archived_or_unreadable",
-            now=cur_now,
-            cid=cid,
-            app_dir=app_dir,
-            store_root=expected_store_root,
-            transcript_path=canonical_tx,
-            baseline_step_index=baseline_step_index,
-        )
-
-    check_sqlite = ctx.get("check_sqlite", True)
-    fresh_idle: float | None = None
-    fresh_row_uris: str | None = None
-    if check_sqlite:
-        db_path = str(
-            ctx.get("db_path")
-            or ctx.get("dbPath")
-            or ntpath.join(expected_store_root, "conversation_summaries.db")
-        )
-        row = store.get_conversation_row(
-            db_path,
-            app_dir,
-            expected_store_root,
-            cid,
-            channel=store_channel,
-            timeout=2.0,
-            environ=env,
-        )
-        if row is None or row.last_modified_ts is None:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="row_not_idle",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-        fresh_idle = cur_now - row.last_modified_ts
-        if fresh_idle < MIN_SQLITE_IDLE_SEC:
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="sqlite_too_fresh",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                baseline_step_index=baseline_step_index,
-            )
-        fresh_row_uris = row.workspace_uris
-
-    # 5. Exact original baseline (lastStepIndex, fileSize, prefixSha256), zero continuation, compactable, threshold
     baseline_file_size = job.get("fileSize")
     if (
         not isinstance(baseline_file_size, int)
@@ -1439,28 +1414,278 @@ def final_send_gate(
             ok=False,
             status="skipped",
             reason="invalid_file_size",
-            now=cur_now,
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
-            transcript_path=canonical_tx,
             baseline_step_index=baseline_step_index,
         )
+    if "fileSize" in expected_target and expected_target["fileSize"] != baseline_file_size:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="target_binding_mismatch",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+        )
+
     prefix_sha = job.get("prefixSha256")
     if not store.is_valid_sha256_hex(prefix_sha):
         return GateResult(
             ok=False,
             status="skipped",
             reason="invalid_prefix_sha256",
-            now=cur_now,
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+        )
+    prefix_sha_norm = prefix_sha.lower()
+
+    tx_raw = job.get("transcriptPath")
+    if not isinstance(tx_raw, str) or not tx_raw.strip():
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="missing_transcript_path",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    tx_path_in = tx_raw.strip()
+    ok_tx, tx_reason = store.is_transcript_within_store(expected_store_root, cid, tx_path_in)
+    if not ok_tx:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason=tx_reason,
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    c_root, c_app, c_ch = discover.classify_transcript_store(tx_path_in, env)
+    if c_ch != "acp" or c_app != app_dir or not c_root or not winpath.is_same_path(c_root, expected_store_root):
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="store_classification_mismatch",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    canonical_tx = store.transcript_path_for(expected_store_root, cid)
+    if "transcriptPath" in expected_target:
+        et_tx = expected_target["transcriptPath"]
+        if not isinstance(et_tx, str) or not et_tx.strip() or not winpath.is_same_path(et_tx.strip(), canonical_tx):
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="target_binding_mismatch",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    state = ctx.get("state")
+    if not isinstance(state, dict):
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="state_missing",
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
             transcript_path=canonical_tx,
             baseline_step_index=baseline_step_index,
             baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
         )
-    prefix_sha_norm = prefix_sha.lower()
+    try:
+        state_mod.validate_state_schema(state, mutate_defaults=False)
+    except state_mod.StateCorruptError:
+        handle_state_corrupt(env)
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="state_corrupt",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    mode = str(ctx.get("mode") or ("stop_job" if job.get("stopTs") is not None else "idle_scan"))
+    require_ttl = (mode == "stop_job") or ("stopTs" in job and job.get("stopTs") is not None)
+    stop_ts_f: float | None = None
+    if require_ttl:
+        stop_ts = job.get("stopTs")
+        if not isinstance(stop_ts, (int, float)) or isinstance(stop_ts, bool):
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="invalid_stop_ts",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+        stop_ts_f = float(stop_ts)
+        if not math.isfinite(stop_ts_f) or stop_ts_f <= 0.0:
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="invalid_stop_ts",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    # =========================================================================
+    # STAGE 2: ALL slow I/O upfront (channel record + live version probes,
+    #          archive, SQLite read-only query, transcript + SHA-256, cwd)
+    # =========================================================================
+    try:
+        channels_data = state_mod.load_channels(env)
+    except state_mod.ChannelsCorruptError:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="channels_corrupt",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    eff_status, eff_reason, ch_entry, agy_bin = _resolve_channel_eligibility_with_bin(
+        app_dir,
+        store_channel,
+        state,
+        channels_data,
+        env,
+    )
+    if eff_status != "acp" or ch_entry is None or not agy_bin:
+        # Never persist pending_manual if plugin itself is disabled in config.json / env
+        if eff_status == "pending_manual":
+            ok_en_early, en_reason_early = enabled.is_plugin_enabled(
+                plugin_root=plugin_root,
+                environ=env,
+            )
+            if not ok_en_early:
+                return GateResult(
+                    ok=False,
+                    status="skipped",
+                    reason=f"disabled:{en_reason_early}",
+                    now=_fail_now(),
+                    cid=cid,
+                    app_dir=app_dir,
+                    store_root=expected_store_root,
+                    transcript_path=canonical_tx,
+                    baseline_step_index=baseline_step_index,
+                    baseline_file_size=baseline_file_size,
+                    baseline_prefix_sha256=prefix_sha_norm,
+                )
+        return GateResult(
+            ok=False,
+            status=eff_status,
+            reason=eff_reason,
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    archived = store.is_archived(expected_store_root, cid, environ=env)
+    if archived is not False:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="archived_or_unreadable",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    db_path = str(
+        ctx.get("db_path")
+        or ctx.get("dbPath")
+        or ntpath.join(expected_store_root, "conversation_summaries.db")
+    )
+    row = store.get_conversation_row(
+        db_path,
+        app_dir,
+        expected_store_root,
+        cid,
+        channel=store_channel,
+        timeout=2.0,
+        environ=env,
+    )
+    if row is None or row.last_modified_ts is None:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="row_not_idle",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    row_last_modified_ts = float(row.last_modified_ts)
+    fresh_row_uris = row.workspace_uris
 
     analysis = store.analyze_transcript(canonical_tx)
     if not analysis.compactable:
@@ -1468,7 +1693,7 @@ def final_send_gate(
             ok=False,
             status="skipped",
             reason=f"not_compactable:{analysis.reason}",
-            now=cur_now,
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
@@ -1482,7 +1707,7 @@ def final_send_gate(
             ok=False,
             status="skipped",
             reason="transcript_drifted",
-            now=cur_now,
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
@@ -1503,7 +1728,7 @@ def final_send_gate(
             ok=False,
             status="skipped",
             reason=f"baseline_mismatch:{match_reason}",
-            now=cur_now,
+            now=_fail_now(),
             cid=cid,
             app_dir=app_dir,
             store_root=expected_store_root,
@@ -1520,23 +1745,7 @@ def final_send_gate(
                 ok=False,
                 status="skipped",
                 reason="below_immediate_threshold",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                tokens=analysis.tokens,
-                baseline_step_index=baseline_step_index,
-                baseline_file_size=baseline_file_size,
-                baseline_prefix_sha256=prefix_sha_norm,
-            )
-        min_idle = ctx.get("min_idle_sec")
-        if min_idle is not None and fresh_idle is not None and fresh_idle < float(min_idle):
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="fallback_idle_too_short",
-                now=cur_now,
+                now=_fail_now(),
                 cid=cid,
                 app_dir=app_dir,
                 store_root=expected_store_root,
@@ -1548,31 +1757,12 @@ def final_send_gate(
             )
     elif mode == "idle_scan":
         idle_tokens = agc_env.int_env("AGC_IDLE_TOKENS", agc_env.DEFAULT_IDLE_TOKENS, env)
-        idle_min_sec = float_env("AGC_IDLE_MIN_SEC", agc_env.DEFAULT_IDLE_MIN_SEC, env)
-        idle_max_sec = float_env("AGC_IDLE_MAX_SEC", agc_env.DEFAULT_IDLE_MAX_SEC, env)
         if idle_tokens <= 0 or analysis.tokens < idle_tokens:
             return GateResult(
                 ok=False,
                 status="skipped",
                 reason="below_idle_threshold",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                tokens=analysis.tokens,
-                baseline_step_index=baseline_step_index,
-                baseline_file_size=baseline_file_size,
-                baseline_prefix_sha256=prefix_sha_norm,
-            )
-        if fresh_idle is not None and (
-            fresh_idle < idle_min_sec or (idle_max_sec > 0 and fresh_idle > idle_max_sec)
-        ):
-            return GateResult(
-                ok=False,
-                status="skipped",
-                reason="idle_window_mismatch",
-                now=cur_now,
+                now=_fail_now(),
                 cid=cid,
                 app_dir=app_dir,
                 store_root=expected_store_root,
@@ -1590,7 +1780,7 @@ def final_send_gate(
                     ok=False,
                     status="skipped",
                     reason="below_threshold",
-                    now=cur_now,
+                    now=_fail_now(),
                     cid=cid,
                     app_dir=app_dir,
                     store_root=expected_store_root,
@@ -1601,31 +1791,19 @@ def final_send_gate(
                     baseline_prefix_sha256=prefix_sha_norm,
                 )
 
-    # 4b. Workspace cwd validity (checked after transcript validity so skip_cwd only fires for compactable sessions)
     bound_cwd = str(job.get("cwd") or "").strip()
-    if check_sqlite:
-        fresh_cwd = uri.first_workspace_path(fresh_row_uris or "")
-        if not fresh_cwd or not os.path.isdir(fresh_cwd):
-            return GateResult(
-                ok=False,
-                status="skip_cwd",
-                reason="invalid_or_missing_workspace_cwd",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                tokens=analysis.tokens,
-                baseline_step_index=baseline_step_index,
-                baseline_file_size=baseline_file_size,
-                baseline_prefix_sha256=prefix_sha_norm,
-            )
-        if bound_cwd and not winpath.is_same_path(fresh_cwd, bound_cwd):
+    fresh_cwd = uri.first_workspace_path(fresh_row_uris or "")
+    if not fresh_cwd or not os.path.isdir(fresh_cwd):
+        ok_en_cwd, en_reason_cwd = enabled.is_plugin_enabled(
+            plugin_root=plugin_root,
+            environ=env,
+        )
+        if not ok_en_cwd:
             return GateResult(
                 ok=False,
                 status="skipped",
-                reason="workspace_cwd_changed",
-                now=cur_now,
+                reason=f"disabled:{en_reason_cwd}",
+                now=_fail_now(),
                 cid=cid,
                 app_dir=app_dir,
                 store_root=expected_store_root,
@@ -1635,24 +1813,36 @@ def final_send_gate(
                 baseline_file_size=baseline_file_size,
                 baseline_prefix_sha256=prefix_sha_norm,
             )
-        resolved_cwd = fresh_cwd
-    else:
-        if not bound_cwd or not os.path.isdir(bound_cwd):
-            return GateResult(
-                ok=False,
-                status="skip_cwd",
-                reason="invalid_or_missing_workspace_cwd",
-                now=cur_now,
-                cid=cid,
-                app_dir=app_dir,
-                store_root=expected_store_root,
-                transcript_path=canonical_tx,
-                tokens=analysis.tokens,
-                baseline_step_index=baseline_step_index,
-                baseline_file_size=baseline_file_size,
-                baseline_prefix_sha256=prefix_sha_norm,
-            )
-        resolved_cwd = bound_cwd
+        return GateResult(
+            ok=False,
+            status="skip_cwd",
+            reason="invalid_or_missing_workspace_cwd",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    if bound_cwd and not winpath.is_same_path(fresh_cwd, bound_cwd):
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="workspace_cwd_changed",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    resolved_cwd = fresh_cwd
 
     extra_recheck = ctx.get("pre_prompt_recheck")
     if callable(extra_recheck):
@@ -1665,6 +1855,121 @@ def final_send_gate(
                 ok=False,
                 status="skipped",
                 reason=f"pre_prompt_recheck:{extra_reason}",
+                now=_fail_now(),
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    # =========================================================================
+    # STAGE 3: LAST — immediately before stdin.write (zero slow I/O afterwards!)
+    #   3a. Re-read plugin enablement live from disk config.json
+    #   3b. Sample fresh timestamp `cur_now = float(now_fn())`
+    #   3c. Check SQLite freshness & idle window with fresh `cur_now`
+    #   3d. Check Stop-job TTL with fresh `cur_now`
+    #   3e. Re-validate strict state schema + dedup & cooldown with fresh `cur_now`
+    # =========================================================================
+    ok_en, en_reason = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
+    if not ok_en:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason=f"disabled:{en_reason}",
+            now=_fail_now(),
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    try:
+        cur_now = float(now_fn())
+    except Exception:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="invalid_now",
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+    if not math.isfinite(cur_now) or cur_now <= 0.0:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="invalid_now",
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    fresh_idle = cur_now - row_last_modified_ts
+    if fresh_idle < MIN_SQLITE_IDLE_SEC:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="sqlite_too_fresh",
+            now=cur_now,
+            cid=cid,
+            app_dir=app_dir,
+            store_root=expected_store_root,
+            transcript_path=canonical_tx,
+            cwd=resolved_cwd,
+            tokens=analysis.tokens,
+            baseline_step_index=baseline_step_index,
+            baseline_file_size=baseline_file_size,
+            baseline_prefix_sha256=prefix_sha_norm,
+        )
+
+    if mode == "stop_job":
+        min_idle = ctx.get("min_idle_sec")
+        if min_idle is not None and fresh_idle < float(min_idle):
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="fallback_idle_too_short",
+                now=cur_now,
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+    elif mode == "idle_scan":
+        idle_min_sec = float_env("AGC_IDLE_MIN_SEC", agc_env.DEFAULT_IDLE_MIN_SEC, env)
+        idle_max_sec = float_env("AGC_IDLE_MAX_SEC", agc_env.DEFAULT_IDLE_MAX_SEC, env)
+        if fresh_idle < idle_min_sec or (idle_max_sec > 0 and fresh_idle > idle_max_sec):
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="idle_window_mismatch",
                 now=cur_now,
                 cid=cid,
                 app_dir=app_dir,
@@ -1677,12 +1982,57 @@ def final_send_gate(
                 baseline_prefix_sha256=prefix_sha_norm,
             )
 
-    agy_bin = discover.discover_agy_bin(env)
-    if not agy_bin:
+    if require_ttl and stop_ts_f is not None:
+        if stop_ts_f > cur_now:
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="future_stop_ts",
+                now=cur_now,
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+        job_ttl_sec = float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
+        if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or (cur_now - stop_ts_f) > job_ttl_sec:
+            return GateResult(
+                ok=False,
+                status="skipped",
+                reason="job_ttl_expired",
+                now=cur_now,
+                cid=cid,
+                app_dir=app_dir,
+                store_root=expected_store_root,
+                transcript_path=canonical_tx,
+                cwd=resolved_cwd,
+                tokens=analysis.tokens,
+                baseline_step_index=baseline_step_index,
+                baseline_file_size=baseline_file_size,
+                baseline_prefix_sha256=prefix_sha_norm,
+            )
+
+    cooldown_sec = float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
+    blocked, block_reason = is_dedup_or_cooldown_blocked(
+        state,
+        app_dir,
+        cid,
+        baseline_step_index,
+        now=cur_now,
+        cooldown_sec=cooldown_sec,
+    )
+    if blocked:
+        if block_reason == "state_corrupt":
+            handle_state_corrupt(env)
         return GateResult(
             ok=False,
-            status="unavailable",
-            reason="agy_bin_missing",
+            status="skipped",
+            reason=block_reason,
             now=cur_now,
             cid=cid,
             app_dir=app_dir,
@@ -1714,16 +2064,6 @@ def final_send_gate(
     )
 
 
-def _safe_clock_now(clock_fn: Callable[[], float], fallback: float) -> float:
-    try:
-        val = float(clock_fn())
-    except Exception:
-        return fallback
-    if math.isfinite(val) and val > 0.0:
-        return val
-    return fallback
-
-
 def _record_pre_prompt_failure(
     state: dict[str, Any],
     key: str,
@@ -1733,6 +2073,7 @@ def _record_pre_prompt_failure(
     now: float,
     environ: dict[str, str] | None,
 ) -> TransactionResult:
+    app_dir, cid = state_mod.parse_record_key(key)
     safe_reason = sanitize_error_reason(reason)
     if not safe_reason:
         safe_reason = "acp_error"
@@ -1748,11 +2089,13 @@ def _record_pre_prompt_failure(
         state,
         key,
         {
+            "cid": cid,
+            "appDir": app_dir,
+            "channel": "acp",
+            "status": "error",
             "lastStepIndex": baseline_step_index,
             "attemptedAt": now,
             "tokensBefore": tokens,
-            "channel": "acp",
-            "status": "error",
             "detail": detail,
         },
     )
@@ -1775,6 +2118,7 @@ def _record_prompt_sent_failure(
     environ: dict[str, str] | None,
     rejected: list[str] | None = None,
 ) -> TransactionResult:
+    app_dir, cid = state_mod.parse_record_key(key)
     safe_reason = sanitize_error_reason(reason)
     if not safe_reason:
         safe_reason = "acp_error"
@@ -1788,11 +2132,13 @@ def _record_prompt_sent_failure(
         state,
         key,
         {
+            "cid": cid,
+            "appDir": app_dir,
+            "channel": "acp",
+            "status": "unresolved",
             "lastStepIndex": baseline_step_index,
             "attemptedAt": now,
             "tokensBefore": tokens,
-            "channel": "acp",
-            "status": "unresolved",
             "detail": detail,
         },
     )
@@ -1816,17 +2162,13 @@ def _fast_pre_persist_check(
 ) -> GateResult:
     """Fast zero-subprocess pre-check after session/load and before persisting inFlight.phase='prompt_sent'.
 
-    The full authoritative 7-check final_send_gate() (including live agy/LS version reads) ALWAYS runs
-    immediately after persist(phase='prompt_sent') returns via pre_write_gate before any stdin byte is written.
+    The full 3-stage final_send_gate() (with live agy/LS version probes in Stage 2 and fresh
+    enabled + fresh now + freshness + TTL + dedup/cooldown in Stage 3) ALWAYS runs inside
+    AcpClient.session_prompt_compact() after persist(phase='prompt_sent') returns and before
+    any byte is written to stdin.
     """
     env_raw = ctx.get("environ") if ctx.get("environ") is not None else ctx.get("env")
     env = os.environ if env_raw is None else env_raw
-    try:
-        cur_now = float(now_fn())
-    except Exception:
-        return GateResult(ok=False, status="skipped", reason="invalid_now")
-    if not math.isfinite(cur_now) or cur_now <= 0.0:
-        return GateResult(ok=False, status="skipped", reason="invalid_now")
 
     cid = str(job.get("cid") or "")
     app_dir = str(job.get("appDir") or "")
@@ -1836,30 +2178,6 @@ def _fast_pre_persist_check(
     base_size = int(job.get("fileSize", 0))
     base_sha = str(job.get("prefixSha256") or "").lower()
 
-    if ctx.get("check_enabled", True):
-        plugin_root = ctx.get("plugin_root") or ctx.get("pluginRoot") or job.get("pluginRoot")
-        ok_en, en_reason = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
-        if not ok_en:
-            return GateResult(ok=False, status="skipped", reason=f"disabled:{en_reason}", now=cur_now)
-    elif agc_env.bool_env("AGC_DISABLE_COMPACT", False, env):
-        return GateResult(ok=False, status="skipped", reason="disabled:disabled_by_env", now=cur_now)
-
-    mode = str(ctx.get("mode") or ("stop_job" if job.get("stopTs") is not None else "idle_scan"))
-    require_ttl = bool(ctx.get("require_ttl", mode == "stop_job"))
-    if require_ttl or ("stopTs" in job and job.get("stopTs") is not None):
-        stop_ts = job.get("stopTs")
-        if (
-            not isinstance(stop_ts, (int, float))
-            or isinstance(stop_ts, bool)
-            or not math.isfinite(float(stop_ts))
-            or float(stop_ts) <= 0.0
-            or float(stop_ts) > cur_now
-        ):
-            return GateResult(ok=False, status="skipped", reason="invalid_stop_ts", now=cur_now)
-        job_ttl_sec = float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
-        if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or (cur_now - float(stop_ts)) > job_ttl_sec:
-            return GateResult(ok=False, status="skipped", reason="job_ttl_expired", now=cur_now)
-
     pre_delta = store.read_steps_after(
         tx_path,
         base_step,
@@ -1867,7 +2185,12 @@ def _fast_pre_persist_check(
         baseline_prefix_sha256=base_sha,
     )
     if not pre_delta.ok or pre_delta.steps or pre_delta.file_size != base_size:
-        return GateResult(ok=False, status="skipped", reason="pre_prompt_transcript_changed", now=cur_now)
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason="pre_prompt_transcript_changed",
+            now=_safe_clock_now(now_fn, 0.0),
+        )
 
     extra_recheck = ctx.get("pre_prompt_recheck")
     if callable(extra_recheck):
@@ -1880,8 +2203,41 @@ def _fast_pre_persist_check(
                 ok=False,
                 status="skipped",
                 reason=f"pre_prompt_recheck:{extra_reason}",
-                now=cur_now,
+                now=_safe_clock_now(now_fn, 0.0),
             )
+
+    plugin_root = ctx.get("plugin_root") or ctx.get("pluginRoot") or job.get("pluginRoot")
+    ok_en, en_reason = enabled.is_plugin_enabled(plugin_root=plugin_root, environ=env)
+    if not ok_en:
+        return GateResult(
+            ok=False,
+            status="skipped",
+            reason=f"disabled:{en_reason}",
+            now=_safe_clock_now(now_fn, 0.0),
+        )
+
+    try:
+        cur_now = float(now_fn())
+    except Exception:
+        return GateResult(ok=False, status="skipped", reason="invalid_now")
+    if not math.isfinite(cur_now) or cur_now <= 0.0:
+        return GateResult(ok=False, status="skipped", reason="invalid_now")
+
+    mode = str(ctx.get("mode") or ("stop_job" if job.get("stopTs") is not None else "idle_scan"))
+    require_ttl = (mode == "stop_job") or ("stopTs" in job and job.get("stopTs") is not None)
+    if require_ttl:
+        stop_ts = job.get("stopTs")
+        if (
+            not isinstance(stop_ts, (int, float))
+            or isinstance(stop_ts, bool)
+            or not math.isfinite(float(stop_ts))
+            or float(stop_ts) <= 0.0
+            or float(stop_ts) > cur_now
+        ):
+            return GateResult(ok=False, status="skipped", reason="invalid_stop_ts", now=cur_now)
+        job_ttl_sec = float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
+        if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or (cur_now - float(stop_ts)) > job_ttl_sec:
+            return GateResult(ok=False, status="skipped", reason="job_ttl_expired", now=cur_now)
 
     return GateResult(
         ok=True,
@@ -1912,15 +2268,18 @@ def _rollback_provably_unsent(
     """Cleanly roll back inFlight=None after provably-unsent final_send_gate abort (0 bytes written to stdin)."""
     state["inFlight"] = None
     if gate_res.status == "pending_manual":
+        app_dir, cid = state_mod.parse_record_key(key)
         state_mod.set_compacted_record(
             state,
             key,
             {
+                "cid": cid,
+                "appDir": app_dir,
+                "channel": "acp",
+                "status": "pending_manual",
                 "lastStepIndex": baseline_step_index,
                 "attemptedAt": gate_res.now if gate_res.now > 0.0 else time.time(),
                 "tokensBefore": tokens,
-                "channel": "acp",
-                "status": "pending_manual",
                 "detail": gate_res.reason,
             },
         )
@@ -1936,50 +2295,64 @@ def _rollback_provably_unsent(
     return TransactionResult(status="skipped", reason=f"final_send_gate:{gate_res.reason}")
 
 
-def execute_compaction_transaction(
+def _resolve_bound_target(
     *,
-    state: dict[str, Any],
-    channels_data: dict[str, Any],
-    app_dir: str,
-    store_channel: str,
-    cid: str,
-    cwd: str,
-    transcript_path: str,
-    baseline_step_index: int,
-    baseline_file_size: int,
-    tokens: int,
-    environ: dict[str, str] | None = None,
-    now: float | None = None,
-    now_fn: Callable[[], float] | None = None,
-    version_cache: dict[str, str | None] | None = None,  # Deprecated/ignored per N2
-    save_state_fn: Callable[..., None] | None = None,
-    baseline_prefix_sha256: str | None = None,
-    pre_prompt_recheck: Callable[[], tuple[bool, str]] | None = None,
-    gate_job: dict[str, Any] | None = None,
-    gate_ctx: dict[str, Any] | None = None,
-) -> TransactionResult:
-    """Execute the v2.1 at-most-once compaction transaction (caller must hold global FileLock).
+    target: CompactionTarget | None,
+    app_dir: str | None,
+    store_channel: str | None,
+    cid: str | None,
+    cwd: str | None,
+    transcript_path: str | None,
+    baseline_step_index: int | None,
+    baseline_file_size: int | None,
+    baseline_prefix_sha256: str | None,
+    tokens: int | None,
+    gate_job: dict[str, Any] | None,
+    gate_ctx: dict[str, Any] | None,
+    env: Any,
+) -> tuple[bool, str, CompactionTarget | None]:
+    """Bind gate job and send execution to a single CompactionTarget; hard-cancel on any identity mismatch."""
+    if target is not None:
+        if not isinstance(target, CompactionTarget):
+            return False, "invalid_target", None
+        if cid is not None and cid != target.cid:
+            return False, "target_binding_mismatch", None
+        if app_dir is not None and app_dir != target.app_dir:
+            return False, "target_binding_mismatch", None
+        if store_channel is not None and store_channel != target.channel:
+            return False, "target_binding_mismatch", None
+        if isinstance(gate_job, dict):
+            if "cid" in gate_job and gate_job["cid"] != target.cid:
+                return False, "target_binding_mismatch", None
+            if "appDir" in gate_job and gate_job["appDir"] != target.app_dir:
+                return False, "target_binding_mismatch", None
+            if "storeChannel" in gate_job and gate_job["storeChannel"] is not None and gate_job["storeChannel"] != target.channel:
+                return False, "target_binding_mismatch", None
+            if "channel" in gate_job and gate_job["channel"] is not None and gate_job["channel"] != target.channel:
+                return False, "target_binding_mismatch", None
+            if "transcriptPath" in gate_job and gate_job["transcriptPath"] is not None:
+                if not isinstance(gate_job["transcriptPath"], str) or not winpath.is_same_path(
+                    gate_job["transcriptPath"].strip(), target.transcript_path
+                ):
+                    return False, "target_binding_mismatch", None
+            if "lastStepIndex" in gate_job and gate_job["lastStepIndex"] != target.baseline_step_index:
+                return False, "target_binding_mismatch", None
+            if "fileSize" in gate_job and gate_job["fileSize"] != target.baseline_file_size:
+                return False, "target_binding_mismatch", None
+        return True, "ok", target
 
-    Enforces final_send_gate() before starting ACP, after session/load before persisting prompt_sent,
-    and AGAIN via pre_write_gate immediately after persist(phase="prompt_sent") returns and before any
-    byte is written to stdin (N10). Cooldown attemptedAt is anchored at actual send/completion time (N9).
-    """
-    _ = version_cache  # Explicitly never reuse batch version cache (N2)
-    env = os.environ if environ is None else environ
-    if now_fn is not None:
-        clock_fn: Callable[[], float] = now_fn
-    elif now is not None:
-        _fixed_now = float(now)
-        clock_fn = lambda: _fixed_now  # noqa: E731
-    else:
-        clock_fn = time.time
+    if (
+        cid is None
+        or app_dir is None
+        or store_channel is None
+        or cwd is None
+        or transcript_path is None
+        or baseline_step_index is None
+        or baseline_file_size is None
+        or tokens is None
+    ):
+        return False, "missing_target_fields", None
 
-    start_ts = _safe_clock_now(clock_fn, time.time())
-    key = state_mod.make_compacted_key(app_dir, cid)
-    logger = agc_log.get_logger("compact.channels", env)
-    persist = save_state_fn or state_mod.save_state
-
-    # Resolve baseline prefix SHA-256 upfront only when cid is valid and sha wasn't supplied
     resolved_prefix_sha: str | None = (
         str(baseline_prefix_sha256).strip().lower() if baseline_prefix_sha256 is not None else None
     )
@@ -1994,40 +2367,151 @@ def execute_compaction_transaction(
     ):
         resolved_prefix_sha = store.compute_file_prefix_sha256(transcript_path, baseline_file_size)
 
-    g_job: dict[str, Any] = dict(gate_job) if isinstance(gate_job, dict) else {}
-    g_job.setdefault("cid", cid)
-    g_job.setdefault("appDir", app_dir)
-    g_job.setdefault("storeChannel", store_channel)
-    g_job.setdefault("transcriptPath", transcript_path)
-    g_job.setdefault("lastStepIndex", baseline_step_index)
-    g_job.setdefault("fileSize", baseline_file_size)
-    g_job.setdefault("tokens", tokens)
-    g_job.setdefault("cwd", cwd)
-    if resolved_prefix_sha is not None and "prefixSha256" not in g_job:
-        g_job["prefixSha256"] = resolved_prefix_sha
-    if "storeRoot" not in g_job and app_dir in discover.STANDARD_APP_DIRS:
-        g_job["storeRoot"] = winpath.normalize(ntpath.join(agc_env.gemini_dir(env), app_dir))
+    stop_ts_val: float | None = None
+    plugin_root_val = ""
+    store_root_val = (
+        winpath.normalize(ntpath.join(agc_env.gemini_dir(env), app_dir))
+        if isinstance(app_dir, str) and app_dir in discover.STANDARD_APP_DIRS
+        else ""
+    )
 
-    if isinstance(gate_ctx, dict):
-        g_ctx: dict[str, Any] = dict(gate_ctx)
-        g_ctx.setdefault("environ", env)
-        g_ctx.setdefault("state", state)
-        g_ctx.setdefault("channels_data", channels_data)
+    if isinstance(gate_job, dict):
+        if "cid" in gate_job and gate_job["cid"] != cid:
+            return False, "target_binding_mismatch", None
+        if "appDir" in gate_job and gate_job["appDir"] != app_dir:
+            return False, "target_binding_mismatch", None
+        if "storeChannel" in gate_job and gate_job["storeChannel"] is not None and gate_job["storeChannel"] != store_channel:
+            return False, "target_binding_mismatch", None
+        if "channel" in gate_job and gate_job["channel"] is not None and gate_job["channel"] != store_channel:
+            return False, "target_binding_mismatch", None
+        if "transcriptPath" in gate_job and gate_job["transcriptPath"] is not None:
+            if not isinstance(gate_job["transcriptPath"], str) or not winpath.is_same_path(
+                gate_job["transcriptPath"].strip(), transcript_path
+            ):
+                return False, "target_binding_mismatch", None
+        if "lastStepIndex" in gate_job and gate_job["lastStepIndex"] != baseline_step_index:
+            return False, "target_binding_mismatch", None
+        if "fileSize" in gate_job and gate_job["fileSize"] != baseline_file_size:
+            return False, "target_binding_mismatch", None
+        if "prefixSha256" in gate_job and gate_job["prefixSha256"] is not None:
+            gj_sha = str(gate_job["prefixSha256"]).strip().lower()
+            if resolved_prefix_sha is not None and gj_sha != resolved_prefix_sha:
+                return False, "target_binding_mismatch", None
+            resolved_prefix_sha = gj_sha
+        if isinstance(gate_job.get("storeRoot"), str) and gate_job["storeRoot"].strip():
+            store_root_val = gate_job["storeRoot"].strip()
+        if isinstance(gate_job.get("pluginRoot"), str) and gate_job["pluginRoot"].strip():
+            plugin_root_val = gate_job["pluginRoot"].strip()
+        if "stopTs" in gate_job and gate_job["stopTs"] is not None:
+            stop_ts_val = gate_job["stopTs"]
+
+    if not plugin_root_val and isinstance(gate_ctx, dict):
+        pr_ctx = gate_ctx.get("plugin_root") or gate_ctx.get("pluginRoot")
+        if isinstance(pr_ctx, str) and pr_ctx.strip():
+            plugin_root_val = pr_ctx.strip()
+
+    bound = CompactionTarget(
+        cid=cid,
+        app_dir=app_dir,
+        channel=store_channel,
+        store_root=store_root_val,
+        transcript_path=transcript_path,
+        cwd=cwd,
+        baseline_step_index=baseline_step_index,
+        baseline_file_size=baseline_file_size,
+        baseline_prefix_sha256=resolved_prefix_sha or "",
+        tokens=tokens,
+        plugin_root=plugin_root_val,
+        stop_ts=stop_ts_val,
+    )
+    return True, "ok", bound
+
+
+def execute_compaction_transaction(
+    *,
+    state: dict[str, Any],
+    target: CompactionTarget | None = None,
+    channels_data: dict[str, Any] | None = None,  # Deprecated/ignored per R3B: always reload from disk
+    app_dir: str | None = None,
+    store_channel: str | None = None,
+    cid: str | None = None,
+    cwd: str | None = None,
+    transcript_path: str | None = None,
+    baseline_step_index: int | None = None,
+    baseline_file_size: int | None = None,
+    tokens: int | None = None,
+    environ: dict[str, str] | None = None,
+    now: float | None = None,
+    now_fn: Callable[[], float] | None = None,
+    version_cache: dict[str, str | None] | None = None,  # Deprecated/ignored per N2
+    save_state_fn: Callable[..., None] | None = None,
+    baseline_prefix_sha256: str | None = None,
+    pre_prompt_recheck: Callable[[], tuple[bool, str]] | None = None,
+    gate_job: dict[str, Any] | None = None,
+    gate_ctx: dict[str, Any] | None = None,
+) -> TransactionResult:
+    """Execute the v2.1 at-most-once compaction transaction (caller must hold global FileLock).
+
+    Hard-binds gate and send execution to a single CompactionTarget, never disables enabled/SQLite/
+    disk-channels/TTL checks even when gate_ctx is omitted, and executes final_send_gate() inside
+    AcpClient.session_prompt_compact() after persist(phase="prompt_sent") and before any stdin byte.
+    """
+    _ = version_cache  # Explicitly never reuse batch version cache (N2)
+    _ = channels_data  # Explicitly never trust stale in-memory channels_data (R3B)
+    env = os.environ if environ is None else environ
+    if now_fn is not None:
+        clock_fn: Callable[[], float] = now_fn
+    elif now is not None:
+        _fixed_now = float(now)
+        clock_fn = lambda: _fixed_now  # noqa: E731
     else:
-        g_ctx = {
-            "environ": env,
-            "state": state,
-            "channels_data": channels_data,
-            "reload_channels": False,
-            "mode": "direct",
-            "check_enabled": False,
-            "check_sqlite": False,
-            "require_ttl": False,
-        }
+        clock_fn = time.time
+
+    ok_bind, bind_reason, bound_target = _resolve_bound_target(
+        target=target,
+        app_dir=app_dir,
+        store_channel=store_channel,
+        cid=cid,
+        cwd=cwd,
+        transcript_path=transcript_path,
+        baseline_step_index=baseline_step_index,
+        baseline_file_size=baseline_file_size,
+        baseline_prefix_sha256=baseline_prefix_sha256,
+        tokens=tokens,
+        gate_job=gate_job,
+        gate_ctx=gate_ctx,
+        env=env,
+    )
+    if not ok_bind or bound_target is None:
+        return TransactionResult(status="skipped", reason=bind_reason)
+
+    start_ts = _safe_clock_now(clock_fn, time.time())
+    key = state_mod.make_compacted_key(bound_target.app_dir, bound_target.cid)
+    logger = agc_log.get_logger("compact.channels", env)
+    persist = save_state_fn or state_mod.save_state
+
+    g_job = bound_target.to_gate_job()
+
+    g_ctx: dict[str, Any] = dict(gate_ctx) if isinstance(gate_ctx, dict) else {}
+    g_ctx["environ"] = env
+    g_ctx["state"] = state
+    g_ctx.pop("channels_data", None)
+    g_ctx.pop("channelsData", None)
+    g_ctx["reload_channels"] = True
+    g_ctx["check_enabled"] = True
+    g_ctx["check_sqlite"] = True
+    if "mode" not in g_ctx or not g_ctx["mode"]:
+        g_ctx["mode"] = "stop_job" if bound_target.stop_ts is not None else "direct"
+    g_ctx["require_ttl"] = (g_ctx["mode"] == "stop_job") or (bound_target.stop_ts is not None)
+    if bound_target.plugin_root and not (g_ctx.get("plugin_root") or g_ctx.get("pluginRoot")):
+        g_ctx["plugin_root"] = bound_target.plugin_root
+    if bound_target.store_root and not (g_ctx.get("db_path") or g_ctx.get("dbPath")):
+        g_ctx["db_path"] = ntpath.join(bound_target.store_root, "conversation_summaries.db")
+    g_ctx["expected_target"] = bound_target
     if pre_prompt_recheck is not None:
         g_ctx["pre_prompt_recheck"] = pre_prompt_recheck
 
-    # Phase 0: Authoritative entry check via final_send_gate (fresh versions, cid, path, baseline, dedup/cooldown)
+    # Phase 0: Authoritative entry check via 3-stage final_send_gate
     entry_gate = final_send_gate(g_job, g_ctx, now_fn=clock_fn)
     if not entry_gate.ok:
         if entry_gate.status == "pending_manual":
@@ -2035,11 +2519,13 @@ def execute_compaction_transaction(
                 state,
                 key,
                 {
-                    "lastStepIndex": baseline_step_index,
-                    "attemptedAt": entry_gate.now if entry_gate.now > 0.0 else start_ts,
-                    "tokensBefore": tokens,
+                    "cid": bound_target.cid,
+                    "appDir": bound_target.app_dir,
                     "channel": "acp",
                     "status": "pending_manual",
+                    "lastStepIndex": bound_target.baseline_step_index,
+                    "attemptedAt": entry_gate.now if entry_gate.now > 0.0 else start_ts,
+                    "tokensBefore": bound_target.tokens,
                     "detail": entry_gate.reason,
                 },
             )
@@ -2062,23 +2548,34 @@ def execute_compaction_transaction(
     if not agy_bin or ch_entry is None:
         return TransactionResult(status="unavailable", reason="agy_bin_missing")
 
-    resolved_prefix_sha = entry_gate.baseline_prefix_sha256
-    canonical_tx = entry_gate.transcript_path
-    resolved_cwd = entry_gate.cwd
-    g_job["transcriptPath"] = canonical_tx
-    g_job["cwd"] = resolved_cwd
-    g_job["prefixSha256"] = resolved_prefix_sha
+    # Lock in canonical verified target fields from entry_gate
+    bound_target = CompactionTarget(
+        cid=entry_gate.cid,
+        app_dir=entry_gate.app_dir,
+        channel="acp",
+        store_root=entry_gate.store_root,
+        transcript_path=entry_gate.transcript_path,
+        cwd=entry_gate.cwd,
+        baseline_step_index=entry_gate.baseline_step_index,
+        baseline_file_size=entry_gate.baseline_file_size,
+        baseline_prefix_sha256=entry_gate.baseline_prefix_sha256,
+        tokens=entry_gate.tokens or bound_target.tokens,
+        plugin_root=bound_target.plugin_root,
+        stop_ts=bound_target.stop_ts,
+    )
+    g_job = bound_target.to_gate_job()
+    g_ctx["expected_target"] = bound_target
     start_ts = entry_gate.now
 
     # Phase 1: Atomically persist inFlight(phase="pre_prompt"); abort if persistence fails
     state["inFlight"] = {
-        "cid": cid,
-        "appDir": app_dir,
-        "channel": "acp",
-        "baselineLastStepIndex": baseline_step_index,
-        "baselineFileSize": baseline_file_size,
-        "baselinePrefixSha256": resolved_prefix_sha,
-        "tokensBefore": tokens,
+        "cid": bound_target.cid,
+        "appDir": bound_target.app_dir,
+        "channel": bound_target.channel,
+        "baselineLastStepIndex": bound_target.baseline_step_index,
+        "baselineFileSize": bound_target.baseline_file_size,
+        "baselinePrefixSha256": bound_target.baseline_prefix_sha256,
+        "tokensBefore": bound_target.tokens,
         "phase": "pre_prompt",
         "startedAt": start_ts,
     }
@@ -2095,7 +2592,7 @@ def execute_compaction_transaction(
     expected_delta = ch_entry.get("expectedDeltaTypes") or DEFAULT_EXPECTED_DELTA_TYPES
 
     gemini_dir = agc_env.gemini_dir(env)
-    client = AcpClient(agy_bin, gemini_dir, app_dir, resolved_cwd, environ=env)
+    client = AcpClient(agy_bin, gemini_dir, bound_target.app_dir, bound_target.cwd, environ=env)
     deadline = time.monotonic() + max(0.1, compact_timeout)
     force_kill = False
     send_clock: dict[str, float | None] = {"ts": None}
@@ -2103,30 +2600,35 @@ def execute_compaction_transaction(
     def _capture_send_ts() -> None:
         send_clock["ts"] = max(start_ts, _safe_clock_now(clock_fn, start_ts))
 
-    def _pre_write_gate() -> GateResult:
-        res = final_send_gate(g_job, g_ctx, now_fn=clock_fn)
-        if res.ok and res.channel_entry is not None:
-            nonlocal expected_delta
-            expected_delta = res.channel_entry.get("expectedDeltaTypes") or DEFAULT_EXPECTED_DELTA_TYPES
-        return res
-
     try:
         # Step 3a: start -> initialize -> session/load (still pre_prompt phase!)
         try:
             client.start()
             client.initialize(deadline)
-            client.session_load(cid, resolved_cwd, deadline)
+            client.session_load(bound_target.cid, bound_target.cwd, deadline)
         except AcpTimeoutError as exc:
             force_kill = True
             err_ts = max(start_ts, _safe_clock_now(clock_fn, start_ts))
             return _record_pre_prompt_failure(
-                state, key, baseline_step_index, tokens, str(exc), err_ts, env
+                state,
+                key,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
+                str(exc),
+                err_ts,
+                env,
             )
         except AcpError as exc:
             force_kill = True
             err_ts = max(start_ts, _safe_clock_now(clock_fn, start_ts))
             return _record_pre_prompt_failure(
-                state, key, baseline_step_index, tokens, str(exc), err_ts, env
+                state,
+                key,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
+                str(exc),
+                err_ts,
+                env,
             )
 
         # Check remaining deadline right after session/load before running fast pre-persist gate
@@ -2134,19 +2636,25 @@ def execute_compaction_transaction(
             force_kill = True
             err_ts = max(start_ts, _safe_clock_now(clock_fn, start_ts))
             return _record_pre_prompt_failure(
-                state, key, baseline_step_index, tokens, "acp_timeout:session/prompt", err_ts, env
+                state,
+                key,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
+                "acp_timeout:session/prompt",
+                err_ts,
+                env,
             )
 
         # Step 3a.5: Fast zero-subprocess pre-persist check (still pre_prompt!);
-        # full 7-check final_send_gate() runs immediately after persist("prompt_sent") via pre_write_gate.
+        # full 3-stage final_send_gate() runs inside session_prompt_compact() after persist("prompt_sent").
         pre_persist_gate = _fast_pre_persist_check(g_job, g_ctx, clock_fn)
         if not pre_persist_gate.ok:
             force_kill = True
             return _rollback_provably_unsent(
                 state=state,
                 key=key,
-                baseline_step_index=baseline_step_index,
-                tokens=tokens,
+                baseline_step_index=bound_target.baseline_step_index,
+                tokens=bound_target.tokens,
                 gate_res=pre_persist_gate,
                 persist=persist,
                 env=env,
@@ -2158,7 +2666,13 @@ def execute_compaction_transaction(
             force_kill = True
             err_ts = max(start_ts, _safe_clock_now(clock_fn, start_ts))
             return _record_pre_prompt_failure(
-                state, key, baseline_step_index, tokens, "acp_timeout:session/prompt", err_ts, env
+                state,
+                key,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
+                "acp_timeout:session/prompt",
+                err_ts,
+                env,
             )
 
         # Step 3b: Atomically update inFlight.phase = "prompt_sent" BEFORE writing prompt to stdin
@@ -2172,30 +2686,36 @@ def execute_compaction_transaction(
             return _record_pre_prompt_failure(
                 state,
                 key,
-                baseline_step_index,
-                tokens,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
                 "prompt_sent_persist_failed",
                 err_ts,
                 env,
             )
 
-        # Step 4: Send session/prompt "/compact" with mandatory post-persist, pre-write final_send_gate (N10).
-        # If final_send_gate fails after persist("prompt_sent") returns and before any byte is written to stdin,
-        # AcpPreWriteCancelledError aborts with 0 stdin bytes and cleanly rolls back inFlight = None.
+        # Step 4: Sole unskippable prompt write path; session_prompt_compact() internally runs
+        # full 3-stage final_send_gate() after persist("prompt_sent") and before any stdin byte.
         try:
             client.session_prompt_compact(
-                cid,
+                bound_target.cid,
                 deadline,
-                pre_write_gate=_pre_write_gate,
+                gate_job=g_job,
+                gate_ctx=g_ctx,
+                now_fn=clock_fn,
                 on_before_write=_capture_send_ts,
             )
+            if client.last_gate_result is not None and client.last_gate_result.channel_entry is not None:
+                expected_delta = (
+                    client.last_gate_result.channel_entry.get("expectedDeltaTypes")
+                    or DEFAULT_EXPECTED_DELTA_TYPES
+                )
         except AcpPreWriteCancelledError as exc:
             force_kill = True
             return _rollback_provably_unsent(
                 state=state,
                 key=key,
-                baseline_step_index=baseline_step_index,
-                tokens=tokens,
+                baseline_step_index=bound_target.baseline_step_index,
+                tokens=bound_target.tokens,
                 gate_res=exc.gate_result,
                 persist=persist,
                 env=env,
@@ -2208,8 +2728,8 @@ def execute_compaction_transaction(
                 return _record_pre_prompt_failure(
                     state,
                     key,
-                    baseline_step_index,
-                    tokens,
+                    bound_target.baseline_step_index,
+                    bound_target.tokens,
                     str(exc),
                     err_ts,
                     env,
@@ -2221,8 +2741,8 @@ def execute_compaction_transaction(
             return _record_prompt_sent_failure(
                 state,
                 key,
-                baseline_step_index,
-                tokens,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
                 str(exc),
                 fail_ts,
                 env,
@@ -2237,8 +2757,8 @@ def execute_compaction_transaction(
             return _record_prompt_sent_failure(
                 state,
                 key,
-                baseline_step_index,
-                tokens,
+                bound_target.baseline_step_index,
+                bound_target.tokens,
                 str(exc),
                 fail_ts,
                 env,
@@ -2255,13 +2775,13 @@ def execute_compaction_transaction(
 
     # Step 5: Post-verification over stable window after session/prompt returned
     verify = observe_compaction_delta(
-        canonical_tx,
-        baseline_step_index,
-        baseline_file_size,
+        bound_target.transcript_path,
+        bound_target.baseline_step_index,
+        bound_target.baseline_file_size,
         expected_delta,
         verify_timeout_sec=verify_timeout,
         verify_stable_sec=verify_stable,
-        baseline_prefix_sha256=resolved_prefix_sha,
+        baseline_prefix_sha256=bound_target.baseline_prefix_sha256,
     )
     completion_ts = _safe_clock_now(clock_fn, effective_send_ts)
     recorded_attempted_at = max(effective_send_ts, completion_ts)
@@ -2270,8 +2790,8 @@ def execute_compaction_transaction(
         return _record_prompt_sent_failure(
             state,
             key,
-            baseline_step_index,
-            tokens,
+            bound_target.baseline_step_index,
+            bound_target.tokens,
             f"verify_failed:{verify.reason}",
             recorded_attempted_at,
             env,
@@ -2286,11 +2806,13 @@ def execute_compaction_transaction(
         state,
         key,
         {
-            "lastStepIndex": baseline_step_index,
-            "attemptedAt": recorded_attempted_at,
-            "tokensBefore": tokens,
-            "channel": "acp",
+            "cid": bound_target.cid,
+            "appDir": bound_target.app_dir,
+            "channel": bound_target.channel,
             "status": "ok",
+            "lastStepIndex": bound_target.baseline_step_index,
+            "attemptedAt": recorded_attempted_at,
+            "tokensBefore": bound_target.tokens,
             "detail": "checkpoint_verified",
         },
     )
@@ -2298,7 +2820,12 @@ def execute_compaction_transaction(
         persist(state, env)
     except OSError:
         logger.error("Compaction succeeded for %s but failed to save state", key)
-    logger.info("Compaction verified for %s (baseline_step=%d, tokens=%d)", key, baseline_step_index, tokens)
+    logger.info(
+        "Compaction verified for %s (baseline_step=%d, tokens=%d)",
+        key,
+        bound_target.baseline_step_index,
+        bound_target.tokens,
+    )
     return TransactionResult(
         status="ok",
         reason="checkpoint_verified",

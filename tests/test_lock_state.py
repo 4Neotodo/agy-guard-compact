@@ -144,6 +144,8 @@ class TestLockAndState(IsolatedTestCase):
         }
         # Oldest entries are unresolved and inFlight — MUST survive pruning!
         st["compacted"]["antigravity-cli:cid-u1"] = {
+            "cid": "cid-u1",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 5,
             "attemptedAt": 1.0,
             "tokensBefore": 400000,
@@ -152,6 +154,8 @@ class TestLockAndState(IsolatedTestCase):
             "detail": "eof",
         }
         st["compacted"]["antigravity-cli:cid-inflight"] = {
+            "cid": "cid-inflight",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 10,
             "attemptedAt": 2.0,
             "tokensBefore": 400000,
@@ -160,7 +164,10 @@ class TestLockAndState(IsolatedTestCase):
             "detail": "prev",
         }
         for i in range(230):
-            st["compacted"][f"antigravity-cli:cid-{i:03d}"] = {
+            cid_i = f"cid-{i:03d}"
+            st["compacted"][f"antigravity-cli:{cid_i}"] = {
+                "cid": cid_i,
+                "appDir": "antigravity-cli",
                 "lastStepIndex": i,
                 "attemptedAt": float(100 + i),
                 "tokensBefore": 200000,
@@ -306,12 +313,19 @@ class TestLockAndState(IsolatedTestCase):
             with self.assertRaises(state_mod.StateCorruptError, msg=f"load_state bad inFlight: {bad_inf!r}"):
                 state_mod.load_state(self.test_env)
 
-        # Every attempted/terminal status in compacted and every entry in dedup requires finite positive attemptedAt
+        # Every status in compacted (including error/pending_manual/skip_cwd) and every entry in dedup
+        # requires full canonical fields {cid, appDir, channel, status, lastStepIndex, attemptedAt}.
         import json
 
-        for status in ("ok", "unresolved", "resolved", "error"):
+        for status in ("ok", "unresolved", "resolved", "error", "pending_manual", "skip_cwd"):
             for bad_ts in ("__MISSING__", None, 0, -10.0, True):
-                rec = {"status": status, "lastStepIndex": 2}
+                rec = {
+                    "cid": "c-att",
+                    "appDir": "antigravity-cli",
+                    "channel": "acp",
+                    "status": status,
+                    "lastStepIndex": 2,
+                }
                 if bad_ts != "__MISSING__":
                     rec["attemptedAt"] = bad_ts
                 st_c = state_mod.default_state()
@@ -321,17 +335,32 @@ class TestLockAndState(IsolatedTestCase):
                 with self.assertRaises(state_mod.StateCorruptError):
                     state_mod.load_state(self.test_env)
 
-                st_d = state_mod.default_state()
-                st_d["dedup"]["antigravity-cli:c-att"] = dict(rec)
-                with open(st_path, "w", encoding="utf-8") as sf:
-                    json.dump(st_d, sf)
-                with self.assertRaises(state_mod.StateCorruptError):
-                    state_mod.load_state(self.test_env)
+                if status in state_mod.VALID_DEDUP_STATUSES:
+                    st_d = state_mod.default_state()
+                    st_d["dedup"]["antigravity-cli:c-att"] = dict(rec)
+                    with open(st_path, "w", encoding="utf-8") as sf:
+                        json.dump(st_d, sf)
+                    with self.assertRaises(state_mod.StateCorruptError):
+                        state_mod.load_state(self.test_env)
 
-        # Non-attempted pending_manual and skip_cwd remain valid even without attemptedAt
+        # Canonical pending_manual and skip_cwd records remain valid and do NOT block first enable
         st_pm = state_mod.default_state()
-        st_pm["compacted"]["antigravity-cli:c-pm"] = {"status": "pending_manual", "lastStepIndex": 2}
-        st_pm["compacted"]["antigravity-cli:c-cwd"] = {"status": "skip_cwd", "lastStepIndex": 2, "attemptedAt": None}
+        st_pm["compacted"]["antigravity-cli:c-pm"] = {
+            "cid": "c-pm",
+            "appDir": "antigravity-cli",
+            "channel": "acp",
+            "status": "pending_manual",
+            "lastStepIndex": 2,
+            "attemptedAt": 1_800_000_000.0,
+        }
+        st_pm["compacted"]["antigravity-cli:c-cwd"] = {
+            "cid": "c-cwd",
+            "appDir": "antigravity-cli",
+            "channel": "acp",
+            "status": "skip_cwd",
+            "lastStepIndex": 2,
+            "attemptedAt": 1_800_000_000.0,
+        }
         with open(st_path, "w", encoding="utf-8") as sf:
             json.dump(st_pm, sf)
         loaded_pm = state_mod.load_state(self.test_env)
@@ -340,6 +369,10 @@ class TestLockAndState(IsolatedTestCase):
             loaded_pm, "antigravity-cli", "c-pm", 2, now=1_800_000_010.0, cooldown_sec=1800.0
         )
         self.assertFalse(blocked_pm)
+        blocked_cwd, _ = channels.is_dedup_or_cooldown_blocked(
+            loaded_pm, "antigravity-cli", "c-cwd", 2, now=1_800_000_010.0, cooldown_sec=1800.0
+        )
+        self.assertFalse(blocked_cwd)
 
 
 if __name__ == "__main__":

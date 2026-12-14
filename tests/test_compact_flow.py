@@ -450,6 +450,8 @@ class TestCompactFlow(IsolatedTestCase):
         # Case 5: Cooldown blocks retry after error until cooldown elapses; AGC_IDLE_MAX_SEC filters old sessions
         st_cd = state_mod.load_state(env_log)
         st_cd["compacted"]["antigravity-cli:cid-cd"] = {
+            "cid": "cid-cd",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 3,
             "attemptedAt": now - 10,
             "tokensBefore": 200000,
@@ -492,6 +494,8 @@ class TestCompactFlow(IsolatedTestCase):
 
         st = state_mod.default_state()
         st["compacted"]["antigravity-cli:cid-keep-unresolved"] = {
+            "cid": "cid-keep-unresolved",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 2,
             "attemptedAt": now - 5000,
             "tokensBefore": 410000,
@@ -500,6 +504,8 @@ class TestCompactFlow(IsolatedTestCase):
             "detail": "prompt_eof",
         }
         st["compacted"]["antigravity-cli:cid-keep-ok"] = {
+            "cid": "cid-keep-ok",
+            "appDir": "antigravity-cli",
             "lastStepIndex": 3,
             "attemptedAt": now - 5000,
             "tokensBefore": 450000,
@@ -615,6 +621,27 @@ class TestCompactFlow(IsolatedTestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out["ok"])
         self.assertFalse(os.path.exists(fresh_state_dir))
+
+        # Step 5: resolve --reset-corrupt backs up corrupt state, clears dedup, and keeps channels disabled (R3H)
+        st_path = state_mod.state_file_path(self.test_env)
+        with open(st_path, "w", encoding="utf-8") as sf:
+            sf.write("{corrupt-for-reset")
+        rc_rc, out_rc = _call_admin(["resolve", "--reset-corrupt"], self.test_env)
+        self.assertEqual(rc_rc, 0)
+        self.assertTrue(out_rc["ok"])
+        self.assertTrue(out_rc["resetCorrupt"])
+        self.assertTrue(out_rc["dedupCleared"])
+        self.assertTrue(out_rc["channelsDisabled"])
+        self.assertTrue(out_rc["requiresM1Baseline"])
+        self.assertTrue(out_rc["backupPath"] and os.path.isfile(out_rc["backupPath"]))
+        with open(out_rc["backupPath"], "r", encoding="utf-8") as bf:
+            self.assertEqual(bf.read(), "{corrupt-for-reset")
+        st_after_reset = state_mod.load_state(self.test_env)
+        self.assertEqual(st_after_reset["compacted"], {})
+        self.assertEqual(st_after_reset["dedup"], {})
+        ch_after_reset = state_mod.load_channels(self.test_env)
+        self.assertFalse(ch_after_reset["channels"]["antigravity-cli"]["enabled"])
+        self.assertEqual(ch_after_reset["channels"]["antigravity-cli"].get("disabledReason"), "state_corrupt_reset")
 
 
 if __name__ == "__main__":

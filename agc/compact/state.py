@@ -147,30 +147,71 @@ def _is_finite_positive_number(val: Any) -> bool:
     return _is_finite_number(val) and float(val) > 0.0
 
 
-def _validate_record_entry(
+def parse_record_key(key: Any) -> tuple[str, str]:
+    """Validate and split a canonical '<appDir>:<cid>' record key."""
+    if not isinstance(key, str) or not key or key.strip() != key:
+        raise StateCorruptError(f"state.json contains invalid record key: {key!r}")
+    parts = key.split(":")
+    if len(parts) != 2:
+        raise StateCorruptError(f"state.json record key must have '<appDir>:<cid>' format: {key!r}")
+    app_dir, cid = parts
+    if (
+        not app_dir
+        or app_dir.strip() != app_dir
+        or app_dir not in discover.STANDARD_APP_DIRS
+    ):
+        raise StateCorruptError(f"state.json record key has invalid appDir: {key!r}")
+    if not store.is_valid_conversation_id(cid):
+        raise StateCorruptError(f"state.json record key has invalid conversation id: {key!r}")
+    return app_dir, cid
+
+
+def validate_record_entry(
     key: Any,
     rec: Any,
     *,
     table_name: str,
-    valid_statuses: frozenset[str],
-    require_last_step: bool,
-) -> None:
-    if not isinstance(key, str) or not key.strip():
-        raise StateCorruptError(f"state.json '{table_name}' contains invalid key: {key!r}")
+) -> tuple[str, str]:
+    """Single authoritative validator for every record in compacted and dedup tables (all statuses)."""
+    key_app_dir, key_cid = parse_record_key(key)
     if not isinstance(rec, dict):
         raise StateCorruptError(f"state.json '{table_name}[{key}]' must be an object")
+
+    valid_statuses = (
+        VALID_DEDUP_STATUSES if table_name == "dedup" else VALID_COMPACTED_STATUSES
+    )
+
+    rec_cid = rec.get("cid")
+    if not store.is_valid_conversation_id(rec_cid) or rec_cid != key_cid:
+        raise StateCorruptError(
+            f"state.json '{table_name}[{key}].cid' is missing, invalid, or mismatches key"
+        )
+
+    rec_app_dir = rec.get("appDir")
+    if (
+        not isinstance(rec_app_dir, str)
+        or rec_app_dir.strip() != rec_app_dir
+        or rec_app_dir not in discover.STANDARD_APP_DIRS
+        or rec_app_dir != key_app_dir
+    ):
+        raise StateCorruptError(
+            f"state.json '{table_name}[{key}].appDir' is missing, invalid, or mismatches key"
+        )
+
+    channel = rec.get("channel")
+    if not isinstance(channel, str) or not channel.strip() or channel.strip() != channel:
+        raise StateCorruptError(
+            f"state.json '{table_name}[{key}].channel' is required and must be a non-empty string"
+        )
 
     status = rec.get("status")
     if not isinstance(status, str) or status not in valid_statuses:
         raise StateCorruptError(f"state.json '{table_name}[{key}].status' is invalid: {status!r}")
 
-    if "lastStepIndex" in rec:
-        if not _is_strict_nonneg_int(rec["lastStepIndex"]):
-            raise StateCorruptError(
-                f"state.json '{table_name}[{key}].lastStepIndex' must be a non-negative int"
-            )
-    elif require_last_step:
-        raise StateCorruptError(f"state.json '{table_name}[{key}]' missing required 'lastStepIndex'")
+    if "lastStepIndex" not in rec or not _is_strict_nonneg_int(rec["lastStepIndex"]):
+        raise StateCorruptError(
+            f"state.json '{table_name}[{key}].lastStepIndex' is required and must be a non-negative int"
+        )
 
     if "maxCompletedStepIndex" in rec:
         if not _is_strict_nonneg_int(rec["maxCompletedStepIndex"]):
@@ -188,23 +229,27 @@ def _validate_record_entry(
                     f"state.json '{table_name}[{key}].completedSteps' contains non-int step: {item!r}"
                 )
 
-    requires_attempted_at = (table_name == "dedup") or (status not in _NON_CRITICAL_STATUSES)
-    if requires_attempted_at:
-        if "attemptedAt" not in rec or not _is_finite_positive_number(rec["attemptedAt"]):
+    if table_name == "dedup" and status in ("ok", "resolved"):
+        if "maxCompletedStepIndex" not in rec:
             raise StateCorruptError(
-                f"state.json '{table_name}[{key}].attemptedAt' is required and must be a finite positive number"
+                f"state.json 'dedup[{key}]' with status={status!r} missing required 'maxCompletedStepIndex'"
             )
-    elif "attemptedAt" in rec and rec["attemptedAt"] is not None:
-        if not _is_finite_number(rec["attemptedAt"]):
+        steps = rec.get("completedSteps")
+        if not isinstance(steps, list) or not steps:
             raise StateCorruptError(
-                f"state.json '{table_name}[{key}].attemptedAt' must be a finite number or null"
+                f"state.json 'dedup[{key}]' with status={status!r} requires non-empty 'completedSteps'"
             )
+
+    if "attemptedAt" not in rec or not _is_finite_positive_number(rec["attemptedAt"]):
+        raise StateCorruptError(
+            f"state.json '{table_name}[{key}].attemptedAt' is required and must be a finite positive number"
+        )
 
     for ts_field in ("finishedAt", "resolvedAt"):
         if ts_field in rec and rec[ts_field] is not None:
-            if not _is_finite_number(rec[ts_field]):
+            if not _is_finite_positive_number(rec[ts_field]):
                 raise StateCorruptError(
-                    f"state.json '{table_name}[{key}].{ts_field}' must be a finite number or null"
+                    f"state.json '{table_name}[{key}].{ts_field}' must be a finite positive number or null"
                 )
 
     if "tokensBefore" in rec and rec["tokensBefore"] is not None:
@@ -213,22 +258,13 @@ def _validate_record_entry(
                 f"state.json '{table_name}[{key}].tokensBefore' must be a non-negative int"
             )
 
-    if "channel" in rec and rec["channel"] is not None and not isinstance(rec["channel"], str):
-        raise StateCorruptError(f"state.json '{table_name}[{key}].channel' must be a string")
-
     if "detail" in rec and rec["detail"] is not None and not isinstance(rec["detail"], str):
         raise StateCorruptError(f"state.json '{table_name}[{key}].detail' must be a string")
 
-    if table_name == "dedup" and status in ("ok", "resolved"):
-        has_step_marker = (
-            "lastStepIndex" in rec
-            or "maxCompletedStepIndex" in rec
-            or bool(rec.get("completedSteps"))
-        )
-        if not has_step_marker:
-            raise StateCorruptError(
-                f"state.json 'dedup[{key}]' with status={status!r} missing step history"
-            )
+    return key_app_dir, key_cid
+
+
+_validate_record_entry = validate_record_entry
 
 
 def validate_in_flight(in_flight: Any) -> None:
@@ -248,7 +284,7 @@ def validate_in_flight(in_flight: Any) -> None:
     ):
         raise StateCorruptError("state.json 'inFlight.appDir' must be a valid non-empty appDir")
     channel = in_flight.get("channel")
-    if not isinstance(channel, str) or not channel.strip():
+    if not isinstance(channel, str) or not channel.strip() or channel.strip() != channel:
         raise StateCorruptError("state.json 'inFlight.channel' must be a non-empty string")
     phase = in_flight.get("phase")
     if not isinstance(phase, str) or phase not in ("pre_prompt", "prompt_sent"):
@@ -276,7 +312,8 @@ def validate_in_flight(in_flight: Any) -> None:
 _validate_in_flight = validate_in_flight
 
 
-def _validate_state_schema(data: Any) -> dict[str, Any]:
+def validate_state_schema(data: Any, *, mutate_defaults: bool = False) -> dict[str, Any]:
+    """Single authoritative schema validator for state.json (compacted, dedup, inFlight, channelHealth)."""
     if not isinstance(data, dict):
         raise StateCorruptError("state.json top-level value must be a JSON object")
     ver = data.get("version")
@@ -286,33 +323,23 @@ def _validate_state_schema(data: Any) -> dict[str, Any]:
     if not isinstance(compacted, dict):
         raise StateCorruptError("state.json 'compacted' must be an object")
 
-    _validate_in_flight(data.get("inFlight"))
+    validate_in_flight(data.get("inFlight"))
 
     if "dedup" not in data:
-        data["dedup"] = {}
-        dedup = data["dedup"]
+        dedup: dict[str, Any] = {}
+        if mutate_defaults:
+            data["dedup"] = dedup
     else:
-        dedup = data.get("dedup")
-        if not isinstance(dedup, dict):
+        dedup_raw = data.get("dedup")
+        if not isinstance(dedup_raw, dict):
             raise StateCorruptError("state.json 'dedup' must be an object")
+        dedup = dedup_raw
 
     for k, rec in compacted.items():
-        _validate_record_entry(
-            k,
-            rec,
-            table_name="compacted",
-            valid_statuses=VALID_COMPACTED_STATUSES,
-            require_last_step=True,
-        )
+        validate_record_entry(k, rec, table_name="compacted")
 
     for k, rec in dedup.items():
-        _validate_record_entry(
-            k,
-            rec,
-            table_name="dedup",
-            valid_statuses=VALID_DEDUP_STATUSES,
-            require_last_step=False,
-        )
+        validate_record_entry(k, rec, table_name="dedup")
 
     # Strict channelHealth validation: missing, non-dict, empty, or missing acp/disabled
     # MUST be treated as state corruption (never auto-populated as disabled=False!).
@@ -337,9 +364,13 @@ def _validate_state_schema(data: Any) -> dict[str, Any]:
         raise StateCorruptError("state.json 'channelHealth.acp.consecutiveErrors' must be a non-negative int")
     if "reason" in acp and not isinstance(acp.get("reason"), str):
         raise StateCorruptError("state.json 'channelHealth.acp.reason' must be a string")
-    acp.setdefault("reason", "")
+    if mutate_defaults:
+        acp.setdefault("reason", "")
 
     return data
+
+
+_validate_state_schema = validate_state_schema
 
 
 def _extract_valid_step(val: Any) -> int | None:
@@ -349,7 +380,7 @@ def _extract_valid_step(val: Any) -> int | None:
 
 
 def _extract_valid_ts(val: Any) -> float | None:
-    if _is_finite_number(val):
+    if _is_finite_positive_number(val):
         return float(val)
     return None
 
@@ -361,10 +392,12 @@ def update_dedup_entry(
     status: str,
     last_step_index: int | None,
     attempted_at: float | None,
+    channel: str = "acp",
 ) -> None:
     """Persist dedup high-water mark and cooldown metadata independently of compacted pruning."""
     if status not in _DEDUP_PERSIST_STATUSES:
         return
+    app_dir, cid = parse_record_key(key)
     dedup = state.get("dedup")
     if not isinstance(dedup, dict):
         dedup = {}
@@ -400,6 +433,13 @@ def update_dedup_entry(
             if len(completed_steps) > MAX_DEDUP_STEP_HISTORY:
                 completed_steps = completed_steps[-MAX_DEDUP_STEP_HISTORY:]
 
+    entry["cid"] = cid
+    entry["appDir"] = app_dir
+    if isinstance(channel, str) and channel.strip():
+        entry["channel"] = channel.strip()
+    elif not isinstance(entry.get("channel"), str) or not str(entry.get("channel")).strip():
+        entry["channel"] = "acp"
+
     # Preserve stronger terminal states and never regress attemptedAt backwards
     if status == "unresolved":
         entry["status"] = "unresolved"
@@ -413,7 +453,11 @@ def update_dedup_entry(
             entry["status"] = "error"
 
     if step_val is not None:
-        if status in ("ok", "unresolved", "resolved") or entry.get("lastStepIndex") is None:
+        if (
+            status in ("ok", "unresolved", "resolved")
+            or prev_status == "error"
+            or entry.get("lastStepIndex") is None
+        ):
             entry["lastStepIndex"] = step_val
 
     if max_completed is not None:
@@ -426,6 +470,7 @@ def update_dedup_entry(
     if completed_steps:
         entry["completedSteps"] = completed_steps
 
+    validate_record_entry(key, entry, table_name="dedup")
     dedup[key] = entry
 
 
@@ -439,12 +484,14 @@ def sync_dedup_from_compacted(state: dict[str, Any]) -> dict[str, Any]:
             continue
         st = rec.get("status")
         if isinstance(st, str) and st in _DEDUP_PERSIST_STATUSES:
+            rec_channel = rec.get("channel")
             update_dedup_entry(
                 state,
                 key,
                 status=st,
                 last_step_index=_extract_valid_step(rec.get("lastStepIndex")),
                 attempted_at=_extract_valid_ts(rec.get("attemptedAt")),
+                channel=rec_channel if isinstance(rec_channel, str) and rec_channel.strip() else "acp",
             )
     return state
 
@@ -454,9 +501,22 @@ def set_compacted_record(
     key: str,
     record: dict[str, Any],
 ) -> bool:
-    """Safely store a compacted record without allowing pending_manual/skip_cwd to overwrite ok/unresolved/resolved."""
+    """Safely store a canonical compacted record without letting pending_manual/skip_cwd overwrite terminal entries."""
+    app_dir, cid = parse_record_key(key)
+    if not isinstance(record, dict):
+        raise StateCorruptError(f"compacted record for {key!r} must be an object")
+
+    norm_rec = dict(record)
+    if "cid" in norm_rec and norm_rec["cid"] != cid:
+        raise StateCorruptError(f"compacted record cid={norm_rec['cid']!r} mismatches key {key!r}")
+    if "appDir" in norm_rec and norm_rec["appDir"] != app_dir:
+        raise StateCorruptError(f"compacted record appDir={norm_rec['appDir']!r} mismatches key {key!r}")
+    norm_rec["cid"] = cid
+    norm_rec["appDir"] = app_dir
+    validate_record_entry(key, norm_rec, table_name="compacted")
+
     compacted = state.setdefault("compacted", {})
-    new_status = str(record.get("status") or "")
+    new_status = str(norm_rec.get("status") or "")
     existing = compacted.get(key)
     if (
         new_status in _NON_CRITICAL_STATUSES
@@ -466,14 +526,15 @@ def set_compacted_record(
         sync_dedup_from_compacted(state)
         return False
 
-    compacted[key] = record
+    compacted[key] = norm_rec
     if new_status in _DEDUP_PERSIST_STATUSES:
         update_dedup_entry(
             state,
             key,
             status=new_status,
-            last_step_index=_extract_valid_step(record.get("lastStepIndex")),
-            attempted_at=_extract_valid_ts(record.get("attemptedAt")),
+            last_step_index=norm_rec["lastStepIndex"],
+            attempted_at=norm_rec["attemptedAt"],
+            channel=norm_rec["channel"],
         )
     return True
 
@@ -502,7 +563,7 @@ def load_state(environ: dict[str, str] | None = None) -> dict[str, Any]:
             raw = json.load(f)
     except (OSError, ValueError) as exc:
         raise StateCorruptError(f"Failed to read/parse state.json: {exc}") from exc
-    return _validate_state_schema(raw)
+    return validate_state_schema(raw, mutate_defaults=True)
 
 
 def prune_state(
@@ -559,7 +620,7 @@ def save_state(
     replace_fn: Callable[[str, str], None] = os.replace,
 ) -> None:
     """Prune and atomically persist state.json."""
-    _validate_state_schema(state)
+    validate_state_schema(state, mutate_defaults=True)
     prune_state(state, max_entries=max_entries)
     atomic_write_json(
         state_file_path(environ),

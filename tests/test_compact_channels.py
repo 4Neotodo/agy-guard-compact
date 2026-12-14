@@ -2,14 +2,48 @@
 
 from __future__ import annotations
 
+import contextlib
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import socket
+import sqlite3
 import textwrap
 import unittest
 
-from agc.compact import channels, state as state_mod
+from agc.compact import channels, state as state_mod, store
 from tests._helpers import IsolatedTestCase
+
+_CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT,
+    preview TEXT,
+    step_count INTEGER,
+    last_modified_time TEXT,
+    workspace_uris TEXT,
+    status TEXT,
+    source TEXT,
+    project_id TEXT,
+    agent_name TEXT,
+    parent_conversation_id TEXT,
+    nesting_depth INTEGER,
+    battle_id TEXT,
+    winning_conversation_id TEXT,
+    not_fully_idle NUMERIC,
+    killed NUMERIC,
+    last_user_input_time TEXT,
+    last_user_input_step_index INTEGER,
+    app_data_dir TEXT,
+    raw_summary BLOB,
+    group_id TEXT
+)
+"""
+
+
+def _iso_from_epoch(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000+00:00")
 
 _ACP_STUB_CODE = textwrap.dedent(
     """\
@@ -157,6 +191,14 @@ class TestCompactChannels(IsolatedTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.stub_path = self.write_agy_stub(_ACP_STUB_CODE, name="acp_stub")
+        self.plugin_dir = os.path.join(self.gemini_dir, "config", "plugins", "agy-guard-compact")
+        os.makedirs(self.plugin_dir, exist_ok=True)
+        with open(os.path.join(self.plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "agy-guard-compact"}, f)
+        cfg_path = os.path.join(self.gemini_dir, "config", "config.json")
+        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"plugins": {"agy-guard-compact": {"enabled": True}}}, f)
         self.tx_path = os.path.join(
             self.gemini_dir,
             "antigravity-cli",
@@ -181,11 +223,48 @@ class TestCompactChannels(IsolatedTestCase):
         ]
         self._write_base_transcript()
 
-    def _write_base_transcript(self) -> int:
-        with open(self.tx_path, "w", encoding="utf-8", newline="\n") as f:
+    def _write_base_transcript(self, app_dir: str = "antigravity-cli", cid: str = "cid-1") -> int:
+        tx_path = store.transcript_path_for(os.path.join(self.gemini_dir, app_dir), cid)
+        os.makedirs(os.path.dirname(tx_path), exist_ok=True)
+        with open(tx_path, "w", encoding="utf-8", newline="\n") as f:
             for st in self.base_steps:
                 f.write(json.dumps(st) + "\n")
-        return os.path.getsize(self.tx_path)
+        return os.path.getsize(tx_path)
+
+    def _upsert_sqlite_row(
+        self,
+        app_dir: str,
+        cid: str,
+        *,
+        modified_ts: float,
+        cwd: str | None = None,
+    ) -> str:
+        store_root = os.path.join(self.gemini_dir, app_dir)
+        os.makedirs(store_root, exist_ok=True)
+        db_path = os.path.join(store_root, "conversation_summaries.db")
+        ws_uri = Path(cwd or self.workspace_dir).as_uri()
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(_CREATE_TABLE_SQL)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO conversation_summaries (
+                    conversation_id, title, preview, step_count, last_modified_time,
+                    workspace_uris, status, source, project_id, agent_name,
+                    parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
+                    not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
+                    app_data_dir, raw_summary, group_id
+                ) VALUES (?, 'T', '', 4, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'CLI', '', '', '', 0, '', '', 0, 0, ?, 2, ?, X'', '')
+                """,
+                (
+                    cid,
+                    _iso_from_epoch(modified_ts),
+                    json.dumps([ws_uri]),
+                    _iso_from_epoch(modified_ts - 10.0),
+                    app_dir,
+                ),
+            )
+            conn.commit()
+        return db_path
 
     def _enabled_channels(
         self,
@@ -226,36 +305,56 @@ class TestCompactChannels(IsolatedTestCase):
         save_state_fn=None,
         now: float = 10000.0,
     ):
-        base_size = os.path.getsize(self.tx_path)
+        tx_path = store.transcript_path_for(os.path.join(self.gemini_dir, app_dir), "cid-1")
+        if not os.path.isfile(tx_path):
+            self._write_base_transcript(app_dir=app_dir, cid="cid-1")
+        base_size = os.path.getsize(tx_path)
+        base_sha = store.compute_file_prefix_sha256(tx_path, base_size)
+        self.assertIsNotNone(base_sha)
+        db_path = self._upsert_sqlite_row(app_dir, "cid-1", modified_ts=now - 60.0)
         env_overrides = {
             "STUB_MODE": mode,
-            "STUB_TX_PATH": self.tx_path,
+            "STUB_TX_PATH": tx_path,
             "STUB_BASE_STEP": "3",
             "AGC_VERIFY_STABLE_SEC": "0.2",
             "AGC_VERIFY_TIMEOUT_SEC": "1.5",
             "AGC_COMPACT_TIMEOUT_SEC": "5.0",
             "AGC_COOLDOWN_SEC": "60",
+            "PLUGIN_ROOT": self.plugin_dir,
         }
         if extra_env:
             env_overrides.update(extra_env)
         env = self.make_env(**env_overrides)
         st = state if state is not None else state_mod.default_state()
         ch = channels_data if channels_data is not None else self._enabled_channels(app_dir=app_dir)
+        state_mod.save_channels(ch, env)
+        target = channels.CompactionTarget(
+            cid="cid-1",
+            app_dir=app_dir,
+            channel="acp",
+            store_root=os.path.join(self.gemini_dir, app_dir),
+            transcript_path=tx_path,
+            cwd=self.workspace_dir,
+            baseline_step_index=3,
+            baseline_file_size=base_size,
+            baseline_prefix_sha256=str(base_sha),
+            tokens=450000,
+            plugin_root=self.plugin_dir,
+        )
         return (
             channels.execute_compaction_transaction(
                 state=st,
-                channels_data=ch,
-                app_dir=app_dir,
-                store_channel="acp",
-                cid="cid-1",
-                cwd=self.workspace_dir,
-                transcript_path=self.tx_path,
-                baseline_step_index=3,
-                baseline_file_size=base_size,
-                tokens=450000,
+                target=target,
                 environ=env,
                 now=now,
                 save_state_fn=save_state_fn,
+                gate_ctx={
+                    "environ": env,
+                    "state": st,
+                    "plugin_root": self.plugin_dir,
+                    "db_path": db_path,
+                    "mode": "direct",
+                },
             ),
             st,
         )
@@ -588,23 +687,22 @@ class TestCompactChannels(IsolatedTestCase):
 
     def test_final_send_gate_all_checks_and_pre_write_version_change_rollback(self) -> None:
         from unittest import mock
-        from agc.compact import store
 
         now = 2_000_000.0
-        plugin_dir = os.path.join(self.gemini_dir, "config", "plugins", "agy-guard-compact")
-        os.makedirs(plugin_dir, exist_ok=True)
-        with open(os.path.join(plugin_dir, "plugin.json"), "w", encoding="utf-8") as f:
-            json.dump({"name": "agy-guard-compact"}, f)
+        plugin_dir = self.plugin_dir
 
         base_size = self._write_base_transcript()
         base_sha = store.compute_file_prefix_sha256(self.tx_path, base_size)
         self.assertIsNotNone(base_sha)
+        db_path = self._upsert_sqlite_row("antigravity-cli", "cid-1", modified_ts=now - 60.0)
+        state_mod.save_channels(self._enabled_channels(), self.test_env)
 
         base_job = {
             "cid": "cid-1",
             "appDir": "antigravity-cli",
             "storeRoot": os.path.join(self.gemini_dir, "antigravity-cli"),
             "storeChannel": "acp",
+            "channel": "acp",
             "transcriptPath": self.tx_path,
             "lastStepIndex": 3,
             "fileSize": base_size,
@@ -615,18 +713,19 @@ class TestCompactChannels(IsolatedTestCase):
             "pluginRoot": plugin_dir,
         }
         base_ctx = {
-            "environ": self.make_env(AGC_IMMEDIATE_TOKENS="400000", AGC_JOB_TTL_SEC="600", AGC_COOLDOWN_SEC="1800"),
+            "environ": self.make_env(
+                AGC_IMMEDIATE_TOKENS="400000",
+                AGC_JOB_TTL_SEC="600",
+                AGC_COOLDOWN_SEC="1800",
+                PLUGIN_ROOT=plugin_dir,
+            ),
             "state": state_mod.default_state(),
-            "channels_data": self._enabled_channels(),
-            "reload_channels": False,
             "plugin_root": plugin_dir,
+            "db_path": db_path,
             "mode": "stop_job",
-            "check_enabled": True,
-            "check_sqlite": False,
-            "require_ttl": True,
         }
 
-        # Happy path passes all checks
+        # Happy path passes all 3 stages
         g_ok = channels.final_send_gate(base_job, base_ctx, now_fn=lambda: now)
         self.assertTrue(g_ok.ok, g_ok)
 
@@ -638,7 +737,7 @@ class TestCompactChannels(IsolatedTestCase):
         # 2. Disabled via env
         g_dis = channels.final_send_gate(
             base_job,
-            {**base_ctx, "environ": self.make_env(AGC_DISABLE_COMPACT="1")},
+            {**base_ctx, "environ": self.make_env(AGC_DISABLE_COMPACT="1", PLUGIN_ROOT=plugin_dir)},
             now_fn=lambda: now,
         )
         self.assertFalse(g_dis.ok)
@@ -653,6 +752,19 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertFalse(g_fut.ok)
         self.assertEqual(g_fut.reason, "future_stop_ts")
 
+        # 3b. Target binding mismatch in Stage 1 rejected immediately
+        g_mis = channels.final_send_gate(
+            base_job,
+            {**base_ctx, "expected_target": {"cid": "cid-other", "appDir": "antigravity-cli", "channel": "acp"}},
+            now_fn=lambda: now,
+        )
+        self.assertFalse(g_mis.ok)
+        self.assertEqual(g_mis.reason, "target_binding_mismatch")
+
+        # 3c. AcpClient raw write & request methods are private (R3B)
+        for forbidden_pub in ("request", "send_json", "write_json", "raw_request"):
+            self.assertFalse(hasattr(channels.AcpClient, forbidden_pub))
+
         # 4. Version upgrade right during persist(prompt_sent) -> 0 bytes written to stdin, clean rollback to pending_manual
         st_ver = state_mod.default_state()
         env_ver = self.make_env(
@@ -662,7 +774,9 @@ class TestCompactChannels(IsolatedTestCase):
             AGC_COMPACT_TIMEOUT_SEC="5.0",
             AGC_VERIFY_STABLE_SEC="0.05",
             AGC_VERIFY_TIMEOUT_SEC="0.5",
+            PLUGIN_ROOT=plugin_dir,
         )
+        state_mod.save_channels(self._enabled_channels(agy_version="1.5.30"), env_ver)
         ver_state = {"v": "1.5.30"}
         stdin_writes: list[bytes] = []
         orig_start = channels.AcpClient.start
@@ -695,25 +809,36 @@ class TestCompactChannels(IsolatedTestCase):
             if isinstance(inf, dict) and inf.get("phase") == "prompt_sent":
                 ver_state["v"] = "2.0.0"
 
+        bound_target = channels.CompactionTarget(
+            cid="cid-1",
+            app_dir="antigravity-cli",
+            channel="acp",
+            store_root=os.path.join(self.gemini_dir, "antigravity-cli"),
+            transcript_path=self.tx_path,
+            cwd=self.workspace_dir,
+            baseline_step_index=3,
+            baseline_file_size=base_size,
+            baseline_prefix_sha256=str(base_sha),
+            tokens=450000,
+            plugin_root=plugin_dir,
+        )
         with (
             mock.patch.object(channels.AcpClient, "start", autospec=True, side_effect=wrapped_start),
             mock.patch("agc.compact.discover.get_agy_version", side_effect=lambda *_a, **_kw: ver_state["v"]),
         ):
             res_upg = channels.execute_compaction_transaction(
                 state=st_ver,
-                channels_data=self._enabled_channels(agy_version="1.5.30"),
-                app_dir="antigravity-cli",
-                store_channel="acp",
-                cid="cid-1",
-                cwd=self.workspace_dir,
-                transcript_path=self.tx_path,
-                baseline_step_index=3,
-                baseline_file_size=base_size,
-                baseline_prefix_sha256=base_sha,
-                tokens=450000,
+                target=bound_target,
                 environ=env_ver,
                 now_fn=lambda: now,
                 save_state_fn=upgrade_on_prompt_sent,
+                gate_ctx={
+                    "environ": env_ver,
+                    "state": st_ver,
+                    "plugin_root": plugin_dir,
+                    "db_path": db_path,
+                    "mode": "direct",
+                },
             )
 
         self.assertEqual([w for w in stdin_writes if b'"session/prompt"' in w], [])

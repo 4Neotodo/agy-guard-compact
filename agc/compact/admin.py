@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 import ntpath
 import os
+import secrets
 import socket
 import sys
 import time
@@ -448,12 +449,48 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
 
         if args.reset_corrupt:
             st_path = state_mod.state_file_path(env)
+            backup_path: str | None = None
             if os.path.exists(st_path):
-                backup = f"{st_path}.corrupt.{int(datetime.now(timezone.utc).timestamp())}"
-                os.replace(st_path, backup)
+                ts_sec = int(datetime.now(timezone.utc).timestamp())
+                backup_path = f"{st_path}.corrupt.{ts_sec}"
+                if os.path.exists(backup_path):
+                    backup_path = f"{st_path}.corrupt.{ts_sec}.{secrets.token_hex(4)}"
+                os.replace(st_path, backup_path)
             fresh = state_mod.default_state()
             state_mod.save_state(fresh, env)
-            _emit_json({"ok": True, "resetCorrupt": True})
+
+            # Keep channels disabled in channels.json and consume any stale baselines
+            # so re-enabling requires redoing a full M1 baseline verification (R3H).
+            ch_path = state_mod.channels_file_path(env)
+            if os.path.exists(ch_path):
+                try:
+                    ch_data = state_mod.load_channels(env)
+                    changed = False
+                    for _, ch_rec in ch_data.get("channels", {}).items():
+                        if isinstance(ch_rec, dict) and ch_rec.get("enabled") is not False:
+                            ch_rec["enabled"] = False
+                            ch_rec["disabledReason"] = "state_corrupt_reset"
+                            changed = True
+                    for _, base_rec in ch_data.get("baselines", {}).items():
+                        if isinstance(base_rec, dict) and base_rec.get("consumed") is not True:
+                            base_rec["consumed"] = True
+                            base_rec["consumedReason"] = "state_corrupt_reset"
+                            changed = True
+                    if changed:
+                        state_mod.save_channels(ch_data, env)
+                except state_mod.ChannelsCorruptError:
+                    pass
+
+            _emit_json(
+                {
+                    "ok": True,
+                    "resetCorrupt": True,
+                    "backupPath": backup_path,
+                    "dedupCleared": True,
+                    "channelsDisabled": True,
+                    "requiresM1Baseline": True,
+                }
+            )
             return 0
 
         try:
@@ -481,6 +518,7 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
                     status="resolved",
                     last_step_index=rec.get("lastStepIndex"),
                     attempted_at=rec.get("attemptedAt"),
+                    channel=str(rec.get("channel") or "acp"),
                 )
                 resolved_keys.append(key)
 

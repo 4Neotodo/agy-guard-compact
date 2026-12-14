@@ -1989,11 +1989,11 @@ class TestReworkR5GuardRegressions(IsolatedTestCase):
                 failures, f"run_checks ({label})", self._eval_run_checks([cmd]), allowed
             )
 
-        # 3. Pure print commands & verified_sql_safe direct static SQL MUST remain strict 0B
+        # 3. Single pure print commands & safe SQL without DROP/TRUNCATE MUST remain strict 0B;
+        #    under R6 Rule 2, `psql -c "SELECT 'DROP TABLE users'"` triggers unconditional A-TRIP (not A-SQL).
         for safe_cmd in (
             "echo 'DROP TABLE is doc'",
             "echo 'never read .env'",
-            "psql -c \"SELECT 'DROP TABLE users'\"",
             'psql -c "SELECT 1;"',
         ):
             res_rc = self._eval_cmd(safe_cmd)
@@ -2006,6 +2006,18 @@ class TestReworkR5GuardRegressions(IsolatedTestCase):
                 failures.append(
                     f"safe run_checks {safe_cmd!r}: expected 0B passthrough, got {res_mcp!r}"
                 )
+        self._check_hit_any(
+            failures,
+            "R6 Rule 2 run_command: psql -c \"SELECT 'DROP TABLE users'\"",
+            self._eval_cmd("psql -c \"SELECT 'DROP TABLE users'\""),
+            (("force_ask", "A-TRIP"),),
+        )
+        self._check_hit_any(
+            failures,
+            "R6 Rule 2 run_checks: psql -c \"SELECT 'DROP TABLE users'\"",
+            self._eval_run_checks(["psql -c \"SELECT 'DROP TABLE users'\""]),
+            (("force_ask", "A-TRIP"),),
+        )
 
         # Verify direct static safe SQL carries verified_sql_safe=True proof
         for sql_safe_cmd in (
@@ -2270,7 +2282,6 @@ class TestReworkR5GuardRegressions(IsolatedTestCase):
             "python -c \"print('hello')\"",
             "perl -e 'print 1'",
             "node -e \"console.log(1)\"",
-            "echo 'never read .env' ; cat README.md",
             "git status --unknown",
             "'SELECT 1;' | psql",
         ):
@@ -2280,6 +2291,20 @@ class TestReworkR5GuardRegressions(IsolatedTestCase):
             res_mcp = self._eval_run_checks([safe_cmd])
             if res_mcp is not None:
                 failures.append(f"R5-ADV safe run_checks {safe_cmd!r}: expected 0B, got {res_mcp!r}")
+
+        # Under R6 Rule 2, multi-segment print + secret reader with `.env` triggers unconditional A-TRIP
+        self._check_hit_any(
+            failures,
+            "R5-ADV (R6 Rule 2) run_command: echo 'never read .env' ; cat README.md",
+            self._eval_cmd("echo 'never read .env' ; cat README.md"),
+            (("force_ask", "A-TRIP"),),
+        )
+        self._check_hit_any(
+            failures,
+            "R5-ADV (R6 Rule 2) run_checks: echo 'never read .env' ; cat README.md",
+            self._eval_run_checks(["echo 'never read .env' ; cat README.md"]),
+            (("force_ask", "A-TRIP"),),
+        )
 
         self.assertEqual(failures, [], "R5 adversarial guard failures:\n" + "\n".join(failures))
 

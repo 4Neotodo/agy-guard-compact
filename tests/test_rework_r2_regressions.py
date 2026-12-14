@@ -369,14 +369,14 @@ class TestReworkR2GuardRegressions(IsolatedTestCase):
     def test_r2_f15_sql_single_quoted_literal_passthrough_and_real_drop_hit(self) -> None:
         failures: list[str] = []
 
-        safe_sql_cases = [
+        # Under R6 unconditional Rule 2, SQL clients carrying unmasked 'DROP' trigger A-TRIP
+        # (exact rules_vcs_sql still does not misclassify quoted literals as A-SQL).
+        literal_sql_cases = [
             """psql -c "SELECT 'DROP TABLE users'" """,
             """psql -c "SELECT 'it''s not DROP TABLE users'" """,
         ]
-        for cmd in safe_sql_cases:
-            res = self._eval_cmd(cmd.strip())
-            if res is not None:
-                failures.append(f"{cmd.strip()}: expected 0-byte passthrough, got {res!r}")
+        for cmd in literal_sql_cases:
+            self._check_hit(failures, f"{cmd.strip()} (R6 Rule 2)", self._eval_cmd(cmd.strip()), "force_ask", "A-TRIP")
 
         hit_sql_cases = [
             'psql -c "DROP TABLE users"',
@@ -515,16 +515,29 @@ class TestReworkR2GuardRegressions(IsolatedTestCase):
         ):
             self._check_hit(failures, f"R2-D2:{cmd}", self._eval_cmd(cmd), "force_ask", expected_rule)
 
-        # R2-D2 non-regression: safe SQL literals without backslash-quote escape stay 0 bytes
-        for safe_sql in (
+        # R2-D2 (updated per R6 Rule 2): SQL clients with unmasked 'DROP' literal trigger unconditional A-TRIP
+        # (NOT A-SQL), while safe SQL without DROP/TRUNCATE remains strict 0 bytes.
+        for literal_sql in (
             """psql -c "SELECT 'DROP TABLE users'" """,
             """psql -c "SELECT 'it''s not DROP TABLE users'" """,
             """mysql -e "SELECT 'DROP TABLE users'" """,
             """sqlite3 db.sqlite "SELECT 'DROP TABLE users'" """,
         ):
-            res_sql = self._eval_cmd(safe_sql.strip())
+            self._check_hit(
+                failures,
+                f"R2-D2 literal (R6 Rule 2):{literal_sql.strip()}",
+                self._eval_cmd(literal_sql.strip()),
+                "force_ask",
+                "A-TRIP",
+            )
+        for pure_safe_sql in (
+            'psql -c "SELECT 1"',
+            'mysql -e "SELECT 1"',
+            'sqlite3 db.sqlite "SELECT 1"',
+        ):
+            res_sql = self._eval_cmd(pure_safe_sql)
             if res_sql is not None:
-                failures.append(f"R2-D2 safe:{safe_sql.strip()}: expected 0-byte passthrough, got {res_sql!r}")
+                failures.append(f"R2-D2 safe:{pure_safe_sql}: expected 0-byte passthrough, got {res_sql!r}")
 
         # 3. R2-D3: Piped SQL into unknown-wrapped SQL client must hit A-TRIP (never silent passthrough)
         self._check_hit(

@@ -521,7 +521,12 @@ class TestReworkR3GuardRegressions(IsolatedTestCase):
         self.assertEqual(len(everyday_commands), 66, "Everyday zero-FP suite must contain exactly 66 commands")
         self.assertEqual(len(set(everyday_commands)), 66, "All 66 everyday commands must be unique")
 
+        # Per R6 Rule 2 & Rule 4: 65/66 everyday commands MUST remain strict 0B passthrough,
+        # while #53 (`psql -c "SELECT 'DROP TABLE users'"`) now unconditionally triggers force_ask/A-TRIP
+        # because the command line contains both SQL client `psql` and unmasked `DROP`.
+        r6_expected_trip_indices = {53}
         failures: list[str] = []
+        passthrough_count = 0
         for idx, raw_cmd in enumerate(everyday_commands, 1):
             cmd = raw_cmd.strip()
             payload = {
@@ -531,10 +536,23 @@ class TestReworkR3GuardRegressions(IsolatedTestCase):
                 "workspacePaths": [self.workspace_dir],
             }
             out = engine.main(json.dumps(payload), self.test_env)
-            if out is not None:
+            if idx in r6_expected_trip_indices:
+                parsed = json.loads(out) if out is not None else None
+                self._check_hit_any(
+                    failures,
+                    f"#{idx} {cmd!r} (R6 Rule 2 unconditional SQL+DROP)",
+                    parsed,
+                    (("force_ask", "A-TRIP"),),
+                )
+            elif out is not None:
                 failures.append(f"#{idx} {cmd!r}: expected strict 0B passthrough (None), got {out!r}")
+            else:
+                passthrough_count += 1
 
-        self.assertEqual(failures, [], "R3 66 everyday commands false positives:\n" + "\n".join(failures))
+        if passthrough_count != 65:
+            failures.append(f"Expected exactly 65/66 everyday commands to pass through 0B, got {passthrough_count}")
+
+        self.assertEqual(failures, [], "R3 66 everyday commands check failures:\n" + "\n".join(failures))
 
     def test_r3_adversarial_guard_edge_cases(self) -> None:
         failures: list[str] = []
@@ -629,7 +647,15 @@ class TestReworkR3GuardRegressions(IsolatedTestCase):
             self._eval_cmd('psql -c ("DROP" + " TABLE t;")'),
             (("force_ask", "A-SQL"), ("force_ask", "A-TRIP")),
         )
-        if self._eval_cmd('psql -c ("SELECT " + "\'DROP TABLE t;\'")') is not None:
+        # Under R6 Rule 2, SQL client + unmasked DROP in string concat triggers unconditional A-TRIP (not A-SQL);
+        # non-DROP static concat stays strict 0B.
+        self._check_hit_any(
+            failures,
+            'R3-ADV-G3 (R6 Rule 2): psql -c ("SELECT " + "\'DROP TABLE t;\'")',
+            self._eval_cmd('psql -c ("SELECT " + "\'DROP TABLE t;\'")'),
+            (("force_ask", "A-TRIP"),),
+        )
+        if self._eval_cmd('psql -c ("SELECT " + "\'safe_value\'")') is not None:
             failures.append("R3-ADV-G3 safe psql static concat unexpectedly blocked")
 
         # 5. Extended N4/N6/N7 adversarial matrix

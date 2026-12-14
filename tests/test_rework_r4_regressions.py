@@ -289,11 +289,11 @@ class TestReworkR4GuardRegressions(IsolatedTestCase):
             (("deny", "D-SECRET"), ("force_ask", "A-TRIP")),
         )
 
-        # Safe controls must remain strict 0-byte passthrough
+        # Safe controls must remain strict 0-byte passthrough;
+        # under R6 Rule 2, `grep -F .env README.md` (secret token `.env` + reader `grep`) now triggers A-TRIP (not D-SECRET).
         for safe_cmd in (
             "rg -nefoo README.md",
             "grep -iefoo README.md",
-            "grep -F .env README.md",
             'Write-Output "ok"',
         ):
             res_rc = self._eval_cmd(safe_cmd)
@@ -301,6 +301,12 @@ class TestReworkR4GuardRegressions(IsolatedTestCase):
                 failures.append(
                     f"safe run_command {safe_cmd!r}: expected 0B passthrough, got {res_rc!r}"
                 )
+        self._check_hit_any(
+            failures,
+            "R6 Rule 2 run_command: grep -F .env README.md",
+            self._eval_cmd("grep -F .env README.md"),
+            (("force_ask", "A-TRIP"),),
+        )
 
         self.assertEqual(failures, [], "R4 R3E failures:\n" + "\n".join(failures))
 
@@ -518,20 +524,30 @@ class TestReworkR4GuardRegressions(IsolatedTestCase):
         for label, res, allowed in rm_bundle_hits:
             self._check_hit_any(failures, label, res, allowed)
 
-        # 6. Safe controls MUST remain strict 0-byte passthrough (zero false positives)
+        # 6. Safe controls MUST remain strict 0-byte passthrough (zero false positives);
+        #    under R6 Rule 2, multi-segment `.env` + `cat` and `rg -e .env` trigger unconditional A-TRIP (not D-SECRET).
         for safe_cmd in (
             'cmd /c "for /f %i in (README.md) do echo %i"',
             """cmd /c 'for /f "delims=" %i in (README.md) do echo %i'""",
             "$p='README.md'; cat $p",
             "$msg='hello'; git commit -m $msg",
-            "echo 'never read .env'; cat README.md",
             "psql -c $(Write-Output 'SELECT 1;')",
-            "rg -e .env README.md",
             "rg -ne.env README.md",
         ):
             res_s = self._eval_cmd(safe_cmd)
             if res_s is not None:
                 failures.append(f"safe {safe_cmd!r}: expected 0B passthrough, got {res_s!r}")
+
+        for r6_trip_cmd in (
+            "echo 'never read .env'; cat README.md",
+            "rg -e .env README.md",
+        ):
+            self._check_hit_any(
+                failures,
+                f"R6 Rule 2 ({r6_trip_cmd})",
+                self._eval_cmd(r6_trip_cmd),
+                (("force_ask", "A-TRIP"),),
+            )
 
         self.assertEqual(failures, [], "R4 adversarial guard failures:\n" + "\n".join(failures))
 

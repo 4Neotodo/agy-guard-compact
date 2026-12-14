@@ -465,9 +465,10 @@ class TestReworkR1GuardRegressions(IsolatedTestCase):
         for cmd, dec, rule in hit_cases:
             self._check_hit(failures, cmd, self._eval_cmd(cmd), dec, rule)
 
+        # Under R6 unconditional Rule 2, `git push origin -- --force` still does NOT trigger exact A-PUSHF
+        # (because '--' ends option parsing in rules_vcs_sql), while unconditional tripwire raises A-TRIP.
         res_dd = self._eval_cmd("git push origin -- --force")
-        if res_dd is not None:
-            failures.append(f"git push origin -- --force: expected passthrough after '--', got {res_dd!r}")
+        self._check_hit(failures, "git push origin -- --force (R6 Rule 2)", res_dd, "force_ask", "A-TRIP")
 
         self.assertEqual(failures, [], "R1 #5 failures:\n" + "\n".join(failures))
 

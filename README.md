@@ -1,6 +1,23 @@
-# agy-guard-compact（Windows 11 插件版）
+# agy-guard-compact（Windows 11 插件版 · 开源工程参考）
 
-> **状态：已归档，不再维护。** Antigravity 官方最新更新已覆盖本插件要解决的问题。本仓库仅作为开发成果存档，不建议安装使用。
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
+[![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0078D4?style=flat-square)](#环境要求)
+[![Python: 3.12 | 3.13](https://img.shields.io/badge/Python-3.12%20%7C%203.13-3776AB?style=flat-square)](#环境要求)
+[![Tests: 200 Passed](https://img.shields.io/badge/Unit%20Tests-200%20passed-22C55E?style=flat-square)](docs/VERIFICATION_REPORT.md)
+
+> ### 📌 官方版本演进声明与项目参考定位（阅读必看）
+>
+> **1. 核心痛点已被官方近期更新原生覆盖（日常生产无需安装本插件）：**  
+> 本项目立项于 Google Antigravity 向 Windows 11 原生安全隔离与上下文管控快速演进的过渡期（Fork 自 [`vittoriocompagno/antigravity-kit`](https://github.com/vittoriocompagno/antigravity-kit) 并面向纯 Windows 11 + PowerShell + [`agy-fast`](https://github.com/INK-Q/agy-fast) 协同场景彻底重写）。经核对 Antigravity 官方最新发行说明（**Antigravity Desktop `v2.38–v2.40`** 与 **Antigravity CLI `v1.5.15–v1.5.30`**），本插件最初针对的问题绝大多数**已由官方底层原生机制解决**：
+> - **敏感文件保护与越界写入/删除隔离**：官方在 `Request Review`（默认）与 `Auto` 模式下默认启用 **Windows 11 原生 AppContainer 进程安全终端沙盒**，在操作系统内核句柄层直接屏蔽 `.env`、`~/.ssh`、`~/.git-credentials` 与用户配置目录，并禁止工作区外写入，比用户态静态词法解析更彻底且无法通过脚本变量混淆绕过；
+> - **Windows PowerShell / CMD 细粒度命令管控**：官方统一权限引擎（`v2.33.0+`）已原生支持 Windows 壳层全行精确匹配与 `command(regex:...)` 的 `Deny > Ask > Allow` 规则；
+> - **自定义自动压缩水位与可视化提示**：官方 CLI `v1.5.15+` 已提供 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量原生控制自动压缩天花板，Desktop `v2.38.0+` 与 CLI `v1.5.30+` 亦内置了实时上下文与配额百分比指示器。
+>
+> **2. 本仓库的当前开源价值（仅供类似工程问题参考）：**  
+> 本仓库作为完整的 **MIT 开源开发者工程成果与参考实现** 公开保留（附完整架构方案 [`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md)、分支协作规范 [`docs/BRANCH_TASK_RULES.md`](docs/BRANCH_TASK_RULES.md)、6 轮异构多 Agent 对抗验收报告 [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) 及 **200 项零第三方依赖隔离单元测试**），适合在以下类似工程场景中查阅复用：
+> - **Antigravity 插件“零上下文占用 + 严格 Fail-Open”Hook 范式**：`PreToolUse` 0 字节放行契约、`Stop` `{}` 兜底契约、`~11 ms` 进程内热路径懒加载（零 `json`/`re`/`pathlib`/`logging` 顶层导入）；
+> - **跨壳层与第三方批处理 MCP 的多层命令静态提取**：统一解包 PowerShell（含 `-EncodedCommand`、调用符 `&`、作用域变量回代）、`cmd.exe`、POSIX `sh` 以及 `agy-fast` 的急加载/懒加载/CLI 批处理载荷，并配合组件级安全根与网络映射盘（`DRIVE_REMOTE`）零 I/O 排除；
+> - **Windows 纯标准库跨进程状态协调**：基于 `msvcrt.locking` 的跨进程锁、带 `os.fsync` 错误传播的原子状态持久化、“最多一次（At-Most-Once）”ACP 发送门控与非管理员 Windows 计划任务归属校验。
 
 `agy-guard-compact` 是面向 **Windows 11 + Antigravity 桌面端 2.0 / `agy` CLI** 的轻量原生插件，基于上游 `vittoriocompagno/antigravity-kit` 改造，专注提供两项能力：
 
@@ -191,6 +208,27 @@
 | **M2** | 安装后在**桌面端与 CLI 分别**对照“未装插件”基线：普通审批、缓存审批、`deny`、`force_ask` 行为；确认 **0 字节输出既不误拒也不自动授权**；确认 Stop 无续跑、日志频率正常、与 `agy-fast` 共存；可用 `AGC_DEBUG_PAYLOAD_LOG` 核验真实工具名后收窄 matcher。 |
 | **M3** | 运行 `Register-AgcIdleTask.ps1` 真实注册计划任务，并观察至少一次 `%LOCALAPPDATA%\agy-guard-compact\logs\agc.log` 巡检日志。 |
 | **M4** | 安装到 `%USERPROFILE%\.gemini\config\plugins\agy-guard-compact`（复制或 Junction）并在宿主中确认插件正常启用。 |
+
+---
+
+## 已知缺陷与设计局限（Known Limitations）
+
+尽管本仓库通过了 19 个测试文件共 **200 项隔离单元测试**与 6 轮对抗性代码审查，受限于宿主 Hook 执行模型与用户态静态分析的固有边界，仍存在以下**如实披露的已知缺陷与设计取舍**：
+
+1. **图灵完备脚本的静态分析理论盲区（防误操作，不防蓄意混淆）**
+   - 模块 A 基于纯静态词法展开与单层字面量变量回代（覆盖 PowerShell `$local:/$script:/$global:/$private:`、引号/反引号/`^` 转义剥离与 Base64 `-EncodedCommand`），**无法解析运行时动态生成的路径或命令**（例如通过字符串切片/算术运算/反射拼接 `.env` 路径、从外部配置文件动态读入目标、或调用外部 `.py`/`.ps1`/`.mjs` 脚本并在脚本内部读写机密文件）。真正的强安全边界必须依赖操作系统内核级沙盒（如官方 AppContainer 终端沙盒）。
+2. **无条件危险词对绊线（`A-TRIP`）的保守误报（有意识的“宁可多问一次”取舍）**
+   - 为避免静态解析器陷入无休止的语法边缘军备竞赛，第 6 轮架构收口引入了 4 类无条件危险词对兜底绊线（仅单段纯 `echo`/`Write-Output`/`Write-Host`/`printf` 打印豁免，命中时仅触发 `force_ask` 人工确认，绝不硬拒 `deny`）。这会导致少数包含危险关键词字面量的良性复合命令触发一次确认弹窗，例如：
+     - 在 SQL 客户端中查询含 `DROP`/`TRUNCATE` 字面量的纯文本（如 `psql -c "SELECT 'DROP TABLE users'"`，见 66 条日常命令基准中的 `#53`）；
+     - 使用 `grep`/`rg` 搜索 `.env` 字面量（如 `grep -F .env README.md`），或在 `git commit -m` / `git log --grep` 参数中同时出现 `git push --force`、`git reset --hard`、`rm -rf` 等词对。
+3. **Windows `cmd /s /c` 双进程派生的冷启动固定延迟**
+   - 插件热路径自身 Python 导入与判定耗时已压至 `~11–15 ms`（仅加载 31 个内建/标准库模块），但 Antigravity Windows 宿主每次执行 `command` 类型 Hook 均需同步派生 `cmd.exe -> python.exe` 双进程。在 Windows 11 原生宿主机空载基准（G9 `tests/bench_cold_start.py`）下，经 `cmd /s /c` 实测冷启动为 **`p50 ≈ 263.5 ms / p95 ≈ 331.2 ms`**（满足 `≤ 400 ms` CI 硬预算，但高于 `180 ms` 理想软目标；若用户注册表配置了 `HKCU\Software\Microsoft\Command Processor\AutoRun`，每次 `cmd.exe` 启动还会额外叠加 `~80 ms` 宿主开销）。
+4. **对宿主非公开内部存储格式的耦合风险**
+   - 模块 B 的候选会话筛选与后验增量校验依赖只读解析本地 `conversation_summaries.db`、`brain/<cid>/.system_generated/logs/transcript.jsonl` 与 `annotations/<cid>.pbtxt`。这些属于宿主内部持久化格式而非官方公开契约；一旦未来版本变更表结构或事件字段名，模块 B 将触发 Fail-Safe 自动跳过或将通道置回停用状态（不会损坏用户数据，但需更新解析逻辑）。
+5. **桌面端前台活跃存储的并发 ACP 加载限制（出厂默认 `pending_manual`）**
+   - 模块 B 严格遵循只走官方 `agy acp --stdio` 通道（绝不伪造内部 `agentapi` sidecar 元数据），且**出厂默认所有存储通道均处于 `pending_manual` 未启用状态**。当 Antigravity 桌面端 Language Server 正在运行时，外部 `agy acp --app-data-dir antigravity` 能否无冲突加载同一桌面存储高度依赖具体宿主版本实现，未经用户按 M1 步骤实机核验并绑定版本号前不会自动执行压缩；此外，位于标准 `<gemini>\<appDir>\brain\...` 之外的第三方自定义隔离会话目录会被自动跳过。
+6. **未完成真实宿主机端到端人工核验项（M1–M4）与后台运行前提**
+   - 仓库内全部 200 项自动化测试均在 `IsolatedTestCase` 隔离沙盘与 Python ACP 协议测试桩下完成（严禁触碰开发机真实 `~/.gemini` 与真实计划任务），因此 M1–M4 所列的真实宿主端到端联调需由使用者自行验证；同时 Windows 计划任务采用非管理员交互登录态（`Interactive` LogonType），不支持无用户登录的无头服务器后台巡检。
 
 ---
 

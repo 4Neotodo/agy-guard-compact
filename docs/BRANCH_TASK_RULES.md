@@ -117,7 +117,7 @@ git diff --name-status main...HEAD
 
 ## 6. 安全红线（违反即验收不通过）
 
-1. **禁止写入宿主真实目录**：`C:\Users\Neo\.gemini\**`、`C:\Users\Neo\.claude\**`、`C:\Users\Neo\.codex\**`、真实 `%LOCALAPPDATA%\agy-guard-compact`。只允许只读探测（列目录、读非凭据文件、SQLite `?mode=ro`，**禁止 `immutable=1` 打开活跃库**）。
+1. **禁止写入宿主真实目录**：`%USERPROFILE%\.gemini\**`、`%USERPROFILE%\.claude\**`、`%USERPROFILE%\.codex\**`、真实 `%LOCALAPPDATA%\agy-guard-compact`。只允许只读探测（列目录、读非凭据文件、SQLite `?mode=ro`，**禁止 `immutable=1` 打开活跃库**）。
 2. **禁止读取凭据**：`oauth_creds.json`、`*.credentials.json`、`*oauth*token*`、私钥、`daemon\hub_*.json` 中的 `csrfToken` 值。
 3. **禁止对真实会话产生副作用**：不得运行 `agy acp`、`agy -p`、`agy conversations compact|clean`、`language_server.exe agentapi send-message|new-conversation`；不得伪造 `ANTIGRAVITY_SOURCE_METADATA`；只允许 `--help`、`--version`、`plugin validate`。
 4. **禁止修改系统状态**：不得真实注册/删除计划任务（只允许 `-DryRun`/`-WhatIf`/模拟接口）、不得改注册表或持久环境变量。

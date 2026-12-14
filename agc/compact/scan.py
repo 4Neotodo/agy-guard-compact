@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import ntpath
 import os
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 from agc.common import env as agc_env
 from agc.common import log as agc_log
+from agc.common import winpath
 from agc.compact import (
     channels,
     discover,
@@ -31,11 +33,13 @@ class PendingJob:
     path: str
     cid: str
     app_dir: str
+    store_root: str
+    transcript_path: str
     last_step_index: int
     file_size: int
     stop_ts: float
     tokens: int
-    prefix_sha256: str | None = None
+    prefix_sha256: str
 
 
 def _default_plugin_root() -> str:
@@ -94,40 +98,34 @@ def _scan_and_clean_jobs(
                 pass
             continue
 
-        stop_ts_raw = data.get("stopTs")
-        if isinstance(stop_ts_raw, (int, float)) and not isinstance(stop_ts_raw, bool):
-            stop_ts = float(stop_ts_raw)
-        else:
-            try:
-                stop_ts = os.path.getmtime(full_path)
-            except OSError:
-                continue
-
-        age = now - stop_ts
-        if age > job_ttl_sec:
-            try:
-                os.unlink(full_path)
-            except OSError:
-                pass
+        ok_job, invalid_reason, parsed = store.validate_stop_job_snapshot(
+            data,
+            environ=environ,
+            now=now,
+            job_ttl_sec=job_ttl_sec,
+        )
+        if not ok_job:
+            if invalid_reason == "job_ttl_expired":
+                try:
+                    os.unlink(full_path)
+                except OSError:
+                    pass
             continue
 
-        cid = str(data.get("cid") or "").strip()
-        app_dir = str(data.get("appDir") or "").strip()
-        step_idx = data.get("lastStepIndex", -1)
-        if not cid or not app_dir or not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx < 0:
-            continue
-
-        prefix_raw = data.get("prefixSha256")
-        prefix_sha = prefix_raw.strip().lower() if isinstance(prefix_raw, str) and prefix_raw.strip() else None
+        cid = parsed["cid"]
+        app_dir = parsed["app_dir"]
+        step_idx = parsed["last_step_index"]
         job = PendingJob(
             path=full_path,
             cid=cid,
             app_dir=app_dir,
+            store_root=parsed["store_root"],
+            transcript_path=parsed["transcript_path"],
             last_step_index=step_idx,
-            file_size=int(data.get("fileSize") or 0),
-            stop_ts=stop_ts,
-            tokens=int(data.get("tokens") or 0),
-            prefix_sha256=prefix_sha,
+            file_size=parsed["file_size"],
+            stop_ts=parsed["stop_ts"],
+            tokens=parsed["tokens"],
+            prefix_sha256=parsed["prefix_sha256"],
         )
         key = (app_dir, cid, step_idx)
         prev = valid_jobs.get(key)
@@ -239,7 +237,7 @@ def run_scan(
                 and (idle_max_sec <= 0 or idle_sec <= idle_max_sec)
             )
 
-            # Branch (b): Stop-job fallback (ONLY when immediate_tokens > 0 and valid matching job exists)
+            # Branch (b): Stop-job fallback (ONLY when immediate_tokens > 0 and valid canonical matching job exists)
             matched_job: PendingJob | None = None
             branch_b = False
             if immediate_tokens > 0 and idle_sec >= FALLBACK_MIN_IDLE_SEC:
@@ -247,11 +245,23 @@ def run_scan(
                 job_cand = valid_jobs.get(job_key)
                 if (
                     job_cand is not None
+                    and winpath.is_same_path(job_cand.store_root, cand.store_root)
+                    and winpath.is_same_path(job_cand.transcript_path, tx_path)
+                    and math.isfinite(job_cand.stop_ts)
+                    and job_cand.stop_ts <= now_cand
                     and (now_cand - job_cand.stop_ts) <= job_ttl_sec
+                    and initial_analysis.file_size == job_cand.file_size
                     and initial_analysis.tokens >= immediate_tokens
                 ):
-                    matched_job = job_cand
-                    branch_b = True
+                    ok_jm_init, _ = store.verify_job_matches_transcript(
+                        tx_path,
+                        last_step_index=job_cand.last_step_index,
+                        file_size=job_cand.file_size,
+                        prefix_sha256=job_cand.prefix_sha256,
+                    )
+                    if ok_jm_init:
+                        matched_job = job_cand
+                        branch_b = True
 
             if not branch_a and not branch_b:
                 continue
@@ -300,15 +310,24 @@ def run_scan(
             )
             still_b = False
             if matched_job is not None and immediate_tokens > 0 and fresh_idle >= FALLBACK_MIN_IDLE_SEC:
+                ok_jm_fresh, _ = store.verify_job_matches_transcript(
+                    tx_path,
+                    last_step_index=matched_job.last_step_index,
+                    file_size=matched_job.file_size,
+                    prefix_sha256=matched_job.prefix_sha256,
+                )
                 if (
-                    not _has_user_continuation(
+                    ok_jm_fresh
+                    and not _has_user_continuation(
                         tx_path,
                         matched_job.last_step_index,
                         matched_job.file_size,
                         matched_job.prefix_sha256,
                     )
                     and fresh_analysis.last_step_index == matched_job.last_step_index
+                    and fresh_analysis.file_size == matched_job.file_size
                     and fresh_analysis.tokens >= immediate_tokens
+                    and matched_job.stop_ts <= now_send
                     and (now_send - matched_job.stop_ts) <= job_ttl_sec
                 ):
                     still_b = True
@@ -379,17 +398,22 @@ def run_scan(
             if still_b and matched_job is not None:
                 if not _claim_job(matched_job):
                     continue
-
-            baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
-            if not baseline_prefix_sha:
-                continue
+                tx_base_step = matched_job.last_step_index
+                tx_base_size = matched_job.file_size
+                baseline_prefix_sha = matched_job.prefix_sha256
+            else:
+                tx_base_step = fresh_analysis.last_step_index
+                tx_base_size = fresh_analysis.file_size
+                baseline_prefix_sha = store.compute_file_prefix_sha256(tx_path, fresh_analysis.file_size)
+                if not baseline_prefix_sha:
+                    continue
 
             def _make_pre_prompt_recheck(
                 *,
                 _row=fresh_row,
                 _tx_path=tx_path,
-                _base_step=fresh_analysis.last_step_index,
-                _base_size=fresh_analysis.file_size,
+                _base_step=tx_base_step,
+                _base_size=tx_base_size,
                 _base_sha=baseline_prefix_sha,
                 _is_fallback=still_b,
                 _job=matched_job,
@@ -410,6 +434,8 @@ def run_scan(
                     if re_row is None or re_row.last_modified_ts is None:
                         return False, "row_not_idle"
                     cur_now = now_fn()
+                    if not math.isfinite(cur_now):
+                        return False, "invalid_now"
                     cur_idle = cur_now - re_row.last_modified_ts
                     if cur_idle < MIN_SQLITE_IDLE_SEC:
                         return False, "sqlite_too_fresh"
@@ -424,16 +450,28 @@ def run_scan(
                     if not delta.ok or delta.steps or delta.file_size != _base_size:
                         return False, "transcript_changed"
                     re_analysis = store.analyze_transcript(_tx_path)
-                    if not re_analysis.compactable or re_analysis.last_step_index != _base_step:
+                    if (
+                        not re_analysis.compactable
+                        or re_analysis.last_step_index != _base_step
+                        or re_analysis.file_size != _base_size
+                    ):
                         return False, "not_compactable"
                     if _is_fallback and _job is not None:
+                        ok_jb, jb_reason = store.verify_job_matches_transcript(
+                            _tx_path,
+                            last_step_index=_job.last_step_index,
+                            file_size=_job.file_size,
+                            prefix_sha256=_job.prefix_sha256,
+                        )
                         if (
-                            immediate_tokens <= 0
+                            not ok_jb
+                            or immediate_tokens <= 0
                             or cur_idle < FALLBACK_MIN_IDLE_SEC
                             or re_analysis.tokens < immediate_tokens
+                            or _job.stop_ts > cur_now
                             or (cur_now - _job.stop_ts) > job_ttl_sec
                         ):
-                            return False, "fallback_conditions_changed"
+                            return False, f"fallback_conditions_changed:{jb_reason}"
                     else:
                         if (
                             idle_tokens <= 0
@@ -454,8 +492,8 @@ def run_scan(
                 cid=fresh_row.conversation_id,
                 cwd=cwd,
                 transcript_path=tx_path,
-                baseline_step_index=fresh_analysis.last_step_index,
-                baseline_file_size=fresh_analysis.file_size,
+                baseline_step_index=tx_base_step,
+                baseline_file_size=tx_base_size,
                 baseline_prefix_sha256=baseline_prefix_sha,
                 tokens=fresh_analysis.tokens,
                 environ=env,

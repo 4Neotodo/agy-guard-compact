@@ -217,6 +217,55 @@ class TestLockAndState(IsolatedTestCase):
         self.assertEqual(st["compacted"][key]["status"], "ok")
         self.assertEqual(st["compacted"][key]["lastStepIndex"], 4)
 
+    def test_strict_state_validation_rejects_corrupt_entries_and_high_water_mark_persists(self) -> None:
+        st_path = state_mod.state_file_path(self.test_env)
+        os.makedirs(os.path.dirname(st_path), exist_ok=True)
+        bad_payloads = [
+            '{"version":2,"compacted":{"antigravity-cli:c1":"broken"},"dedup":{},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{"antigravity-cli:c1":{"status":"bogus","lastStepIndex":1}},"dedup":{},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{"antigravity-cli:c1":{"status":"ok","lastStepIndex":true}},"dedup":{},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{},"dedup":{"antigravity-cli:c1":{"status":"ok","lastStepIndex":3,"completedSteps":[true]}},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{},"dedup":{"antigravity-cli:c1":{"status":"ok","lastStepIndex":3,"maxCompletedStepIndex":"3"}},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{},"dedup":{"antigravity-cli:c1":{"status":"ok","lastStepIndex":3,"attemptedAt":NaN}},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{"antigravity-cli:c1":{"status":"resolved","lastStepIndex":3,"resolvedAt":"2026-12-14T00:00:00Z"}},"dedup":{},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+            '{"version":2,"compacted":{"antigravity-cli:c1":{"status":"ok","lastStepIndex":3,"finishedAt":Infinity}},"dedup":{},"inFlight":null,"channelHealth":{"acp":{"consecutiveErrors":0,"disabled":false,"reason":""}}}',
+        ]
+        for raw in bad_payloads:
+            with open(st_path, "w", encoding="utf-8") as f:
+                f.write(raw)
+            with self.assertRaises(state_mod.StateCorruptError, msg=f"Expected StateCorruptError for {raw}"):
+                state_mod.load_state(self.test_env)
+
+        # Monotonic maxCompletedStepIndex survives beyond MAX_DEDUP_STEP_HISTORY (32)
+        os.unlink(st_path)
+        st = state_mod.default_state()
+        key = state_mod.make_compacted_key("antigravity-cli", "cid-hwm")
+        for idx, step in enumerate(range(1, 40)):
+            state_mod.set_compacted_record(
+                st,
+                key,
+                {
+                    "lastStepIndex": step,
+                    "attemptedAt": 1000.0 + idx * 100.0,
+                    "tokensBefore": 200000,
+                    "channel": "acp",
+                    "status": "ok",
+                    "detail": "checkpoint_verified",
+                },
+            )
+        state_mod.save_state(st, self.test_env)
+        reloaded = state_mod.load_state(self.test_env)
+        self.assertEqual(reloaded["dedup"][key]["maxCompletedStepIndex"], 39)
+        self.assertLessEqual(len(reloaded["dedup"][key]["completedSteps"]), state_mod.MAX_DEDUP_STEP_HISTORY)
+        blocked_1, _ = channels.is_dedup_or_cooldown_blocked(
+            reloaded, "antigravity-cli", "cid-hwm", 1, now=999999.0, cooldown_sec=60.0
+        )
+        blocked_40, _ = channels.is_dedup_or_cooldown_blocked(
+            reloaded, "antigravity-cli", "cid-hwm", 40, now=999999.0, cooldown_sec=60.0
+        )
+        self.assertTrue(blocked_1)
+        self.assertFalse(blocked_40)
+
 
 if __name__ == "__main__":
     unittest.main()

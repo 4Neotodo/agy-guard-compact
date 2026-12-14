@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import ntpath
 import os
 import sys
@@ -123,53 +124,16 @@ def _has_user_continuation(
 def _validate_job_fields(
     job: dict[str, Any],
     *,
-    standard_app_dirs: tuple[str, ...],
+    store: Any,
+    environ: dict[str, str] | None,
     now: float,
     job_ttl_sec: float,
 ) -> tuple[bool, str, dict[str, Any]]:
-    cid_raw = job.get("cid")
-    store_root_raw = job.get("storeRoot")
-    app_dir_raw = job.get("appDir")
-    tx_raw = job.get("transcriptPath")
-    step_idx = job.get("lastStepIndex")
-    file_size = job.get("fileSize")
-    stop_ts = job.get("stopTs")
-
-    if not isinstance(cid_raw, str) or not cid_raw.strip():
-        return False, "missing_cid", {}
-    if not isinstance(store_root_raw, str) or not store_root_raw.strip():
-        return False, "missing_store_root", {}
-    if not isinstance(app_dir_raw, str) or app_dir_raw.strip() not in standard_app_dirs:
-        return False, "invalid_app_dir", {}
-    if not isinstance(tx_raw, str) or not tx_raw.strip():
-        return False, "missing_transcript_path", {}
-    if not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx < 0:
-        return False, "invalid_last_step_index", {}
-    if not isinstance(file_size, int) or isinstance(file_size, bool) or file_size <= 0:
-        return False, "invalid_file_size", {}
-    if not isinstance(stop_ts, (int, float)) or isinstance(stop_ts, bool) or float(stop_ts) <= 0:
-        return False, "invalid_stop_ts", {}
-
-    age = now - float(stop_ts)
-    if job_ttl_sec <= 0 or age > job_ttl_sec:
-        return False, "job_ttl_expired", {}
-
-    prefix_raw = job.get("prefixSha256")
-    prefix_sha = prefix_raw.strip().lower() if isinstance(prefix_raw, str) and prefix_raw.strip() else None
-
-    return (
-        True,
-        "ok",
-        {
-            "cid": cid_raw.strip(),
-            "store_root": store_root_raw.strip(),
-            "app_dir": app_dir_raw.strip(),
-            "transcript_path": tx_raw.strip(),
-            "last_step_index": step_idx,
-            "file_size": file_size,
-            "stop_ts": float(stop_ts),
-            "prefix_sha256": prefix_sha,
-        },
+    return store.validate_stop_job_snapshot(
+        job,
+        environ=environ,
+        now=now,
+        job_ttl_sec=job_ttl_sec,
     )
 
 
@@ -229,11 +193,12 @@ def run_job(
             logger.info("Worker skipped: ACP channel disabled")
             return 0
 
-        # Validate job fields and enforce AGC_JOB_TTL_SEC strictly BEFORE any ACP call
+        # Validate job fields, canonical store/transcript binding, finite non-future stopTs, and TTL
         job_ttl_sec = channels.float_env("AGC_JOB_TTL_SEC", agc_env.DEFAULT_JOB_TTL_SEC, env)
         valid_job, invalid_reason, parsed = _validate_job_fields(
             job,
-            standard_app_dirs=discover.STANDARD_APP_DIRS,
+            store=store,
+            environ=env,
             now=now,
             job_ttl_sec=job_ttl_sec,
         )
@@ -275,6 +240,17 @@ def run_job(
             logger.info("Worker re-verify skipped %s:%s (archived or unreadable)", app_dir, cid)
             return 0
 
+        # F8/F9: Verify transcript matches the exact ORIGINAL Stop job baseline before analysis
+        ok_base, base_reason = store.verify_job_matches_transcript(
+            transcript_path,
+            last_step_index=job_step_idx,
+            file_size=job_file_size,
+            prefix_sha256=job_prefix_sha,
+        )
+        if not ok_base:
+            logger.info("Worker re-verify skipped %s:%s (baseline mismatch: %s)", app_dir, cid, base_reason)
+            return 0
+
         if _has_user_continuation(store, transcript_path, job_step_idx, job_file_size, job_prefix_sha):
             logger.info("Worker re-verify skipped %s:%s (user continued after stop)", app_dir, cid)
             return 0
@@ -291,12 +267,40 @@ def run_job(
         if analysis.tokens < threshold:
             return 0
 
+        # F8: NEVER reset baseline to a newer step after analyze_transcript!
+        if analysis.last_step_index != job_step_idx or analysis.file_size != job_file_size:
+            logger.info(
+                "Worker re-verify skipped %s:%s (transcript drifted during analysis from step=%d size=%d to step=%d size=%d)",
+                app_dir,
+                cid,
+                job_step_idx,
+                job_file_size,
+                analysis.last_step_index,
+                analysis.file_size,
+            )
+            return 0
+
+        ok_base_after, base_after_reason = store.verify_job_matches_transcript(
+            transcript_path,
+            last_step_index=job_step_idx,
+            file_size=job_file_size,
+            prefix_sha256=job_prefix_sha,
+        )
+        if not ok_base_after:
+            logger.info(
+                "Worker re-verify skipped %s:%s (baseline changed after analysis: %s)",
+                app_dir,
+                cid,
+                base_after_reason,
+            )
+            return 0
+
         cooldown_sec = channels.float_env("AGC_COOLDOWN_SEC", agc_env.DEFAULT_COOLDOWN_SEC, env)
         blocked, block_reason = channels.is_dedup_or_cooldown_blocked(
             state,
             app_dir,
             cid,
-            analysis.last_step_index,
+            job_step_idx,
             now=now,
             cooldown_sec=cooldown_sec,
         )
@@ -311,7 +315,7 @@ def run_job(
                 state,
                 key,
                 {
-                    "lastStepIndex": analysis.last_step_index,
+                    "lastStepIndex": job_step_idx,
                     "attemptedAt": now,
                     "tokensBefore": analysis.tokens,
                     "channel": "acp",
@@ -332,17 +336,17 @@ def run_job(
             logger.error("channels.json corrupt; skipping worker send")
             return 0
 
-        baseline_prefix_sha = store.compute_file_prefix_sha256(transcript_path, analysis.file_size)
-        if not baseline_prefix_sha:
-            logger.info("Worker skipped %s:%s (baseline hash unavailable)", app_dir, cid)
-            return 0
-
         def _pre_prompt_recheck() -> tuple[bool, str]:
             ok_re_en, re_en_reason = enabled.is_compact_enabled(plugin_root=plugin_root, environ=env)
             if not ok_re_en:
                 return False, f"disabled:{re_en_reason}"
             cur_now = now_fn()
-            if job_ttl_sec <= 0 or (cur_now - stop_ts) > job_ttl_sec:
+            if (
+                not math.isfinite(cur_now)
+                or stop_ts > cur_now
+                or job_ttl_sec <= 0
+                or (cur_now - stop_ts) > job_ttl_sec
+            ):
                 return False, "job_ttl_expired"
             fresh_row = store.get_conversation_row(
                 db_path, app_dir, store_root, cid, timeout=2.0, environ=env
@@ -356,18 +360,19 @@ def run_job(
                 return False, "sqlite_too_fresh"
             if store.is_archived(store_root, cid, environ=env) is not False:
                 return False, "archived"
-            delta = store.read_steps_after(
+            ok_still, still_reason = store.verify_job_matches_transcript(
                 transcript_path,
-                analysis.last_step_index,
-                analysis.file_size,
-                baseline_prefix_sha256=baseline_prefix_sha,
+                last_step_index=job_step_idx,
+                file_size=job_file_size,
+                prefix_sha256=job_prefix_sha,
             )
-            if not delta.ok or delta.steps or delta.file_size != analysis.file_size:
-                return False, "transcript_changed"
+            if not ok_still:
+                return False, f"transcript_changed:{still_reason}"
             re_analysis = store.analyze_transcript(transcript_path)
             if (
                 not re_analysis.compactable
-                or re_analysis.last_step_index != analysis.last_step_index
+                or re_analysis.last_step_index != job_step_idx
+                or re_analysis.file_size != job_file_size
                 or re_analysis.tokens < threshold
             ):
                 return False, "not_compactable"
@@ -381,9 +386,9 @@ def run_job(
             cid=cid,
             cwd=cwd,
             transcript_path=transcript_path,
-            baseline_step_index=analysis.last_step_index,
-            baseline_file_size=analysis.file_size,
-            baseline_prefix_sha256=baseline_prefix_sha,
+            baseline_step_index=job_step_idx,
+            baseline_file_size=job_file_size,
+            baseline_prefix_sha256=job_prefix_sha,
             tokens=analysis.tokens,
             environ=env,
             now=now,

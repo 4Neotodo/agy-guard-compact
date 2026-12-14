@@ -16,6 +16,7 @@ import ntpath
 import os
 import socket
 import sys
+import time
 from typing import Any
 
 _PLUGIN_ROOT = ntpath.dirname(ntpath.dirname(ntpath.dirname(ntpath.abspath(__file__))))
@@ -146,27 +147,27 @@ def _verify_m1_evidence(
     ls_ver: str | None,
     baseline_rec: dict[str, Any] | None,
     expected_delta_types: list[str],
-) -> tuple[bool, str, int]:
+) -> tuple[bool, str, dict[str, Any]]:
     """Strictly validate one-time M1 baseline binding, continuity, and post-baseline delta."""
     if not os.path.isfile(tx_path):
-        return False, f"Transcript not found: {tx_path}", -1
+        return False, f"Transcript not found: {tx_path}", {}
 
     if not isinstance(baseline_rec, dict):
         return (
             False,
             "Missing one-time M1 baseline record; run record-baseline before M1 compaction",
-            -1,
+            {},
         )
 
     if baseline_rec.get("consumed") is True:
         return (
             False,
             "One-time M1 baseline has already been consumed; record a fresh baseline",
-            -1,
+            {},
         )
 
     if baseline_rec.get("appDir") != app_dir or baseline_rec.get("cid") != cid:
-        return False, "Baseline appDir/cid binding mismatch", -1
+        return False, "Baseline appDir/cid binding mismatch", {}
 
     rec_host = baseline_rec.get("host")
     if (
@@ -175,7 +176,7 @@ def _verify_m1_evidence(
         or not host.strip()
         or rec_host.strip().lower() != host.strip().lower()
     ):
-        return False, "Baseline host mismatch", -1
+        return False, "Baseline host mismatch", {}
 
     rec_store_root = baseline_rec.get("storeRoot")
     if (
@@ -183,11 +184,11 @@ def _verify_m1_evidence(
         or not rec_store_root.strip()
         or not winpath.is_same_path(rec_store_root, store_root)
     ):
-        return False, "Baseline store root mismatch", -1
+        return False, "Baseline store root mismatch", {}
 
     rec_agy_ver = baseline_rec.get("agyVersion")
     if not isinstance(rec_agy_ver, str) or not rec_agy_ver.strip() or rec_agy_ver != agy_ver:
-        return False, "Baseline agyVersion mismatch", -1
+        return False, "Baseline agyVersion mismatch", {}
 
     if app_dir == "antigravity":
         rec_ls_ver = baseline_rec.get("lsVersion")
@@ -197,7 +198,7 @@ def _verify_m1_evidence(
             or not ls_ver
             or rec_ls_ver != ls_ver
         ):
-            return False, "Baseline lsVersion mismatch", -1
+            return False, "Baseline lsVersion mismatch", {}
 
     base_idx = baseline_rec.get("baselineLastStepIndex")
     base_size = baseline_rec.get("baselineFileSize")
@@ -211,7 +212,7 @@ def _verify_m1_evidence(
         or base_size <= 0
         or not _is_valid_sha256_hex(base_sha)
     ):
-        return False, "Invalid baseline continuity metadata", -1
+        return False, "Invalid baseline continuity metadata", {}
 
     res = store.read_steps_after(
         tx_path,
@@ -220,12 +221,40 @@ def _verify_m1_evidence(
         baseline_prefix_sha256=str(base_sha),
     )
     if not res.ok:
-        return False, f"Unable to verify delta after baseline ({res.reason})", -1
+        return False, f"Unable to verify delta after baseline ({res.reason})", {}
 
-    verdict, detail = channels.evaluate_delta(res.steps, expected_delta_types)
+    verdict, detail = channels.evaluate_delta(
+        res.steps,
+        expected_delta_types,
+        baseline_step_index=base_idx,
+    )
     if verdict != "candidate_ok":
-        return False, f"M1 delta verification failed ({detail})", -1
-    return True, "baseline_delta_verified", base_idx
+        return False, f"M1 delta verification failed ({detail})", {}
+
+    checkpoint_steps = [
+        st["step_index"]
+        for st in res.steps
+        if isinstance(st, dict)
+        and st.get("type") == "CHECKPOINT"
+        and isinstance(st.get("step_index"), int)
+        and not isinstance(st.get("step_index"), bool)
+    ]
+    if not checkpoint_steps:
+        return False, "M1 delta missing indexed CHECKPOINT", {}
+    verified_step_idx = max(checkpoint_steps)
+    if verified_step_idx <= base_idx:
+        return False, "M1 verified CHECKPOINT step_index must exceed baselineStepIndex", {}
+
+    return (
+        True,
+        "baseline_delta_verified",
+        {
+            "baselineStepIndex": base_idx,
+            "baselineFileSize": base_size,
+            "baselinePrefixSha256": str(base_sha).strip().lower(),
+            "verifiedStepIndex": verified_step_idx,
+        },
+    )
 
 
 def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
@@ -285,7 +314,7 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
         ch_data = state_mod.load_channels(env)
         baseline_key = state_mod.make_compacted_key(app_dir, cid)
         baseline_rec = ch_data.get("baselines", {}).get(baseline_key)
-        ok_m1, m1_reason, base_idx = _verify_m1_evidence(
+        ok_m1, m1_reason, evidence = _verify_m1_evidence(
             tx_path=tx_path,
             app_dir=app_dir,
             cid=cid,
@@ -310,7 +339,12 @@ def _cmd_enable_channel(args: argparse.Namespace, env: dict[str, str]) -> int:
             "host": host,
             "verifiedAt": now_iso,
             "verifiedConversation": cid,
-            "baselineStepIndex": base_idx,
+            "baselineStepIndex": evidence["baselineStepIndex"],
+            "baselineFileSize": evidence["baselineFileSize"],
+            "baselinePrefixSha256": evidence["baselinePrefixSha256"],
+            "verifiedStepIndex": evidence["verifiedStepIndex"],
+            "verification": m1_reason,
+            "baselineConsumed": True,
             "expectedDeltaTypes": expected_types,
             "enabled": True,
         }
@@ -407,7 +441,7 @@ def _cmd_resolve(args: argparse.Namespace, env: dict[str, str]) -> int:
                     if not key.endswith(f":{cid}"):
                         continue
                 rec["status"] = "resolved"
-                rec["resolvedAt"] = _utc_now_iso()
+                rec["resolvedAt"] = time.time()
                 state_mod.update_dedup_entry(
                     state,
                     key,

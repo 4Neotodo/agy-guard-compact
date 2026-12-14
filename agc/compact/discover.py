@@ -273,8 +273,9 @@ def read_pe_file_version(exe_path: str) -> str | None:
 
 
 def get_desktop_ls_version(environ: dict[str, str] | None = None) -> str | None:
-    """Return desktop Antigravity version via read-only PE version info.
+    """Return desktop Language Server version via read-only PE version info.
 
+    Binds strictly to resources\\bin\\language_server.exe (never Antigravity.exe).
     AGC_LS_VERSION override is honored ONLY when AGC_TEST_MODE=1. Outside test mode,
     AGC_LS_VERSION is completely ignored and standard installation paths are inspected
     read-only via version.dll (never executing language_server.exe).
@@ -295,9 +296,7 @@ def get_desktop_ls_version(environ: dict[str, str] | None = None) -> str | None:
             agc_env.assert_not_real_root(la_base, env)
         candidates.extend(
             [
-                ntpath.join(la_base, "Programs", "Antigravity", "Antigravity.exe"),
                 ntpath.join(la_base, "Programs", "Antigravity", "resources", "bin", "language_server.exe"),
-                ntpath.join(la_base, "Antigravity", "Antigravity.exe"),
                 ntpath.join(la_base, "Antigravity", "resources", "bin", "language_server.exe"),
             ]
         )
@@ -308,15 +307,11 @@ def get_desktop_ls_version(environ: dict[str, str] | None = None) -> str | None:
             pf_raw = _env_get_ci(env, pf_key)
             if pf_raw and pf_raw.strip():
                 pf_base = winpath.normalize(ntpath.abspath(pf_raw.strip()))
-                candidates.extend(
-                    [
-                        ntpath.join(pf_base, "Antigravity", "Antigravity.exe"),
-                        ntpath.join(pf_base, "Antigravity", "resources", "bin", "language_server.exe"),
-                    ]
+                candidates.append(
+                    ntpath.join(pf_base, "Antigravity", "resources", "bin", "language_server.exe")
                 )
 
     for exe_path in candidates:
-        ver = read_pe_file_version(exe_path)
-        if ver:
-            return ver
+        if os.path.isfile(exe_path):
+            return read_pe_file_version(exe_path)
     return None

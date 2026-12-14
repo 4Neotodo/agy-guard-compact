@@ -198,11 +198,18 @@ class TestCompactChannels(IsolatedTestCase):
         data["channels"][app_dir] = {
             "channel": "acp",
             "appDir": app_dir,
+            "storeRoot": os.path.join(self.gemini_dir, app_dir),
             "agyVersion": agy_version,
             "lsVersion": ls_version,
             "host": socket.gethostname(),
             "verifiedAt": "2026-12-14T00:00:00Z",
             "verifiedConversation": "m1-cid",
+            "baselineStepIndex": 1,
+            "baselineFileSize": 128,
+            "baselinePrefixSha256": "a" * 64,
+            "verifiedStepIndex": 3,
+            "verification": "baseline_delta_verified",
+            "baselineConsumed": True,
             "expectedDeltaTypes": ["USER_INPUT", "CHECKPOINT"],
             "enabled": True,
         }
@@ -550,6 +557,34 @@ class TestCompactChannels(IsolatedTestCase):
         self.assertIsNone(st_sent["inFlight"])
         self.assertTrue(st_sent["channelHealth"]["acp"]["disabled"])
         self.assertEqual(st_sent["compacted"]["antigravity-cli:cid-stale-sent"]["status"], "unresolved")
+
+    def test_prompt_pre_write_timeout_stays_pre_prompt_while_started_write_becomes_unresolved(self) -> None:
+        from unittest import mock
+
+        # 1. Timeout BEFORE stdin.write starts -> pre_prompt error (NOT unresolved, channel NOT disabled)
+        st_pre = state_mod.default_state()
+        with mock.patch.object(
+            channels.AcpClient,
+            "session_prompt_compact",
+            side_effect=channels.AcpTimeoutError("acp_timeout:session/prompt", write_started=False),
+        ):
+            res_pre, st_pre = self._run_tx(mode="ok", state=st_pre)
+        self.assertEqual(res_pre.status, "error")
+        self.assertTrue(res_pre.reason.startswith("pre_prompt:"))
+        self.assertFalse(st_pre["channelHealth"]["acp"]["disabled"])
+        self.assertEqual(st_pre["compacted"]["antigravity-cli:cid-1"]["status"], "error")
+
+        # 2. Timeout AFTER stdin.write started -> unresolved + channel disabled
+        st_started = state_mod.default_state()
+        with mock.patch.object(
+            channels.AcpClient,
+            "session_prompt_compact",
+            side_effect=channels.AcpTimeoutError("acp_timeout:session/prompt", write_started=True),
+        ):
+            res_started, st_started = self._run_tx(mode="ok", state=st_started)
+        self.assertEqual(res_started.status, "unresolved")
+        self.assertTrue(st_started["channelHealth"]["acp"]["disabled"])
+        self.assertEqual(st_started["compacted"]["antigravity-cli:cid-1"]["status"], "unresolved")
 
 
 if __name__ == "__main__":

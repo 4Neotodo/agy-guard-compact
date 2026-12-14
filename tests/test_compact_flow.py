@@ -231,11 +231,18 @@ class TestCompactFlow(IsolatedTestCase):
         ch["channels"]["antigravity-cli"] = {
             "channel": "acp",
             "appDir": "antigravity-cli",
+            "storeRoot": self.store_root,
             "agyVersion": "1.5.30",
             "lsVersion": None,
             "host": socket.gethostname(),
             "verifiedAt": "2026-12-14T00:00:00Z",
             "verifiedConversation": "m1",
+            "baselineStepIndex": 1,
+            "baselineFileSize": 128,
+            "baselinePrefixSha256": "a" * 64,
+            "verifiedStepIndex": 3,
+            "verification": "baseline_delta_verified",
+            "baselineConsumed": True,
             "expectedDeltaTypes": ["USER_INPUT", "CHECKPOINT"],
             "enabled": True,
         }
@@ -293,6 +300,8 @@ class TestCompactFlow(IsolatedTestCase):
     def _write_stop_job(self, cid: str, *, last_step: int, file_size: int, stop_ts: float, tokens: int) -> str:
         jobs_dir = state_mod.jobs_dir_path(self.test_env)
         os.makedirs(jobs_dir, exist_ok=True)
+        tx_path = store.transcript_path_for(self.store_root, cid)
+        prefix_sha = store.compute_file_prefix_sha256(tx_path, file_size) or ("0" * 64)
         job_path = os.path.join(jobs_dir, f"{cid}-{int(stop_ts * 1000)}.json")
         state_mod.atomic_write_json(
             job_path,
@@ -300,9 +309,10 @@ class TestCompactFlow(IsolatedTestCase):
                 "cid": cid,
                 "storeRoot": self.store_root,
                 "appDir": "antigravity-cli",
-                "transcriptPath": store.transcript_path_for(self.store_root, cid),
+                "transcriptPath": tx_path,
                 "lastStepIndex": last_step,
                 "fileSize": file_size,
+                "prefixSha256": prefix_sha,
                 "stopTs": stop_ts,
                 "tokens": tokens,
                 "pluginRoot": self.plugin_dir,

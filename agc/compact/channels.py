@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import math
 import ntpath
 import os
 import queue
@@ -86,6 +87,10 @@ class AcpTransportError(AcpError):
 class AcpTimeoutError(AcpError):
     """Monotonic deadline expired during ACP exchange."""
 
+    def __init__(self, message: str, *, write_started: bool = False) -> None:
+        super().__init__(message)
+        self.write_started = write_started
+
 
 class AcpRpcError(AcpError):
     """ACP server returned a JSON-RPC error object."""
@@ -160,24 +165,34 @@ def sanitize_expected_delta_types(types: Iterable[str] | None) -> set[str]:
 def evaluate_delta(
     steps: list[dict[str, Any]],
     expected_delta_types: Iterable[str] | None = None,
+    *,
+    baseline_step_index: int | None = None,
 ) -> tuple[str, str]:
-    """Evaluate all post-baseline delta steps against expectedDeltaTypes whitelist.
+    """Evaluate all post-baseline delta steps against expectedDeltaTypes whitelist and strict step monotonicity.
 
     Returns:
       - ("failed", reason): any non-whitelisted step (including PLANNER_RESPONSE or tool steps
-        before OR after CHECKPOINT), invalid user input, or failed checkpoint.
-      - ("candidate_ok", "checkpoint_observed"): every step is whitelisted and at least one
-        structured completed CHECKPOINT exists.
+        before OR after CHECKPOINT), invalid user input, non-monotonic/duplicate step_index, or failed checkpoint.
+      - ("candidate_ok", "checkpoint_observed"): every step is whitelisted, step_index is strictly
+        increasing, and at least one structured completed CHECKPOINT exists.
       - ("pending", "checkpoint_in_progress"): checkpoint present but still running.
       - ("waiting", "no_checkpoint_yet"): all observed steps are whitelisted but no CHECKPOINT yet.
     """
     allowed = sanitize_expected_delta_types(expected_delta_types)
     saw_done_checkpoint = False
     saw_pending_checkpoint = False
+    prev_step_idx: int | None = baseline_step_index
 
     for st in steps:
         if not isinstance(st, dict):
             return "failed", "invalid_step_object"
+        step_idx = st.get("step_index")
+        if not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx < 0:
+            return "failed", "unindexed_delta_step"
+        if prev_step_idx is not None and step_idx <= prev_step_idx:
+            return "failed", "non_monotonic_delta_step"
+        prev_step_idx = step_idx
+
         stype = st.get("type")
         if not isinstance(stype, str) or not stype:
             return "failed", "missing_step_type"
@@ -252,7 +267,11 @@ def observe_compaction_delta(
             last_sig = None
         else:
             last_steps = res.steps
-            verdict, detail = evaluate_delta(res.steps, expected_delta_types)
+            verdict, detail = evaluate_delta(
+                res.steps,
+                expected_delta_types,
+                baseline_step_index=baseline_step_index,
+            )
             if verdict == "failed":
                 return VerifyResult(ok=False, reason=detail, steps=res.steps)
 
@@ -437,15 +456,28 @@ class AcpClient:
         if proc is None or proc.stdin is None:
             raise AcpTransportError("acp_stdin_unavailable")
         if deadline is not None and (deadline - time.monotonic()) <= 0:
-            raise AcpTimeoutError("acp_timeout:stdin_write")
+            raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
 
         data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        # Recheck deadline immediately after JSON encoding before spawning writer thread
+        if deadline is not None and (deadline - time.monotonic()) <= 0:
+            raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
+
         stdin_stream = proc.stdin
+        write_lock = threading.Lock()
+        write_state = {"cancelled": False, "started": False, "timed_out": False}
         write_err: list[BaseException] = []
         write_done = threading.Event()
 
         def _do_write() -> None:
             try:
+                with write_lock:
+                    if write_state["cancelled"] or (
+                        deadline is not None and (deadline - time.monotonic()) <= 0
+                    ):
+                        write_state["timed_out"] = True
+                        return
+                    write_state["started"] = True
                 stdin_stream.write(data)
                 stdin_stream.flush()
             except BaseException as exc:  # noqa: BLE001
@@ -459,12 +491,19 @@ class AcpClient:
         if deadline is None:
             writer.join()
         else:
-            remaining = max(0.0, deadline - time.monotonic())
-            writer.join(timeout=remaining)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                writer.join(timeout=remaining)
             if not write_done.is_set():
+                with write_lock:
+                    did_start = write_state["started"]
+                    if not did_start:
+                        write_state["cancelled"] = True
                 self._abort_on_timeout()
                 writer.join(timeout=0.5)
-                raise AcpTimeoutError("acp_timeout:stdin_write")
+                raise AcpTimeoutError("acp_timeout:stdin_write", write_started=did_start)
+            if write_state["timed_out"]:
+                raise AcpTimeoutError("acp_timeout:stdin_write", write_started=False)
 
         if write_err:
             raise AcpTransportError("acp_stdin_write_failed") from write_err[0]
@@ -498,7 +537,7 @@ class AcpClient:
     ) -> Any:
         safe_method = _safe_method_name(method)
         if (deadline - time.monotonic()) <= 0:
-            raise AcpTimeoutError(f"acp_timeout:{safe_method}")
+            raise AcpTimeoutError(f"acp_timeout:{safe_method}", write_started=False)
 
         self._next_id += 1
         req_id = self._next_id
@@ -513,12 +552,15 @@ class AcpClient:
                 deadline=deadline,
             )
         except AcpTimeoutError as exc:
-            raise AcpTimeoutError(f"acp_timeout:{safe_method}") from exc
+            raise AcpTimeoutError(
+                f"acp_timeout:{safe_method}",
+                write_started=exc.write_started,
+            ) from exc
 
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AcpTimeoutError(f"acp_timeout:{safe_method}")
+                raise AcpTimeoutError(f"acp_timeout:{safe_method}", write_started=True)
             try:
                 kind, payload = self._events.get(timeout=min(remaining, 0.25))
             except queue.Empty:
@@ -527,7 +569,13 @@ class AcpClient:
             if kind == "eof":
                 raise AcpTransportError(f"acp_eof:{safe_method}")
             if kind == "server_request":
-                self._reject_server_request(payload, deadline=deadline)
+                try:
+                    self._reject_server_request(payload, deadline=deadline)
+                except AcpTimeoutError as exc:
+                    raise AcpTimeoutError(
+                        f"acp_timeout:{safe_method}",
+                        write_started=True,
+                    ) from exc
                 continue
             if kind == "response" and payload.get("id") == req_id:
                 if "error" in payload and payload["error"] is not None:
@@ -655,7 +703,12 @@ def recover_stale_in_flight(
     phase = inf.get("phase")
     cid = str(inf.get("cid") or "")
     app_dir = str(inf.get("appDir") or "")
-    baseline_idx = inf.get("baselineLastStepIndex", -1)
+    raw_base_idx = inf.get("baselineLastStepIndex")
+    baseline_idx = (
+        raw_base_idx
+        if isinstance(raw_base_idx, int) and not isinstance(raw_base_idx, bool) and raw_base_idx >= 0
+        else 0
+    )
     key = state_mod.make_compacted_key(app_dir, cid)
     acp_health = state["channelHealth"]["acp"]
     logger = agc_log.get_logger("compact.channels", environ)
@@ -779,18 +832,42 @@ def resolve_channel_eligibility(
     if not _validate_expected_delta_types_field(entry.get("expectedDeltaTypes")):
         return "pending_manual", "invalid_expected_delta_types", None
 
-    if "baselineStepIndex" in entry and entry["baselineStepIndex"] is not None:
-        base_step = entry["baselineStepIndex"]
-        if not isinstance(base_step, int) or isinstance(base_step, bool) or base_step < 0:
-            return "pending_manual", "invalid_baseline_step_index", None
+    # Strict F6 binding validation: all M1 verification continuity fields are mandatory;
+    # legacy records missing any of these fields downgrade to pending_manual.
+    entry_store_root = entry.get("storeRoot")
+    expected_store_root = winpath.normalize(ntpath.join(agc_env.gemini_dir(environ), app_dir))
+    if (
+        not isinstance(entry_store_root, str)
+        or not entry_store_root.strip()
+        or not winpath.is_same_path(entry_store_root, expected_store_root)
+    ):
+        return "pending_manual", "store_root_mismatch", None
 
-    if "storeRoot" in entry and entry["storeRoot"] is not None:
-        entry_store_root = entry["storeRoot"]
-        expected_store_root = ntpath.join(agc_env.gemini_dir(environ), app_dir)
-        if not isinstance(entry_store_root, str) or not entry_store_root.strip():
-            return "pending_manual", "store_root_mismatch", None
-        if not winpath.is_same_path(entry_store_root, expected_store_root):
-            return "pending_manual", "store_root_mismatch", None
+    base_step = entry.get("baselineStepIndex")
+    if not isinstance(base_step, int) or isinstance(base_step, bool) or base_step < 0:
+        return "pending_manual", "invalid_baseline_step_index", None
+
+    base_size = entry.get("baselineFileSize")
+    if not isinstance(base_size, int) or isinstance(base_size, bool) or base_size <= 0:
+        return "pending_manual", "invalid_baseline_file_size", None
+
+    base_sha = entry.get("baselinePrefixSha256")
+    if not store.is_valid_sha256_hex(base_sha):
+        return "pending_manual", "invalid_baseline_prefix_sha256", None
+
+    verified_step = entry.get("verifiedStepIndex")
+    if (
+        not isinstance(verified_step, int)
+        or isinstance(verified_step, bool)
+        or verified_step <= base_step
+    ):
+        return "pending_manual", "invalid_verified_step_index", None
+
+    if entry.get("verification") != "baseline_delta_verified":
+        return "pending_manual", "invalid_verification_mode", None
+
+    if entry.get("baselineConsumed") is not True:
+        return "pending_manual", "baseline_not_consumed", None
 
     expected_agy_ver = entry.get("agyVersion")
     if not isinstance(expected_agy_ver, str) or not expected_agy_ver.strip():
@@ -832,18 +909,40 @@ def _check_record_dedup_or_cooldown(
     now: float,
     cooldown_sec: float,
 ) -> tuple[bool, str]:
-    if not isinstance(rec, dict):
+    if rec is None:
         return False, ""
+    if not isinstance(rec, dict):
+        return True, "state_corrupt"
 
     status = rec.get("status")
-    rec_step = rec.get("lastStepIndex")
-    completed_steps = rec.get("completedSteps")
+    if not isinstance(status, str) or status not in state_mod.VALID_COMPACTED_STATUSES:
+        return True, "state_corrupt"
 
     if status == "unresolved":
         return True, "unresolved_blocked"
 
+    rec_step = rec.get("lastStepIndex")
+    if "lastStepIndex" in rec:
+        if not isinstance(rec_step, int) or isinstance(rec_step, bool) or rec_step < 0:
+            return True, "state_corrupt"
+
+    max_completed = rec.get("maxCompletedStepIndex")
+    if "maxCompletedStepIndex" in rec:
+        if not isinstance(max_completed, int) or isinstance(max_completed, bool) or max_completed < 0:
+            return True, "state_corrupt"
+        if last_step_index <= max_completed:
+            return True, "resolved_step_dedup" if status == "resolved" else "already_compacted"
+
+    completed_steps = rec.get("completedSteps")
+    if "completedSteps" in rec:
+        if not isinstance(completed_steps, list):
+            return True, "state_corrupt"
+        for item in completed_steps:
+            if not isinstance(item, int) or isinstance(item, bool) or item < 0:
+                return True, "state_corrupt"
+
     if status in ("ok", "resolved"):
-        if rec_step == last_step_index:
+        if isinstance(rec_step, int) and not isinstance(rec_step, bool) and last_step_index <= rec_step:
             return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
         if isinstance(completed_steps, list) and last_step_index in completed_steps:
             return True, "already_compacted" if status == "ok" else "resolved_step_dedup"
@@ -853,8 +952,10 @@ def _check_record_dedup_or_cooldown(
     if status in ("pending_manual", "skip_cwd"):
         return False, ""
 
-    attempted = rec.get("attemptedAt")
-    if isinstance(attempted, (int, float)) and not isinstance(attempted, bool):
+    if "attemptedAt" in rec and rec["attemptedAt"] is not None:
+        attempted = rec["attemptedAt"]
+        if not isinstance(attempted, (int, float)) or isinstance(attempted, bool) or not math.isfinite(attempted):
+            return True, "state_corrupt"
         if (now - float(attempted)) < cooldown_sec:
             return True, "cooldown"
     return False, ""
@@ -1046,7 +1147,7 @@ def execute_compaction_transaction(
     if not agy_bin:
         return TransactionResult(status="unavailable", reason="agy_bin_missing")
 
-    # Capture or verify baseline prefix SHA-256 before starting ACP
+    # Capture or verify baseline prefix SHA-256 and file stability before starting ACP
     cur_prefix_sha = store.compute_file_prefix_sha256(transcript_path, max(0, int(baseline_file_size)))
     if cur_prefix_sha is None:
         return TransactionResult(status="skipped", reason="baseline_unavailable")
@@ -1056,6 +1157,15 @@ def execute_compaction_transaction(
         resolved_prefix_sha = str(baseline_prefix_sha256).strip().lower()
     else:
         resolved_prefix_sha = cur_prefix_sha
+
+    pre_start_delta = store.read_steps_after(
+        transcript_path,
+        baseline_step_index,
+        baseline_file_size,
+        baseline_prefix_sha256=resolved_prefix_sha,
+    )
+    if not pre_start_delta.ok or pre_start_delta.steps or pre_start_delta.file_size != baseline_file_size:
+        return TransactionResult(status="skipped", reason="baseline_changed")
 
     # Phase 1: Atomically persist inFlight(phase="pre_prompt"); abort if persistence fails
     state["inFlight"] = {
@@ -1157,11 +1267,23 @@ def execute_compaction_transaction(
                 env,
             )
 
-        # Step 4: Send session/prompt "/compact" (anything failing from here is prompt_sent -> unresolved!)
+        # Step 4: Send session/prompt "/compact"
+        # If timeout occurred BEFORE stdin.write began (write_started=False), keep pre_prompt semantics;
+        # once stdin.write has started (or any other ACP error occurs), treat conservatively as unresolved.
         try:
             client.session_prompt_compact(cid, deadline)
         except AcpTimeoutError as exc:
             force_kill = True
+            if not exc.write_started:
+                return _record_pre_prompt_failure(
+                    state,
+                    key,
+                    baseline_step_index,
+                    tokens,
+                    str(exc),
+                    ts,
+                    env,
+                )
             return _record_prompt_sent_failure(
                 state,
                 key,

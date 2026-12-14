@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import ntpath
 import os
 import secrets
@@ -22,6 +23,8 @@ REPLACE_RETRY_DELAY_SEC = 0.2
 _DEDUP_PERSIST_STATUSES = frozenset({"ok", "unresolved", "resolved", "error"})
 _PROTECTED_OVERWRITE_STATUSES = frozenset({"ok", "unresolved", "resolved"})
 _NON_CRITICAL_STATUSES = frozenset({"pending_manual", "skip_cwd"})
+VALID_COMPACTED_STATUSES = _DEDUP_PERSIST_STATUSES | _NON_CRITICAL_STATUSES
+VALID_DEDUP_STATUSES = _DEDUP_PERSIST_STATUSES
 
 
 class StateCorruptError(RuntimeError):
@@ -131,23 +134,151 @@ def atomic_write_json(
         raise
 
 
+def _is_strict_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _validate_record_entry(
+    key: Any,
+    rec: Any,
+    *,
+    table_name: str,
+    valid_statuses: frozenset[str],
+    require_last_step: bool,
+) -> None:
+    if not isinstance(key, str) or not key.strip():
+        raise StateCorruptError(f"state.json '{table_name}' contains invalid key: {key!r}")
+    if not isinstance(rec, dict):
+        raise StateCorruptError(f"state.json '{table_name}[{key}]' must be an object")
+
+    status = rec.get("status")
+    if not isinstance(status, str) or status not in valid_statuses:
+        raise StateCorruptError(f"state.json '{table_name}[{key}].status' is invalid: {status!r}")
+
+    if "lastStepIndex" in rec:
+        if not _is_strict_nonneg_int(rec["lastStepIndex"]):
+            raise StateCorruptError(
+                f"state.json '{table_name}[{key}].lastStepIndex' must be a non-negative int"
+            )
+    elif require_last_step:
+        raise StateCorruptError(f"state.json '{table_name}[{key}]' missing required 'lastStepIndex'")
+
+    if "maxCompletedStepIndex" in rec:
+        if not _is_strict_nonneg_int(rec["maxCompletedStepIndex"]):
+            raise StateCorruptError(
+                f"state.json '{table_name}[{key}].maxCompletedStepIndex' must be a non-negative int"
+            )
+
+    if "completedSteps" in rec:
+        steps = rec["completedSteps"]
+        if not isinstance(steps, list):
+            raise StateCorruptError(f"state.json '{table_name}[{key}].completedSteps' must be a list")
+        for item in steps:
+            if not _is_strict_nonneg_int(item):
+                raise StateCorruptError(
+                    f"state.json '{table_name}[{key}].completedSteps' contains non-int step: {item!r}"
+                )
+
+    for ts_field in ("attemptedAt", "finishedAt", "resolvedAt"):
+        if ts_field in rec and rec[ts_field] is not None:
+            if not _is_finite_number(rec[ts_field]):
+                raise StateCorruptError(
+                    f"state.json '{table_name}[{key}].{ts_field}' must be a finite number or null"
+                )
+
+    if "tokensBefore" in rec and rec["tokensBefore"] is not None:
+        if not _is_strict_nonneg_int(rec["tokensBefore"]):
+            raise StateCorruptError(
+                f"state.json '{table_name}[{key}].tokensBefore' must be a non-negative int"
+            )
+
+    if "channel" in rec and rec["channel"] is not None and not isinstance(rec["channel"], str):
+        raise StateCorruptError(f"state.json '{table_name}[{key}].channel' must be a string")
+
+    if "detail" in rec and rec["detail"] is not None and not isinstance(rec["detail"], str):
+        raise StateCorruptError(f"state.json '{table_name}[{key}].detail' must be a string")
+
+    if table_name == "dedup" and status in ("ok", "resolved"):
+        has_step_marker = (
+            "lastStepIndex" in rec
+            or "maxCompletedStepIndex" in rec
+            or bool(rec.get("completedSteps"))
+        )
+        if not has_step_marker:
+            raise StateCorruptError(
+                f"state.json 'dedup[{key}]' with status={status!r} missing step history"
+            )
+
+
+def _validate_in_flight(in_flight: Any) -> None:
+    if in_flight is None:
+        return
+    if not isinstance(in_flight, dict):
+        raise StateCorruptError("state.json 'inFlight' must be null or an object")
+    cid = in_flight.get("cid")
+    if not isinstance(cid, str) or not cid.strip():
+        raise StateCorruptError("state.json 'inFlight.cid' must be a non-empty string")
+    app_dir = in_flight.get("appDir")
+    if app_dir is not None and not isinstance(app_dir, str):
+        raise StateCorruptError("state.json 'inFlight.appDir' must be a string")
+    phase = in_flight.get("phase")
+    if not isinstance(phase, str) or not phase.strip():
+        raise StateCorruptError("state.json 'inFlight.phase' must be a non-empty string")
+    if "baselineLastStepIndex" in in_flight and not _is_strict_nonneg_int(
+        in_flight["baselineLastStepIndex"]
+    ):
+        raise StateCorruptError("state.json 'inFlight.baselineLastStepIndex' must be a non-negative int")
+    if "baselineFileSize" in in_flight and not _is_strict_nonneg_int(in_flight["baselineFileSize"]):
+        raise StateCorruptError("state.json 'inFlight.baselineFileSize' must be a non-negative int")
+    if "tokensBefore" in in_flight and in_flight["tokensBefore"] is not None:
+        if not _is_strict_nonneg_int(in_flight["tokensBefore"]):
+            raise StateCorruptError("state.json 'inFlight.tokensBefore' must be a non-negative int")
+    if "startedAt" in in_flight and in_flight["startedAt"] is not None:
+        if not _is_finite_number(in_flight["startedAt"]):
+            raise StateCorruptError("state.json 'inFlight.startedAt' must be a finite number")
+
+
 def _validate_state_schema(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise StateCorruptError("state.json top-level value must be a JSON object")
-    if data.get("version") != STATE_VERSION:
-        raise StateCorruptError(f"Unsupported state.json version: {data.get('version')!r}")
+    ver = data.get("version")
+    if not isinstance(ver, int) or isinstance(ver, bool) or ver != STATE_VERSION:
+        raise StateCorruptError(f"Unsupported state.json version: {ver!r}")
     compacted = data.get("compacted")
     if not isinstance(compacted, dict):
         raise StateCorruptError("state.json 'compacted' must be an object")
-    in_flight = data.get("inFlight")
-    if in_flight is not None and not isinstance(in_flight, dict):
-        raise StateCorruptError("state.json 'inFlight' must be null or an object")
 
-    dedup = data.get("dedup")
-    if dedup is None:
+    _validate_in_flight(data.get("inFlight"))
+
+    if "dedup" not in data:
         data["dedup"] = {}
-    elif not isinstance(dedup, dict):
-        raise StateCorruptError("state.json 'dedup' must be an object")
+        dedup = data["dedup"]
+    else:
+        dedup = data.get("dedup")
+        if not isinstance(dedup, dict):
+            raise StateCorruptError("state.json 'dedup' must be an object")
+
+    for k, rec in compacted.items():
+        _validate_record_entry(
+            k,
+            rec,
+            table_name="compacted",
+            valid_statuses=VALID_COMPACTED_STATUSES,
+            require_last_step=True,
+        )
+
+    for k, rec in dedup.items():
+        _validate_record_entry(
+            k,
+            rec,
+            table_name="dedup",
+            valid_statuses=VALID_DEDUP_STATUSES,
+            require_last_step=False,
+        )
 
     # Strict channelHealth validation: missing, non-dict, empty, or missing acp/disabled
     # MUST be treated as state corruption (never auto-populated as disabled=False!).
@@ -178,13 +309,13 @@ def _validate_state_schema(data: Any) -> dict[str, Any]:
 
 
 def _extract_valid_step(val: Any) -> int | None:
-    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+    if _is_strict_nonneg_int(val):
         return val
     return None
 
 
 def _extract_valid_ts(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if _is_finite_number(val):
         return float(val)
     return None
 
@@ -197,7 +328,7 @@ def update_dedup_entry(
     last_step_index: int | None,
     attempted_at: float | None,
 ) -> None:
-    """Persist dedup and cooldown metadata independently of compacted pruning."""
+    """Persist dedup high-water mark and cooldown metadata independently of compacted pruning."""
     if status not in _DEDUP_PERSIST_STATUSES:
         return
     dedup = state.get("dedup")
@@ -216,12 +347,20 @@ def update_dedup_entry(
             if sv is not None and sv not in completed_steps:
                 completed_steps.append(sv)
 
+    prev_status = entry.get("status")
+    max_completed = _extract_valid_step(entry.get("maxCompletedStepIndex"))
+    for sv in completed_steps:
+        max_completed = sv if max_completed is None else max(max_completed, sv)
+    prev_step = _extract_valid_step(entry.get("lastStepIndex"))
+    if prev_status in ("ok", "resolved") and prev_step is not None:
+        max_completed = prev_step if max_completed is None else max(max_completed, prev_step)
+
     step_val = _extract_valid_step(last_step_index)
     ts_val = _extract_valid_ts(attempted_at)
     prev_ts = _extract_valid_ts(entry.get("attemptedAt"))
-    prev_status = entry.get("status")
 
     if status in ("ok", "resolved") and step_val is not None:
+        max_completed = step_val if max_completed is None else max(max_completed, step_val)
         if step_val not in completed_steps:
             completed_steps.append(step_val)
             if len(completed_steps) > MAX_DEDUP_STEP_HISTORY:
@@ -242,6 +381,9 @@ def update_dedup_entry(
     if step_val is not None:
         if status in ("ok", "unresolved", "resolved") or entry.get("lastStepIndex") is None:
             entry["lastStepIndex"] = step_val
+
+    if max_completed is not None:
+        entry["maxCompletedStepIndex"] = max_completed
 
     if ts_val is not None:
         if prev_ts is None or ts_val >= prev_ts:

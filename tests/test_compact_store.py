@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 import unittest
+from unittest import mock
 
 from agc.compact import discover, store, uri
 from tests._helpers import IsolatedTestCase
@@ -572,8 +573,9 @@ class TestDiscoverAndStore(IsolatedTestCase):
         self.assertIsNone(discover.read_pe_file_version(os.path.join(self.temp_dir, "nonexistent.exe")))
 
         # Case-insensitive env lookup in get_desktop_ls_version (LocalAppData / PROGRAMFILES / PROGRAMFILES(X86))
+        # strictly binding to resources\bin\language_server.exe (never Antigravity.exe)
         fake_la = os.path.join(self.temp_dir, "ci_la")
-        fake_la_exe = os.path.join(fake_la, "Programs", "Antigravity", "Antigravity.exe")
+        fake_la_exe = os.path.join(fake_la, "Programs", "Antigravity", "resources", "bin", "language_server.exe")
         os.makedirs(os.path.dirname(fake_la_exe), exist_ok=True)
         shutil.copy2(sys.executable, fake_la_exe)
         self.assertEqual(
@@ -582,7 +584,7 @@ class TestDiscoverAndStore(IsolatedTestCase):
         )
 
         fake_pf = os.path.join(self.temp_dir, "ci_pf")
-        fake_pf_exe = os.path.join(fake_pf, "Antigravity", "Antigravity.exe")
+        fake_pf_exe = os.path.join(fake_pf, "Antigravity", "resources", "bin", "language_server.exe")
         os.makedirs(os.path.dirname(fake_pf_exe), exist_ok=True)
         shutil.copy2(sys.executable, fake_pf_exe)
         self.assertEqual(
@@ -593,7 +595,7 @@ class TestDiscoverAndStore(IsolatedTestCase):
         )
 
         fake_pf86 = os.path.join(self.temp_dir, "ci_pf86")
-        fake_pf86_exe = os.path.join(fake_pf86, "Antigravity", "Antigravity.exe")
+        fake_pf86_exe = os.path.join(fake_pf86, "Antigravity", "resources", "bin", "language_server.exe")
         os.makedirs(os.path.dirname(fake_pf86_exe), exist_ok=True)
         shutil.copy2(sys.executable, fake_pf86_exe)
         self.assertEqual(
@@ -606,6 +608,90 @@ class TestDiscoverAndStore(IsolatedTestCase):
             ),
             py_ver,
         )
+
+    def test_desktop_ls_version_ignores_antigravity_shell_on_ls_upgrade_or_missing(self) -> None:
+        app_root = os.path.join(self.localappdata, "Programs", "Antigravity")
+        bin_dir = os.path.join(app_root, "resources", "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        app_exe = os.path.join(app_root, "Antigravity.exe")
+        ls_exe = os.path.join(bin_dir, "language_server.exe")
+        with open(app_exe, "wb") as f:
+            f.write(b"MZ_SHELL")
+        with open(ls_exe, "wb") as f:
+            f.write(b"MZ_LS")
+
+        ls_state: dict[str, str | None] = {"ver": "1.0.0.0"}
+        queried: list[str] = []
+
+        def fake_pe_ver(exe_path: str) -> str | None:
+            queried.append(os.path.basename(exe_path).lower())
+            if not os.path.isfile(exe_path):
+                return None
+            base = os.path.basename(exe_path).lower()
+            if base == "antigravity.exe":
+                return "1.0.0.0"
+            if base == "language_server.exe":
+                return ls_state["ver"]
+            return None
+
+        env_isolated = self.make_env(AGC_LS_VERSION=None)
+        with mock.patch.object(discover, "read_pe_file_version", side_effect=fake_pe_ver):
+            self.assertEqual(discover.get_desktop_ls_version(env_isolated), "1.0.0.0")
+
+            # Upgrade language_server.exe to 2.0.0.0 while Antigravity.exe remains 1.0.0.0
+            ls_state["ver"] = "2.0.0.0"
+            self.assertEqual(discover.get_desktop_ls_version(env_isolated), "2.0.0.0")
+
+            # Missing language_server.exe while Antigravity.exe remains 1.0.0.0 -> None (never Antigravity.exe)
+            os.unlink(ls_exe)
+            self.assertIsNone(discover.get_desktop_ls_version(env_isolated))
+
+            # Unreadable language_server.exe version while Antigravity.exe remains 1.0.0.0 -> None
+            with open(ls_exe, "wb") as f:
+                f.write(b"MZ_BAD_LS")
+            ls_state["ver"] = None
+            self.assertIsNone(discover.get_desktop_ls_version(env_isolated))
+
+        self.assertNotIn("antigravity.exe", queried)
+
+    def test_strict_delta_rejects_out_of_order_and_duplicate_step_index(self) -> None:
+        for label, delta_steps in (
+            (
+                "ooo_5_4",
+                [
+                    {"step_index": 5, "type": "USER_INPUT", "content": "/compact"},
+                    {"step_index": 4, "type": "CHECKPOINT", "status": "DONE"},
+                ],
+            ),
+            (
+                "dup_2_2",
+                [
+                    {"step_index": 2, "type": "USER_INPUT", "content": "/compact"},
+                    {"step_index": 2, "type": "CHECKPOINT", "status": "DONE"},
+                ],
+            ),
+        ):
+            tx = os.path.join(self.temp_dir, f"strict_{label}.jsonl")
+            _write_jsonl(
+                tx,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "start"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE"},
+                ],
+            )
+            snap = store.read_transcript_baseline_snapshot(tx)
+            self.assertIsNotNone(snap)
+            with open(tx, "ab") as f:
+                for st in delta_steps:
+                    f.write((json.dumps(st) + "\n").encode("utf-8"))
+            res = store.read_steps_after(
+                tx,
+                snap.last_step_index,
+                snap.file_size,
+                baseline_prefix_sha256=snap.prefix_sha256,
+            )
+            self.assertFalse(res.ok, f"{label}: expected rejection, got {res!r}")
+            self.assertEqual(res.reason, "non_monotonic_delta_step")
 
 
 if __name__ == "__main__":

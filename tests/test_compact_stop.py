@@ -99,6 +99,16 @@ class TestCompactStopAndSpawn(IsolatedTestCase):
         self.assertEqual(job_data["appDir"], "antigravity-cli")
         self.assertEqual(job_data["lastStepIndex"], 1)
         self.assertEqual(job_data["tokens"], 450000)
+        self.assertTrue(store.is_valid_sha256_hex(job_data.get("prefixSha256")))
+
+        # Cross-conversation transcriptPath (conversationId mismatch) must be rejected by Stop hook
+        with mock.patch("agc.compact.spawn.spawn_worker") as mock_spawn_mismatch:
+            out_mis = stop_hook.main(
+                json.dumps(self._base_payload(conversationId="cid-different-session")),
+                env,
+            )
+            self.assertEqual(out_mis, "{}")
+            mock_spawn_mismatch.assert_not_called()
 
     def test_spawn_creationflags_primary_breakaway_fallback_and_no_pythonw(self) -> None:
         fake_job = os.path.join(self.state_dir, "jobs", "job.json")

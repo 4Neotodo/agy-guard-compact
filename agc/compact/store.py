@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -14,7 +15,10 @@ import re
 import sqlite3
 from typing import Any
 
+from agc.common import env as agc_env
 from agc.common import log as agc_log
+from agc.common import winpath
+from agc.compact import discover
 from agc.compact.discover import StoreInfo
 
 IDLE_STATUS = "CASCADE_RUN_STATUS_IDLE"
@@ -534,14 +538,154 @@ def compute_file_prefix_sha256(transcript_path: str, byte_offset: int) -> str | 
         return None
 
 
+def is_valid_sha256_hex(val: Any) -> bool:
+    """Return True iff val is a strict 64-character hexadecimal SHA-256 digest."""
+    if not isinstance(val, str) or len(val) != 64:
+        return False
+    return all(c in "0123456789abcdefABCDEF" for c in val)
+
+
+def is_valid_conversation_id(cid: Any) -> bool:
+    """Return True iff cid is a safe non-empty single path segment identifier."""
+    if not isinstance(cid, str):
+        return False
+    s = cid.strip()
+    if not s or s != cid:
+        return False
+    if any(ch in s for ch in ("/", "\\", ":", "\x00")) or s in (".", "..") or ".." in s:
+        return False
+    return True
+
+
+def validate_stop_job_snapshot(
+    job: Any,
+    *,
+    environ: dict[str, str] | None,
+    now: float,
+    job_ttl_sec: float,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Strictly validate Stop job fields, canonical store/transcript binding, finite stopTs, and TTL."""
+    if not isinstance(job, dict):
+        return False, "job_not_dict", {}
+
+    cid_raw = job.get("cid")
+    store_root_raw = job.get("storeRoot")
+    app_dir_raw = job.get("appDir")
+    tx_raw = job.get("transcriptPath")
+    step_idx = job.get("lastStepIndex")
+    file_size = job.get("fileSize")
+    stop_ts = job.get("stopTs")
+    prefix_raw = job.get("prefixSha256")
+    tokens_raw = job.get("tokens", 0)
+
+    if not is_valid_conversation_id(cid_raw):
+        return False, "invalid_cid", {}
+    cid = cid_raw
+
+    if not isinstance(app_dir_raw, str) or app_dir_raw.strip() != app_dir_raw or app_dir_raw not in discover.STANDARD_APP_DIRS:
+        return False, "invalid_app_dir", {}
+    app_dir = app_dir_raw
+
+    if not isinstance(store_root_raw, str) or not store_root_raw.strip():
+        return False, "missing_store_root", {}
+    if not isinstance(tx_raw, str) or not tx_raw.strip():
+        return False, "missing_transcript_path", {}
+
+    gdir = winpath.normalize(agc_env.gemini_dir(environ))
+    expected_store_root = winpath.normalize(ntpath.join(gdir, app_dir))
+    if not winpath.is_same_path(store_root_raw.strip(), expected_store_root):
+        return False, "store_root_mismatch", {}
+
+    expected_tx_path = winpath.normalize(transcript_path_for(expected_store_root, cid))
+    if not winpath.is_same_path(tx_raw.strip(), expected_tx_path):
+        return False, "transcript_path_mismatch", {}
+
+    c_root, c_app, c_ch = discover.classify_transcript_store(expected_tx_path, environ)
+    if c_ch != "acp" or c_app != app_dir or not c_root or not winpath.is_same_path(c_root, expected_store_root):
+        return False, "store_classification_mismatch", {}
+
+    if not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx < 0:
+        return False, "invalid_last_step_index", {}
+    if not isinstance(file_size, int) or isinstance(file_size, bool) or file_size <= 0:
+        return False, "invalid_file_size", {}
+    if not is_valid_sha256_hex(prefix_raw):
+        return False, "invalid_prefix_sha256", {}
+    if not isinstance(tokens_raw, int) or isinstance(tokens_raw, bool) or tokens_raw < 0:
+        return False, "invalid_tokens", {}
+
+    if not isinstance(stop_ts, (int, float)) or isinstance(stop_ts, bool):
+        return False, "invalid_stop_ts", {}
+    stop_ts_f = float(stop_ts)
+    if not math.isfinite(stop_ts_f) or stop_ts_f <= 0.0:
+        return False, "invalid_stop_ts", {}
+    if not isinstance(now, (int, float)) or isinstance(now, bool) or not math.isfinite(float(now)):
+        return False, "invalid_now", {}
+    now_f = float(now)
+    if stop_ts_f > now_f:
+        return False, "future_stop_ts", {}
+
+    age = now_f - stop_ts_f
+    if not math.isfinite(job_ttl_sec) or job_ttl_sec <= 0.0 or age > job_ttl_sec:
+        return False, "job_ttl_expired", {}
+
+    return (
+        True,
+        "ok",
+        {
+            "cid": cid,
+            "store_root": expected_store_root,
+            "app_dir": app_dir,
+            "transcript_path": expected_tx_path,
+            "last_step_index": step_idx,
+            "file_size": file_size,
+            "stop_ts": stop_ts_f,
+            "prefix_sha256": prefix_raw.lower(),
+            "tokens": tokens_raw,
+        },
+    )
+
+
+def verify_job_matches_transcript(
+    transcript_path: str,
+    *,
+    last_step_index: int,
+    file_size: int,
+    prefix_sha256: str,
+) -> tuple[bool, str]:
+    """Verify transcript still matches exact Stop job (lastStepIndex, fileSize, prefixSha256) with no continuation."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return False, "transcript_missing"
+    base = read_transcript_baseline(transcript_path)
+    if base is None:
+        return False, "baseline_unreadable"
+    actual_step, actual_size = base
+    if actual_size != file_size:
+        return False, "file_size_mismatch"
+    if actual_step != last_step_index:
+        return False, "last_step_index_mismatch"
+    actual_sha = compute_file_prefix_sha256(transcript_path, file_size)
+    if not actual_sha or actual_sha != prefix_sha256.lower():
+        return False, "prefix_sha256_mismatch"
+    delta = read_steps_after(
+        transcript_path,
+        last_step_index,
+        file_size,
+        baseline_prefix_sha256=prefix_sha256.lower(),
+    )
+    if not delta.ok or delta.steps or delta.file_size != file_size:
+        return False, "transcript_changed"
+    return True, "ok"
+
+
 def _parse_strict_delta_lines(
     raw_lines: list[bytes],
     *,
     baseline_step_index: int,
     file_size: int,
 ) -> DeltaReadResult:
-    """Strictly parse every post-baseline JSONL line; never skip corrupt or unindexed lines."""
+    """Strictly parse every post-baseline JSONL line; enforce strictly increasing step_index."""
     delta: list[dict[str, Any]] = []
+    prev_step_idx = baseline_step_index
     total = len(raw_lines)
     for idx_line, raw_line in enumerate(raw_lines):
         if not raw_line.strip():
@@ -589,13 +733,14 @@ def _parse_strict_delta_lines(
                 file_size=file_size,
                 partial=False,
             )
-        if step_idx <= baseline_step_index:
+        if step_idx <= prev_step_idx:
             return DeltaReadResult(
                 ok=False,
                 reason="non_monotonic_delta_step",
                 file_size=file_size,
                 partial=False,
             )
+        prev_step_idx = step_idx
         delta.append(obj)
 
     return DeltaReadResult(ok=True, reason="ok", steps=delta, file_size=file_size)
@@ -733,13 +878,21 @@ def read_steps_after(
         try:
             obj = json.loads(raw_line.rstrip(b"\r\n").decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
+            if first_post_baseline_pos >= 0:
+                break
             continue
         if not isinstance(obj, dict):
+            if first_post_baseline_pos >= 0:
+                break
             continue
         idx = _valid_step_index(obj)
         if idx is None:
+            if first_post_baseline_pos >= 0:
+                break
             continue
         if idx <= baseline_step_index:
+            if first_post_baseline_pos >= 0:
+                break
             last_baseline_line_pos = i
         elif first_post_baseline_pos < 0:
             first_post_baseline_pos = i

@@ -194,6 +194,40 @@ class TestGuardVcsSql(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
 
+    def test_r2_return_bg_ampersand_signed_start_process_and_sql_string_masking(self) -> None:
+        self._assert_hit("return git reset --hard", "force_ask", "A-GITD")
+        self._assert_hit("git status & git reset --hard", "force_ask", "A-GITD")
+        self._assert_hit(
+            "Start-Process git -ArgumentList 'push --force','origin','topic'",
+            "force_ask",
+            "A-PUSHF",
+        )
+        self._assert_hit('git push "--signed" "--force" origin topic', "force_ask", "A-PUSHF")
+        self._assert_hit("git push --signed --force origin topic", "force_ask", "A-PUSHF")
+        self._assert_hit("git push --signed=if-asked --force origin topic", "force_ask", "A-PUSHF")
+        self._assert_hit('psql -c "DROP TABLE users"', "force_ask", "A-SQL")
+        self._assert_hit('psql -c "SELECT 1; DROP TABLE users"', "force_ask", "A-SQL")
+        self._assert_hit("echo 'DROP TABLE users' | psql -d app", "force_ask", "A-SQL")
+        self._assert_hit('psql -c "SELECT \'unclosed; DROP TABLE users"', "force_ask", "A-SQL")
+        self._assert_hit(r'''mysql -e "SELECT 'a\''; DROP TABLE users -- '"''', "force_ask", "A-SQL")
+        self._assert_hit(
+            r'''mysql -e "SELECT 'a\''; DROP TABLE users; SELECT 'b'"''', "force_ask", "A-SQL"
+        )
+        self._assert_hit(
+            r'''mysql -e "SELECT 'a\\'; DROP TABLE users; SELECT 'b'"''', "force_ask", "A-SQL"
+        )
+        self._assert_hit(r'''psql -c "SELECT E'a\''; DROP TABLE users -- '"''', "force_ask", "A-SQL")
+
+        for safe_cmd in (
+            'psql -c "SELECT \'DROP TABLE users\'"',
+            'psql -c "SELECT \'it\'\'s not DROP TABLE users\'"',
+            'mysql -e "SELECT \'DROP TABLE users\'"',
+            'sqlite3 db.sqlite "SELECT \'DROP TABLE users\'"',
+            'echo "SELECT \'DROP TABLE users\'" | psql -d app',
+            'git commit -m "fix \u2013 formatting"',
+        ):
+            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

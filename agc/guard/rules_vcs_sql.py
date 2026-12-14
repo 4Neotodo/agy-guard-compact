@@ -46,7 +46,6 @@ _GIT_PUSH_VAL_FLAGS = frozenset(
         "--repo",
         "--receive-pack",
         "--exec",
-        "--signed",
     }
 )
 _PROTECTED_REFS = frozenset({"main", "master", "refs/heads/main", "refs/heads/master"})
@@ -332,33 +331,27 @@ def _eval_git(args: list[lexer.Token]) -> tuple[str, str, str] | None:
     return None
 
 
-def _strip_sql_comments(sql: str) -> str:
-    """Strip SQL /*...*/ (including nested) and -- ... comments outside SQL string literals.
+def sanitize_sql_for_match(sql: str) -> str:
+    """Strip SQL /*...*/ (nested) and -- ... comments and mask single-quoted SQL literals.
 
-    Replaces stripped comments with a single space so adjacent keywords remain token-separated.
-    Unwraps MySQL executable conditional comments (/*!...*/).
+    Replaces stripped comments with a space so adjacent keywords stay separated, unwraps MySQL
+    executable conditional comments (/*!...*/), and masks balanced '...' string literals
+    (handling '' escapes) to '' so keywords inside string data do not false-positive.
+    If backslash-escaped quotes (\\') appear anywhere in the SQL text, single-quote masking is
+    disabled (fail-safe) so MySQL / PostgreSQL E'...' backslash escapes cannot desync quote parity.
+    Unclosed single quotes are also left unmasked (fail-safe).
     """
-    if "/*" not in sql and "--" not in sql:
+    if "/*" not in sql and "--" not in sql and "'" not in sql:
         return sql
+    mask_sq = "\\'" not in sql
     out: list[str] = []
     n = len(sql)
     i = 0
-    in_sq = False
     in_dq = False
     mysql_exec_depth = 0
 
     while i < n:
         ch = sql[i]
-        if in_sq:
-            out.append(ch)
-            if ch == "'":
-                if i + 1 < n and sql[i + 1] == "'":
-                    out.append("'")
-                    i += 2
-                    continue
-                in_sq = False
-            i += 1
-            continue
         if in_dq:
             out.append(ch)
             if ch == '"':
@@ -370,11 +363,26 @@ def _strip_sql_comments(sql: str) -> str:
             i += 1
             continue
 
-        if ch == "'":
-            in_sq = True
-            out.append(ch)
-            i += 1
+        if ch == "'" and mask_sq:
+            j = i + 1
+            closed = False
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if closed:
+                out.append("''")
+                i = j
+            else:
+                out.append(ch)
+                i += 1
             continue
+
         if ch == '"':
             in_dq = True
             out.append(ch)
@@ -425,10 +433,31 @@ def _strip_sql_comments(sql: str) -> str:
     return "".join(out)
 
 
+def _strip_sql_comments(sql: str) -> str:
+    return sanitize_sql_for_match(sql)
+
+
 def _has_dangerous_sql(text: str) -> bool:
     if not text:
         return False
-    return bool(_DANGEROUS_SQL_RE.search(_strip_sql_comments(text)))
+    return bool(_DANGEROUS_SQL_RE.search(sanitize_sql_for_match(text)))
+
+
+def _extract_piped_sql_payload(prev_raw: str, shell: str) -> str:
+    """Extract emitted SQL text from an upstream echo/write-output/printf command when piped."""
+    if not prev_raw:
+        return ""
+    if shell == "cmd":
+        toks, _ = lexer.tokenize_cmd(prev_raw)
+    elif shell == "posix":
+        toks, _ = lexer.tokenize_posix(prev_raw)
+    else:
+        toks, _ = lexer.tokenize_ps(prev_raw)
+    if toks:
+        cname = lexer.normalize_cmd_name(toks[0].value)
+        if cname in ("echo", "write-output", "write-host", "printf") and len(toks) >= 2:
+            return " ".join(t.value for t in toks[1:])
+    return prev_raw
 
 
 def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
@@ -461,8 +490,10 @@ def _eval_sql(seg: lexer.CommandSegment) -> tuple[str, str, str] | None:
             return _HIT_SQL
 
     # Also check piped stdin if previous segment emits SQL text directly into the DB CLI
-    if seg.has_pipe_in and seg.prev_raw and _has_dangerous_sql(seg.prev_raw):
-        return _HIT_SQL
+    if seg.has_pipe_in and seg.prev_raw:
+        piped_sql = _extract_piped_sql_payload(seg.prev_raw, seg.shell)
+        if _has_dangerous_sql(piped_sql):
+            return _HIT_SQL
     return None
 
 

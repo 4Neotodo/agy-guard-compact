@@ -539,6 +539,77 @@ class TestGuardExtract(IsolatedTestCase):
         self.assertEqual(res_masked_deny["decision"], "deny")
         self.assertIn("D-SECRET", res_masked_deny["reason"])
 
+        # F4: whitespace-padded CLI subcommand alias & 64-command / depth-4 limits
+        res_ws_alias = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {"CommandLine": 'node mcp-server.mjs --cli " check " "gc .env"'},
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_ws_alias)
+        self.assertEqual(res_ws_alias["decision"], "deny")
+        self.assertIn("D-SECRET", res_ws_alias["reason"])
+
+        batch_64 = json.dumps({"commands": ["git status"] * 64}, separators=(",", ":"))
+        res_64 = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {"CommandLine": f"node mcp-server.mjs --cli check --json '{batch_64}'"},
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNone(res_64)
+
+        batch_65 = json.dumps({"commands": ["git status"] * 65}, separators=(",", ":"))
+        res_65 = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {"CommandLine": f"node mcp-server.mjs --cli check --json '{batch_65}'"},
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_65)
+        self.assertEqual(res_65["decision"], "force_ask")
+        self.assertIn("A-UNCHK", res_65["reason"])
+
+        batch_65_deny = json.dumps(
+            {"commands": ["gc .env"] + ["git status"] * 64}, separators=(",", ":")
+        )
+        res_65_deny = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": f"node mcp-server.mjs --cli check --json '{batch_65_deny}'"
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_65_deny)
+        self.assertEqual(res_65_deny["decision"], "deny")
+        self.assertIn("D-SECRET", res_65_deny["reason"])
+
+        deep_cli: object = {"commands": ["git status"]}
+        for _ in range(5):
+            deep_cli = json.dumps(deep_cli, separators=(",", ":"))
+        res_deep_cli = self._eval(
+            {
+                "toolName": "run_command",
+                "toolInput": {
+                    "CommandLine": f"node mcp-server.mjs --cli check --json '{deep_cli}'"
+                },
+                "cwd": self.workspace_dir,
+                "workspacePaths": [self.workspace_dir],
+            }
+        )
+        self.assertIsNotNone(res_deep_cli)
+        self.assertEqual(res_deep_cli["decision"], "force_ask")
+        self.assertIn("A-UNCHK", res_deep_cli["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

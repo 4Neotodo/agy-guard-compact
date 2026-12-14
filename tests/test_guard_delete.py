@@ -532,6 +532,106 @@ class TestGuardDelete(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
 
+    def test_f12_drive_type_api_failure_unknown_or_error_zero_io(self) -> None:
+        import ctypes
+        from agc.guard import paths
+
+        orig_get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        orig_lexists = os.path.lexists
+        orig_realpath = os.path.realpath
+        mapped_ws = r"Z:\shared\repo"
+
+        for label, ret_val in (
+            ("drive_unknown_0", 0),
+            ("drive_no_root_1", 1),
+            ("drive_query_oserror", OSError("GetDriveTypeW failed")),
+        ):
+            z_io: list[tuple[str, str]] = []
+
+            def fake_get_drive_type(root_path: str, _ret=ret_val) -> int:
+                if isinstance(root_path, str) and root_path.upper().startswith("Z:"):
+                    if isinstance(_ret, BaseException):
+                        raise _ret
+                    return int(_ret)
+                return orig_get_drive_type(root_path)
+
+            def spy_lexists(p, _io=z_io):
+                sp = os.fspath(p)
+                if isinstance(sp, str) and sp.upper().startswith("Z:"):
+                    _io.append(("lexists", sp))
+                return orig_lexists(p)
+
+            def spy_realpath(p, *args, _io=z_io, **kwargs):
+                sp = os.fspath(p)
+                if isinstance(sp, str) and sp.upper().startswith("Z:"):
+                    _io.append(("realpath", sp))
+                return orig_realpath(p, *args, **kwargs)
+
+            with (
+                mock.patch.object(
+                    ctypes.windll.kernel32, "GetDriveTypeW", side_effect=fake_get_drive_type
+                ),
+                mock.patch("os.path.lexists", side_effect=spy_lexists),
+                mock.patch("os.path.realpath", side_effect=spy_realpath),
+            ):
+                roots = paths.compute_safe_roots([mapped_ws], mapped_ws, self.test_env)
+                self.assertEqual(
+                    [r for r in roots if r.upper().startswith("Z:")],
+                    [],
+                    f"{label}: unconfirmed drive Z: must be excluded from safe_roots",
+                )
+
+                for cmd in (
+                    r"Remove-Item -r -fo Z:\shared\repo\sub",
+                    r"Remove-Item -r -fo .\sub",
+                ):
+                    res = self._run(cmd, event_cwd=mapped_ws, workspace_paths=[mapped_ws])
+                    self.assertIsNotNone(res, f"{label} ({cmd}) must never passthrough")
+                    self.assertTrue(
+                        (res["decision"] == "deny" and "D-OUT cmd#" in res["reason"])
+                        or (res["decision"] == "force_ask" and "A-UNRES cmd#" in res["reason"]),
+                        f"{label} ({cmd}): unexpected {res!r}",
+                    )
+
+                # Direct assess_delete_target defense-in-depth even if Z: root was injected
+                direct = paths.assess_delete_target(
+                    r"Z:\shared\repo\sub",
+                    base_cwd=mapped_ws,
+                    base_unknown=False,
+                    after_cd=False,
+                    safe_roots=[mapped_ws],
+                    environ=self.test_env,
+                )
+                self.assertIn(direct.kind, ("unresolved", "outside"), label)
+                self.assertEqual(z_io, [], f"{label}: expected zero I/O on Z:, got {z_io!r}")
+
+    def test_r2_return_unicode_and_cmd_if_for_delete_rules(self) -> None:
+        outside = os.path.join(self.test_root, "outside_r2")
+        for cmd in (
+            r"return ri -r ..\outside",
+            f"<# pre #> ri -r '{outside}'",
+            f"ri -r -fo \u2018{outside}\u2019",
+            f"ri \u2013Recurse '{outside}'",
+            f"ri \u2014r '{outside}'",
+            f"ri\u00A0-r\u00A0'{outside}'",
+            f'cmd /c "if exist {outside} rd /s /q {outside}"',
+            f'cmd /c "if not exist C:\\Nope (echo ok) else (rd /s /q {outside})"',
+            f'cmd /c "if 1==1(rd /s /q {outside})"',
+            f'cmd /c "for /d %i in ({outside}\\*) do rd /s /q %i"',
+        ):
+            self._assert_hit(self._run(cmd), "deny", "D-OUT", cmd)
+
+        self._assert_hit(
+            self._run('cmd /c "for /f %i in (dirs.txt) do rd /s /q %i"'),
+            "force_ask",
+            "A-UNRES",
+        )
+        for bad_ctrl in ('cmd /c "if %DYNAMIC_COND%"', 'cmd /c "for %BAD%"'):
+            self._assert_hit(self._run(bad_ctrl), "force_ask", "A-UNCHK", bad_ctrl)
+
+        self.assertIsNone(self._run('cmd /c "if exist C:\\Nope echo ok"'))
+        self.assertIsNone(self._run('cmd /c "for %i in (a b) do echo %i"'))
+
 
 if __name__ == "__main__":
     unittest.main()

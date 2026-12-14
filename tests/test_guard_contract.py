@@ -218,11 +218,14 @@ class TestGuardContract(IsolatedTestCase):
             "agc.guard.rules_delete",
             "agc.guard.rules_secret",
             "agc.guard.rules_vcs_sql",
+            "agc.guard.tripwire",
         )
         for mod in git_disallowed:
             self.assertNotIn(mod, loaded_git, f"Unnecessary module imported on git status hot path: {mod}")
             sub_hits = [m for m in loaded_git if m.startswith(mod + ".")]
             self.assertEqual(sub_hits, [], f"Unnecessary submodules imported on git status hot path: {sub_hits}")
+        agc_loaded = sorted(m for m in loaded_git if m == "agc" or m.startswith("agc."))
+        self.assertEqual(agc_loaded, ["agc", "agc.guard", "agc.guard.engine"])
 
         # 2. Full rule-trigger sweep: forbidden heavy modules must NEVER be imported
         probe = "\n".join(
@@ -339,6 +342,146 @@ class TestGuardContract(IsolatedTestCase):
             f"cmd /s /c cold start p95 exceeded CI budget: "
             f"min={c_min:.1f}ms p50={c_p50:.1f}ms p95={c_p95:.1f}ms max={c_max:.1f}ms",
         )
+
+    def test_tripwire_a_trip_fallback_priority_and_zero_false_positives(self) -> None:
+        from agc.guard import engine
+
+        def _eval(cmd: str) -> dict | None:
+            raw = engine.main(
+                json.dumps(
+                    {
+                        "toolName": "run_command",
+                        "toolInput": {"CommandLine": cmd},
+                        "cwd": self.workspace_dir,
+                        "workspacePaths": [self.workspace_dir],
+                    }
+                ),
+                self.test_env,
+            )
+            return json.loads(raw) if raw is not None else None
+
+        # Unknown wrapper triggers force_ask/A-TRIP across all 5 categories + Unicode/comment obfuscation
+        trip_cmds = (
+            "xrun gc .env",
+            "xrun gc \u201c.env\u201d",
+            "xrun gc\u00A0.env",
+            "xrun <# comment #> cat id_rsa",
+            r"xrun ri -r C:\Outside",
+            "xrun ri \u2013Recurse C:\\Outside",
+            r"Remove-Item -Recurse .\dist; xrun ri -r C:\Outside",
+            "xrun git push --force origin feat",
+            "xrun git push origin +HEAD:feat",
+            "xrun git reset --hard",
+            "xrun git clean -xdf",
+            'xrun psql -c "DROP TABLE users"',
+            'xrun mysql -e "TRUNCATE TABLE logs"',
+        )
+        for cmd in trip_cmds:
+            res = _eval(cmd)
+            self.assertIsNotNone(res, f"Expected A-TRIP for {cmd!r}")
+            self.assertEqual(res["decision"], "force_ask", f"A-TRIP must never deny: {cmd!r} -> {res!r}")
+            self.assertRegex(res["reason"], _REASON_RE)
+            self.assertIn("A-TRIP cmd#1:", res["reason"])
+            self.assertLessEqual(len(res["reason"]), 160)
+
+        # Exact rules always win over A-TRIP
+        for cmd, dec, rid in (
+            ("gc .env", "deny", "D-SECRET"),
+            ("xrun (gc .env)", "deny", "D-SECRET"),
+            (r"xrun (ri -r -fo C:\Outside)", "deny", "D-OUT"),
+            ("foreach ($i in 1) { git reset --hard }", "force_ask", "A-GITD"),
+        ):
+            res = _eval(cmd)
+            self.assertIsNotNone(res, cmd)
+            self.assertEqual(res["decision"], dec, f"{cmd}: {res!r}")
+            self.assertIn(f"{rid} cmd#1:", res["reason"], f"{cmd}: {res!r}")
+
+        # Zero false positives on verified-safe commands & comments
+        for safe_cmd in (
+            "git status",
+            "git log",
+            "git push origin feat",
+            "git push origin -- --force",
+            'git commit -m "fix cat .env and rm -rf handling"',
+            'rg "rm -rf" src\\',
+            "cat .env.example",
+            "gc .env.example",
+            r"Remove-Item -Recurse -Force .\dist\*",
+            r"rm -rf .\dist",
+            r"ri -r -fo .\build",
+            "echo 'text'",
+            """echo '[IO.File]::ReadAllText(".env")'""",
+            "grep -F .env README.md",
+            'psql -c "SELECT 1"',
+            'psql -c "SELECT \'DROP TABLE users\'"',
+            'xrun psql -c "SELECT \'DROP TABLE users\'"',
+            'echo "SELECT 1" | xrun psql',
+            """echo "SELECT 'DROP TABLE users'" | xrun psql""",
+            "xrun # gc .env",
+            r'node mcp-server.mjs --cli check "Remove-Item -Recurse .\dist"',
+            r'node mcp-server.mjs --cli check "if exist .\dist rd /s /q .\dist"',
+        ):
+            self.assertIsNone(_eval(safe_cmd), f"False positive on {safe_cmd!r}")
+
+        # R2-D3: piped SQL into unknown-wrapped SQL client hits A-TRIP
+        for pipe_hit in (
+            'echo "DROP TABLE users" | xrun psql',
+            "echo 'DROP TABLE users' | xrun psql",
+            r'''xrun mysql -e "SELECT 'a\''; DROP TABLE users -- '"''',
+        ):
+            res_p = _eval(pipe_hit)
+            self.assertIsNotNone(res_p, pipe_hit)
+            self.assertEqual(res_p["decision"], "force_ask", f"{pipe_hit}: {res_p!r}")
+            self.assertIn("A-TRIP cmd#1:", res_p["reason"], f"{pipe_hit}: {res_p!r}")
+
+        # R2-D1: agy-fast dual-shell tripwire must NOT suppress PS hits via cmd swallowing ';' or '$('
+        def _eval_mcp(cmd: str) -> dict | None:
+            raw = engine.main(
+                json.dumps(
+                    {
+                        "toolName": "call_mcp_tool",
+                        "toolInput": {
+                            "ServerName": "agy-fast",
+                            "ToolName": "run_checks",
+                            "Arguments": {"commands": [cmd]},
+                        },
+                        "cwd": self.workspace_dir,
+                        "workspacePaths": [self.workspace_dir],
+                    }
+                ),
+                self.test_env,
+            )
+            return json.loads(raw) if raw is not None else None
+
+        for dual_hit in (
+            "echo ok; xrun gc .env",
+            "git status; xrun git reset --hard",
+            r"cat README.md; xrun rm -rf C:\Outside",
+            "echo $(xrun gc .env)",
+            "echo (xrun gc .env)",
+            "echo 'a & xrun gc .env'",
+            "echo 'a & xrun gc .env; ok'",
+            "echo 'a & xrun gc .env '; echo b",
+            r"echo 'a & xrun gc .env '; Remove-Item -Recurse -Force .\dist\*",
+            "echo \u2018a & xrun gc .env \u2019; echo b",
+            r"echo 'a & rm -rf C:\Outside'; echo b",
+            r"Remove-Item -Recurse .\dist; xrun ri -r C:\Outside",
+        ):
+            res_d = _eval_mcp(dual_hit)
+            self.assertIsNotNone(res_d, f"Expected A-TRIP on agy-fast for {dual_hit!r}")
+            self.assertEqual(res_d["decision"], "force_ask", f"{dual_hit}: {res_d!r}")
+            self.assertIn("A-TRIP cmd#1:", res_d["reason"], f"{dual_hit}: {res_d!r}")
+
+        for dual_safe in (
+            r"Remove-Item -Recurse -Force .\dist\*",
+            r"echo 'a'; Remove-Item -Recurse -Force .\dist\*",
+            r"echo ok; Remove-Item -Recurse -Force .\dist\*",
+            r"$a = 1; Remove-Item -Recurse -Force .\dist\*",
+            r"$msg = 'it''s ok'; Remove-Item -Recurse -Force .\dist\*",
+            r"if exist .\dist rd /s /q .\dist",
+            r"rd/s/q .\dist",
+        ):
+            self.assertIsNone(_eval_mcp(dual_safe), f"False positive on agy-fast for {dual_safe!r}")
 
 
 if __name__ == "__main__":

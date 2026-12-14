@@ -31,6 +31,7 @@ _RULE_RANK = {
     "A-GITD": 25,
     "A-SQL": 20,
     "A-DOCK": 15,
+    "A-TRIP": 5,
 }
 
 _UNCHK_NOTE = "executable tool payload or encoded command could not be fully inspected"
@@ -99,69 +100,76 @@ _SECRET_TRIGGER_CMDS = frozenset(
         "copy",
     }
 )
-_WRAPPER_CMDS = frozenset(
+_SAFE_SIMPLE_FAST_CMDS = frozenset(
     {
-        "cmd",
-        "powershell",
-        "pwsh",
-        "bash",
-        "sh",
-        "dash",
-        "zsh",
-        "git-bash",
-        "wsl",
-        "invoke-expression",
-        "iex",
-        "start-process",
-        "saps",
-        "start",
-        "node",
-        "bun",
-        "deno",
-        "python",
-        "python3",
-        "py",
-        "pythonw",
+        "pwd",
+        "get-location",
+        "whoami",
+        "hostname",
+        "get-date",
+        "ls",
+        "dir",
+        "gci",
+        "get-childitem",
+        "echo",
+        "write-output",
+        "write-host",
     }
 )
-_CD_CMDS = frozenset(
-    {"cd", "chdir", "sl", "set-location", "pushd", "push-location", "popd", "pop-location"}
+_SAFE_GIT_FAST_SUBCMDS = frozenset(
+    {
+        "status",
+        "log",
+        "diff",
+        "show",
+        "branch",
+        "rev-parse",
+        "rev-list",
+        "describe",
+        "shortlog",
+        "ls-files",
+        "version",
+        "help",
+    }
 )
-_ALL_INTERESTING_CMDS = (
-    _DELETE_TRIGGER_CMDS
-    | _VCS_SQL_TRIGGER_CMDS
-    | _SECRET_TRIGGER_CMDS
-    | _WRAPPER_CMDS
-    | _CD_CMDS
-)
-_UNSAFE_FAST_CHARS = frozenset(";|&<>(){}`$%^\r\n'\"=:@#[]~")
+_UNSAFE_FAST_CHARS = frozenset(";|&<>(){}`$%^\r\n'\"=:@#[]~,!")
 
 
 def _is_provably_safe_simple_ps_command(cmd_text: str) -> bool:
-    """Return True iff cmd_text is provably a single safe command needing no lexer/rule imports."""
+    """Return True iff cmd_text is an explicitly whitelisted single simple ASCII command.
+
+    Rejects all control keywords, wrappers, operators, quotes, grouping, comments, backticks,
+    and any non-ASCII / Unicode characters (curly quotes, Unicode dashes, NBSP, etc.).
+    """
+    if not cmd_text:
+        return True
+    for ch in cmd_text:
+        o = ord(ch)
+        if not ((32 <= o <= 126) or o == 9):
+            return False
+        if ch in _UNSAFE_FAST_CHARS:
+            return False
     s = cmd_text.strip()
     if not s:
         return True
-    if any(ch in _UNSAFE_FAST_CHARS for ch in s):
-        return False
     parts = s.split()
     if not parts:
         return True
     raw0 = parts[0]
-    if raw0 == "." or "/" in raw0 or "\\" in raw0:
+    if "/" in raw0 or "\\" in raw0:
         return False
     low = raw0.lower()
-    for ext in (".exe", ".cmd", ".bat", ".com"):
-        if low.endswith(ext) and len(low) > len(ext):
-            low = low[: -len(ext)]
-            break
-    if low not in _ALL_INTERESTING_CMDS:
+    if low.endswith(".exe") and len(low) > 4:
+        low = low[:-4]
+    if "." in low:
+        return False
+    if low in _SAFE_SIMPLE_FAST_CMDS:
         return True
     if low == "git":
         if len(parts) == 1:
             return True
         arg1 = parts[1]
-        if not arg1.startswith("-") and arg1.lower() not in _GIT_DANGEROUS_SUBCMDS:
+        if not arg1.startswith("-") and arg1.lower() in _SAFE_GIT_FAST_SUBCMDS:
             return True
     return False
 
@@ -292,9 +300,11 @@ def _evaluate_unit(
 
     shells = ("ps", "cmd") if unit.origin == "agy_fast" else ("ps",)
     best: tuple[str, str, int, str] | None = None
+    plans: list[lexer.ExpandedPlan] = []
 
     for sh in shells:
         plan = lexer.expand_command(unit.text, shell=sh)
+        plans.append(plan)
 
         if plan.uncheckable_notes:
             best = _pick_best(best, ("force_ask", "A-UNCHK", unit.index, _UNCHK_NOTE))
@@ -360,6 +370,14 @@ def _evaluate_unit(
             sec_hit = rules_secret.evaluate(plan, unit_base=unit.base_cwd, environ=environ)
             if sec_hit is not None:
                 best = _pick_best(best, (sec_hit[0], sec_hit[1], unit.index, sec_hit[2]))
+
+    # Conservative fallback tripwire (A-TRIP): ONLY runs when exact analysis returned None (0 bytes).
+    if best is None:
+        from agc.guard import tripwire
+
+        trip_hit = tripwire.evaluate_plans(plans, unit.text)
+        if trip_hit is not None:
+            best = _pick_best(best, (trip_hit[0], trip_hit[1], unit.index, trip_hit[2]))
 
     return best
 

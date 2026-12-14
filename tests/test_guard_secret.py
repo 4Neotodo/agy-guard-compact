@@ -207,6 +207,26 @@ class TestGuardSecret(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
 
+    def test_r2_return_block_comment_bg_ampersand_and_unicode_secret_reads(self) -> None:
+        for cmd in (
+            "return gc .env",
+            "<# pre #> gc .env",
+            "gc <# mid #> .env",
+            "git status & gc .env",
+            "gc \u201c.env\u201d",
+            "gc\u00A0.env",
+            "[IO.File]::ReadAllText(\u201c.env\u201d)",
+            "cmd /c \"for /f %i in ('type .env') do echo %i\"",
+        ):
+            self._assert_secret_deny(cmd)
+
+        for safe_cmd in (
+            "echo 'don\u2019t touch \u201c.env\u201d \u2013 literal'",
+            'echo "note \u2018safe\u2019 \u2013 ok\u00A0text"',
+            'git commit -m "fix cat .env handling"',
+        ):
+            self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
+
 
 if __name__ == "__main__":
     unittest.main()

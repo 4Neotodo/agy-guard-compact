@@ -10,6 +10,33 @@ import re
 from agc.common import winpath
 
 MAX_NEST_DEPTH = 4
+MAX_CLI_COMMANDS = 64
+MAX_CLI_CMD_BYTES = 32 * 1024
+
+PS_SINGLE_QUOTES = frozenset({"'", "\u2018", "\u2019", "\u201a", "\u201b"})
+PS_DOUBLE_QUOTES = frozenset({'"', "\u201c", "\u201d", "\u201e", "\u201f"})
+PS_QUOTE_CHARS = PS_SINGLE_QUOTES | PS_DOUBLE_QUOTES
+PS_DASH_CHARS = frozenset({"-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212"})
+_PS_LINE_BREAKS = frozenset({"\n", "\r", "\u0085", "\u2028", "\u2029"})
+
+
+def is_ps_hspace(ch: str) -> bool:
+    """Return True for PowerShell horizontal whitespace (space, tab, NBSP, Unicode Zs)."""
+    return ch.isspace() and ch not in _PS_LINE_BREAKS
+
+
+def normalize_ps_param_dashes(val: str) -> str:
+    """Normalize leading Unicode dashes on unquoted PowerShell parameter tokens to ASCII '-'."""
+    if not val or val[0] not in PS_DASH_CHARS:
+        return val
+    if val[0] == "-" and (len(val) < 2 or val[1] == "-" or val[1] not in PS_DASH_CHARS):
+        return val
+    head = val.partition(":")[0]
+    if "\\" in head or "/" in head:
+        return val
+    if len(val) >= 2 and val[1] in PS_DASH_CHARS:
+        return "--" + val[2:]
+    return "-" + val[1:]
 
 _PS_CD_CMDS = frozenset(
     {"cd", "chdir", "sl", "set-location", "pushd", "push-location", "popd", "pop-location"}
@@ -112,6 +139,8 @@ class CommandSegment:
         "redirs_in",
         "cwd_override",
         "prev_raw",
+        "expanded_wrapper",
+        "verified_inline_delete",
     )
 
     def __init__(
@@ -125,6 +154,8 @@ class CommandSegment:
         redirs_in: list[str] | None = None,
         cwd_override: str | None = None,
         prev_raw: str = "",
+        expanded_wrapper: bool = False,
+        verified_inline_delete: bool = False,
     ) -> None:
         self.shell = shell
         self.tokens = tokens
@@ -135,6 +166,8 @@ class CommandSegment:
         self.redirs_in = redirs_in if redirs_in is not None else []
         self.cwd_override = cwd_override
         self.prev_raw = prev_raw
+        self.expanded_wrapper = expanded_wrapper
+        self.verified_inline_delete = verified_inline_delete
 
 
 class InlineDelete:
@@ -162,6 +195,7 @@ class ExpandedPlan:
         "uncheckable_notes",
         "depth_exceeded_delete",
         "raw_texts",
+        "cli_cmd_count",
     )
 
     def __init__(self) -> None:
@@ -170,6 +204,7 @@ class ExpandedPlan:
         self.uncheckable_notes: list[str] = []
         self.depth_exceeded_delete: bool = False
         self.raw_texts: list[tuple[str, str, str | None]] = []
+        self.cli_cmd_count: int = 0
 
 
 def normalize_cmd_name(raw_name: str) -> str:
@@ -209,42 +244,46 @@ def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str, she
     i = start
     in_sq = False
     in_dq = False
+    is_ps = shell == "ps"
     while i < n:
         ch = text[i]
         if in_sq:
-            if ch == "'":
-                if shell == "ps" and i + 1 < n and text[i + 1] == "'":
+            if (is_ps and ch in PS_SINGLE_QUOTES) or (not is_ps and ch == "'"):
+                if is_ps and i + 1 < n and text[i + 1] in PS_SINGLE_QUOTES:
                     i += 2
                     continue
                 in_sq = False
             i += 1
             continue
         if in_dq:
-            if shell == "ps" and ch == "`" and i + 1 < n:
+            if is_ps and ch == "`" and i + 1 < n:
                 i += 2
                 continue
             if shell == "posix" and ch == "\\" and i + 1 < n:
                 i += 2
                 continue
-            if ch == '"':
-                if shell == "ps" and i + 1 < n and text[i + 1] == '"':
+            if (is_ps and ch in PS_DOUBLE_QUOTES) or (not is_ps and ch == '"'):
+                if is_ps and i + 1 < n and text[i + 1] in PS_DOUBLE_QUOTES:
                     i += 2
                     continue
                 in_dq = False
             i += 1
             continue
 
-        if shell == "ps" and ch == "`" and i + 1 < n:
+        if is_ps and ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if shell == "cmd" and ch == "^" and i + 1 < n:
             i += 2
             continue
         if shell == "posix" and ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "'" and shell in ("ps", "posix"):
+        if (is_ps and ch in PS_SINGLE_QUOTES) or (shell == "posix" and ch == "'"):
             in_sq = True
             i += 1
             continue
-        if ch == '"':
+        if (is_ps and ch in PS_DOUBLE_QUOTES) or (not is_ps and ch == '"'):
             in_dq = True
             i += 1
             continue
@@ -258,6 +297,121 @@ def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str, she
     return -1
 
 
+def _strip_ps_block_comments(text: str) -> str:
+    """Replace unquoted PowerShell <# ... #> block comments with spaces without touching string literals."""
+    if "<#" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_sq = False
+    in_dq = False
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            out.append(ch)
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_SINGLE_QUOTES:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "`" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_DOUBLE_QUOTES:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+
+        if ch == "`" and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if (
+            i + 2 < n
+            and ch in PS_DASH_CHARS
+            and text[i + 1] in PS_DASH_CHARS
+            and text[i + 2] == "%"
+            and (i == 0 or text[i - 1].isspace())
+            and (i + 3 == n or text[i + 3].isspace())
+        ):
+            end_ln = i + 3
+            while end_ln < n and text[end_ln] not in _PS_LINE_BREAKS:
+                end_ln += 1
+            out.append(text[i:end_ln])
+            i = end_ln
+            continue
+        if ch == "#" and (
+            i == 0 or text[i - 1].isspace() or text[i - 1] in (";", "|", "&", "(", "{")
+        ):
+            end_ln = i + 1
+            while end_ln < n and text[end_ln] not in _PS_LINE_BREAKS:
+                end_ln += 1
+            out.append(text[i:end_ln])
+            i = end_ln
+            continue
+        if ch == "<" and i + 1 < n and text[i + 1] == "#":
+            end_c = text.find("#>", i + 2)
+            if end_c == -1:
+                break
+            out.append(" ")
+            i = end_c + 2
+            continue
+        if ch in PS_SINGLE_QUOTES:
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch in PS_DOUBLE_QUOTES:
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_ps_return_prefix(text: str) -> str:
+    """Strip leading unquoted PowerShell `return` keyword before a pipeline/command."""
+    s = text.strip()
+    for _ in range(4):
+        if len(s) <= 6:
+            break
+        if s[:6].lower() == "return":
+            nxt = s[6]
+            if nxt.isspace() or nxt in ("(", "&") or nxt in PS_QUOTE_CHARS:
+                s = s[6:].strip()
+                continue
+        break
+    return s
+
+
+def _is_ps_call_op_prefix(before: str) -> bool:
+    """Return True if a single '&' following `before` is PowerShell's call operator rather than PS7 background '&'."""
+    if not before:
+        return True
+    if before.endswith("="):
+        return True
+    if before.lower() == "return":
+        return True
+    if all(ch in (".", "&") or ch.isspace() for ch in before):
+        return True
+    return False
+
+
 def _extract_ps_embedded_exprs(text: str) -> list[str]:
     """Extract inner bodies of $(...), @(...), unquoted (...), and unquoted {...} in PowerShell text."""
     out: list[str] = []
@@ -268,8 +422,8 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
     while i < n:
         ch = text[i]
         if in_sq:
-            if ch == "'":
-                if i + 1 < n and text[i + 1] == "'":
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_SINGLE_QUOTES:
                     i += 2
                     continue
                 in_sq = False
@@ -287,8 +441,8 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
                         out.append(inner)
                     i = end + 1
                     continue
-            if ch == '"':
-                if i + 1 < n and text[i + 1] == '"':
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_DOUBLE_QUOTES:
                     i += 2
                     continue
                 in_dq = False
@@ -298,19 +452,21 @@ def _extract_ps_embedded_exprs(text: str) -> list[str]:
         if ch == "`" and i + 1 < n:
             i += 2
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             i += 1
             continue
         if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in (";", "|", "&", "(", "{")):
-            nl = text.find("\n", i)
-            if nl == -1:
+            end_ln = i + 1
+            while end_ln < n and text[end_ln] not in _PS_LINE_BREAKS:
+                end_ln += 1
+            if end_ln >= n:
                 break
-            i = nl + 1
+            i = end_ln + 1
             continue
         if ch == "<" and i + 1 < n and text[i + 1] == "#":
             end_c = text.find("#>", i + 2)
@@ -462,8 +618,8 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
     while i < n:
         ch = text[i]
         if in_sq:
-            if ch == "'":
-                if i + 1 < n and text[i + 1] == "'":
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_SINGLE_QUOTES:
                     i += 2
                     continue
                 in_sq = False
@@ -473,8 +629,8 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
             if ch == "`" and i + 1 < n:
                 i += 2
                 continue
-            if ch == '"':
-                if i + 1 < n and text[i + 1] == '"':
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and text[i + 1] in PS_DOUBLE_QUOTES:
                     i += 2
                     continue
                 in_dq = False
@@ -487,11 +643,11 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
                 continue
             i += 2
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             i += 1
             continue
@@ -501,10 +657,12 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
                 if raw_seg:
                     out.append((raw_seg, pipe_in))
                     pipe_in = False
-                nl = text.find("\n", i)
-                if nl == -1:
+                end_ln = i + 1
+                while end_ln < n and text[end_ln] not in _PS_LINE_BREAKS:
+                    end_ln += 1
+                if end_ln >= n:
                     return out
-                i = nl + 1
+                i = end_ln + 1
                 seg_start = i
                 continue
             if ch == "<" and i + 1 < n and text[i + 1] == "#":
@@ -513,7 +671,7 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
                     break
                 i = end_c + 2
                 continue
-            if ch in (";", "\n", "\r"):
+            if ch == ";" or ch in _PS_LINE_BREAKS:
                 raw_seg = text[seg_start:i].strip()
                 if raw_seg:
                     out.append((raw_seg, pipe_in))
@@ -521,14 +679,27 @@ def _split_ps_raw_segments(text: str) -> list[tuple[str, bool]]:
                 i += 1
                 seg_start = i
                 continue
-            if ch == "&" and i + 1 < n and text[i + 1] == "&":
-                raw_seg = text[seg_start:i].strip()
-                if raw_seg:
-                    out.append((raw_seg, pipe_in))
-                pipe_in = False
-                i += 2
-                seg_start = i
-                continue
+            if ch == "&":
+                if i + 1 < n and text[i + 1] == "&":
+                    raw_seg = text[seg_start:i].strip()
+                    if raw_seg:
+                        out.append((raw_seg, pipe_in))
+                    pipe_in = False
+                    i += 2
+                    seg_start = i
+                    continue
+                # Redirection such as 2>&1 or *>&1
+                if i > seg_start and text[i - 1] == ">":
+                    i += 1
+                    continue
+                # Single '&' is PS7 background statement separator unless in call-operator position
+                before = text[seg_start:i].strip()
+                if not _is_ps_call_op_prefix(before):
+                    out.append((before, pipe_in))
+                    pipe_in = False
+                    i += 1
+                    seg_start = i
+                    continue
             if ch == "|":
                 is_or = i + 1 < n and text[i + 1] == "|"
                 raw_seg = text[seg_start:i].strip()
@@ -567,20 +738,26 @@ def _ps_unescape_char(ch: str) -> str:
 
 
 def tokenize_ps(segment: str) -> tuple[list[Token], list[str]]:
-    """Tokenize a single PowerShell command segment, handling backticks, quotes, and --%."""
+    """Tokenize a single PowerShell command segment, handling backticks, Unicode quotes/dashes/spaces, and --%."""
     tokens: list[Token] = []
     redirs_in: list[str] = []
     n = len(segment)
     i = 0
 
     while i < n:
-        while i < n and segment[i] in (" ", "\t"):
+        while i < n and is_ps_hspace(segment[i]):
             i += 1
         if i >= n:
             break
 
-        # Stop-parsing marker --%
-        if segment[i : i + 3] == "--%" and (i + 3 == n or segment[i + 3].isspace()):
+        # Stop-parsing marker --% (including Unicode dashes)
+        if (
+            i + 2 < n
+            and segment[i] in PS_DASH_CHARS
+            and segment[i + 1] in PS_DASH_CHARS
+            and segment[i + 2] == "%"
+            and (i + 3 == n or segment[i + 3].isspace())
+        ):
             rest = segment[i + 3 :].strip()
             if rest:
                 cmd_toks, cmd_redirs = tokenize_cmd(rest)
@@ -598,7 +775,11 @@ def tokenize_ps(segment: str) -> tuple[list[Token], list[str]]:
             if (
                 segment[i] == "."
                 and i + 1 < n
-                and segment[i + 1] in (" ", "\t", "'", '"', "(", "{", "$", "&")
+                and (
+                    is_ps_hspace(segment[i + 1])
+                    or segment[i + 1] in PS_QUOTE_CHARS
+                    or segment[i + 1] in ("(", "{", "$", "&")
+                )
             ):
                 tokens.append(Token(".", ".", False, ""))
                 i += 1
@@ -624,7 +805,7 @@ def tokenize_ps(segment: str) -> tuple[list[Token], list[str]]:
                 while i < n and segment[i].isdigit():
                     i += 1
                 continue
-            while i < n and segment[i] in (" ", "\t"):
+            while i < n and is_ps_hspace(segment[i]):
                 i += 1
             if i < n:
                 _, next_i, _, _ = _read_ps_token(segment, i)
@@ -634,7 +815,7 @@ def tokenize_ps(segment: str) -> tuple[list[Token], list[str]]:
         # Redirection operator
         if segment[i] == "<":
             i += 1
-            while i < n and segment[i] in (" ", "\t"):
+            while i < n and is_ps_hspace(segment[i]):
                 i += 1
             if i < n:
                 t_val, next_i, _, _ = _read_ps_token(segment, i)
@@ -660,17 +841,18 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
     whole_quoted = False
     qchar = ""
 
-    if i < n and s[i] in ("'", '"'):
-        qc = s[i]
+    if i < n and s[i] in PS_QUOTE_CHARS:
+        is_single = s[i] in PS_SINGLE_QUOTES
+        norm_qc = "'" if is_single else '"'
         q_start = i
         i += 1
         inner: list[str] = []
         while i < n:
             ch = s[i]
-            if qc == "'":
-                if ch == "'":
-                    if i + 1 < n and s[i + 1] == "'":
-                        inner.append("'")
+            if is_single:
+                if ch in PS_SINGLE_QUOTES:
+                    if i + 1 < n and s[i + 1] in PS_SINGLE_QUOTES:
+                        inner.append(s[i + 1])
                         i += 2
                         continue
                     i += 1
@@ -682,17 +864,17 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
                     inner.append(_ps_unescape_char(s[i + 1]))
                     i += 2
                     continue
-                if ch == '"':
-                    if i + 1 < n and s[i + 1] == '"':
-                        inner.append('"')
+                if ch in PS_DOUBLE_QUOTES:
+                    if i + 1 < n and s[i + 1] in PS_DOUBLE_QUOTES:
+                        inner.append(s[i + 1])
                         i += 2
                         continue
                     i += 1
                     break
                 inner.append(ch)
                 i += 1
-        if i == n or s[i] in (" ", "\t", ">", "<"):
-            return "".join(inner), i, True, qc
+        if i == n or is_ps_hspace(s[i]) or s[i] in (">", "<"):
+            return "".join(inner), i, True, norm_qc
         # Quoted prefix followed directly by more chars (e.g. "a","b") -> parse as composite raw token
         i = q_start
 
@@ -703,9 +885,9 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
     while i < n:
         ch = s[i]
         if in_sq:
-            if ch == "'":
-                if i + 1 < n and s[i + 1] == "'":
-                    buf.append("'")
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and s[i + 1] in PS_SINGLE_QUOTES:
+                    buf.append(s[i + 1])
                     i += 2
                     continue
                 in_sq = False
@@ -719,9 +901,9 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
                 buf.append(_ps_unescape_char(s[i + 1]))
                 i += 2
                 continue
-            if ch == '"':
-                if i + 1 < n and s[i + 1] == '"':
-                    buf.append('"')
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and s[i + 1] in PS_DOUBLE_QUOTES:
+                    buf.append(s[i + 1])
                     i += 2
                     continue
                 in_dq = False
@@ -731,24 +913,24 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
             i += 1
             continue
 
-        if paren_depth == 0 and brace_depth == 0 and ch in (" ", "\t", ">", "<"):
+        if paren_depth == 0 and brace_depth == 0 and (is_ps_hspace(ch) or ch in (">", "<")):
             break
         if ch == "`" and i + 1 < n:
             nxt = s[i + 1]
             if nxt == "\r" and i + 2 < n and s[i + 2] == "\n":
                 i += 3
                 continue
-            if nxt == "\n":
+            if nxt in _PS_LINE_BREAKS:
                 i += 2
                 continue
             buf.append(_ps_unescape_char(nxt))
             i += 2
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             i += 1
             continue
@@ -775,7 +957,10 @@ def _read_ps_token(s: str, start: int) -> tuple[str, int, bool, str]:
         buf.append(ch)
         i += 1
 
-    return "".join(buf), i, whole_quoted, qchar
+    val = "".join(buf)
+    if not whole_quoted and start < n and s[start] in PS_DASH_CHARS:
+        val = normalize_ps_param_dashes(val)
+    return val, i, whole_quoted, qchar
 
 
 def split_ps_comma_items(tok: Token) -> list[Token]:
@@ -798,9 +983,9 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
         ch = raw[i]
         if in_sq:
             cur.append(ch)
-            if ch == "'":
-                if i + 1 < n and raw[i + 1] == "'":
-                    cur.append("'")
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and raw[i + 1] in PS_SINGLE_QUOTES:
+                    cur.append(raw[i + 1])
                     i += 2
                     continue
                 in_sq = False
@@ -813,9 +998,9 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
                 i += 2
                 continue
             cur.append(ch)
-            if ch == '"':
-                if i + 1 < n and raw[i + 1] == '"':
-                    cur.append('"')
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and raw[i + 1] in PS_DOUBLE_QUOTES:
+                    cur.append(raw[i + 1])
                     i += 2
                     continue
                 in_dq = False
@@ -827,12 +1012,12 @@ def split_ps_comma_items(tok: Token) -> list[Token]:
             cur.append(raw[i + 1])
             i += 2
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             cur.append(ch)
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             cur.append(ch)
             i += 1
@@ -890,9 +1075,9 @@ def _split_ps_expr_items(body: str, split_semicolon: bool = False) -> list[str]:
         ch = body[i]
         if in_sq:
             cur.append(ch)
-            if ch == "'":
-                if i + 1 < n and body[i + 1] == "'":
-                    cur.append("'")
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and body[i + 1] in PS_SINGLE_QUOTES:
+                    cur.append(body[i + 1])
                     i += 2
                     continue
                 in_sq = False
@@ -905,9 +1090,9 @@ def _split_ps_expr_items(body: str, split_semicolon: bool = False) -> list[str]:
                 i += 2
                 continue
             cur.append(ch)
-            if ch == '"':
-                if i + 1 < n and body[i + 1] == '"':
-                    cur.append('"')
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and body[i + 1] in PS_DOUBLE_QUOTES:
+                    cur.append(body[i + 1])
                     i += 2
                     continue
                 in_dq = False
@@ -918,12 +1103,12 @@ def _split_ps_expr_items(body: str, split_semicolon: bool = False) -> list[str]:
             cur.append(body[i + 1])
             i += 2
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             cur.append(ch)
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             cur.append(ch)
             i += 1
@@ -949,7 +1134,7 @@ def _split_ps_expr_items(body: str, split_semicolon: bool = False) -> list[str]:
             i += 1
             continue
         if paren_depth == 0 and brace_depth == 0:
-            if ch == "," or (split_semicolon and ch in (";", "\n", "\r")):
+            if ch == "," or (split_semicolon and (ch == ";" or ch in _PS_LINE_BREAKS)):
                 s = "".join(cur).strip()
                 if s:
                     parts.append(s)
@@ -977,7 +1162,7 @@ def _unwrap_ps_expr_item(raw_item: str, depth: int = 0) -> list[Token]:
         return [Token(f"({s})", s, False, "")]
 
     # Quoted string literal covering the entire item
-    if s[0] in ("'", '"'):
+    if s[0] in PS_QUOTE_CHARS:
         val, end_i, quoted, qchar = _read_ps_token(s, 0)
         if quoted and end_i == len(s):
             return [Token(val, s, True, qchar)]
@@ -1064,8 +1249,23 @@ def split_ps_colon_value(tok: Token) -> Token | None:
     return Token(val, raw_val, quoted, qchar)
 
 
+def _strip_cmd_outer_parens(text: str) -> str:
+    """Strip balanced outer (...) wrappers around a whole cmd.exe block."""
+    s = text.strip()
+    while (
+        s.startswith("(")
+        and s.endswith(")")
+        and _find_matching_delim(s, 0, "(", ")", "cmd") == len(s) - 1
+    ):
+        inner = s[1:-1].strip()
+        if not inner:
+            break
+        s = inner
+    return s
+
+
 def _split_cmd_raw_segments(text: str) -> list[tuple[str, bool]]:
-    """Split cmd.exe text into (raw_segment, has_pipe_in) pairs, respecting ^ escapes and quotes."""
+    """Split cmd.exe text into (raw_segment, has_pipe_in) pairs, respecting ^ escapes, quotes, and balanced (...)."""
     out: list[tuple[str, bool]] = []
     n = len(text)
     i = 0
@@ -1088,6 +1288,11 @@ def _split_cmd_raw_segments(text: str) -> list[tuple[str, bool]]:
             in_dq = True
             i += 1
             continue
+        if ch == "(":
+            end_p = _find_matching_delim(text, i, "(", ")", "cmd")
+            if end_p != -1:
+                i = end_p + 1
+                continue
         if ch in ("\n", "\r"):
             raw_seg = text[seg_start:i].strip()
             if raw_seg:
@@ -1124,6 +1329,283 @@ def _split_cmd_raw_segments(text: str) -> list[tuple[str, bool]]:
     if tail:
         out.append((tail, pipe_in))
     return out
+
+
+_CMD_COMPARE_OPS = frozenset({"equ", "neq", "lss", "leq", "gtr", "geq"})
+
+
+def _scan_cmd_raw_token(s: str, pos: int) -> tuple[str, int, int, bool]:
+    """Scan one cmd token starting at or after pos, returning (raw_text, start, end, has_unquoted_eqeq)."""
+    n = len(s)
+    while pos < n and s[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n:
+        return "", pos, pos, False
+    start = pos
+    i = pos
+    in_dq = False
+    has_unquoted_eqeq = False
+    while i < n:
+        ch = s[i]
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            break
+        if ch == "(" and i > start:
+            break
+        if ch == "^" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "=" and i + 1 < n and s[i + 1] == "=":
+            has_unquoted_eqeq = True
+            i += 2
+            continue
+        i += 1
+    return s[start:i], start, i, has_unquoted_eqeq
+
+
+def _split_cmd_unquoted_eqeq(raw_tok: str) -> tuple[str, str] | None:
+    """Split raw_tok on its first unquoted '==', returning (lhs, rhs) or None."""
+    n = len(raw_tok)
+    i = 0
+    in_dq = False
+    while i < n:
+        ch = raw_tok[i]
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "^" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "=" and i + 1 < n and raw_tok[i + 1] == "=":
+            return raw_tok[:i], raw_tok[i + 2 :]
+        i += 1
+    return None
+
+
+def _parse_cmd_if_branches(raw_seg: str) -> tuple[list[str], bool]:
+    """Parse cmd.exe IF statement into executable branch command strings.
+
+    Returns (branches, ok). When ok is False, the IF statement cannot be reliably parsed (A-UNCHK).
+    """
+    s = raw_seg.strip()
+    while s.startswith("@"):
+        s = s[1:].lstrip()
+    kw, _, pos, _ = _scan_cmd_raw_token(s, 0)
+    if kw.lower() != "if":
+        return [], False
+
+    # Optional /I and NOT modifiers in either order
+    for _ in range(3):
+        tok, _, next_pos, _ = _scan_cmd_raw_token(s, pos)
+        tl = tok.lower()
+        if tl in ("/i", "not"):
+            pos = next_pos
+            continue
+        break
+
+    head, _, next_pos, has_eq = _scan_cmd_raw_token(s, pos)
+    if not head:
+        return [], False
+    hl = head.lower()
+
+    if hl in ("exist", "defined", "errorlevel", "cmdextversion"):
+        arg_tok, _, pos2, _ = _scan_cmd_raw_token(s, next_pos)
+        if not arg_tok:
+            return [], False
+        pos = pos2
+    elif has_eq:
+        parts = _split_cmd_unquoted_eqeq(head)
+        if parts is None or not parts[0]:
+            return [], False
+        _, rhs = parts
+        if rhs:
+            pos = next_pos
+        else:
+            rhs_tok, _, pos2, _ = _scan_cmd_raw_token(s, next_pos)
+            if not rhs_tok:
+                return [], False
+            pos = pos2
+    else:
+        op_tok, _, op_end, op_eq = _scan_cmd_raw_token(s, next_pos)
+        if not op_tok:
+            return [], False
+        opl = op_tok.lower()
+        if op_tok == "==" or opl in _CMD_COMPARE_OPS:
+            rhs_tok, _, pos2, _ = _scan_cmd_raw_token(s, op_end)
+            if not rhs_tok:
+                return [], False
+            pos = pos2
+        elif op_eq and op_tok.startswith("==") and len(op_tok) > 2:
+            pos = op_end
+        else:
+            return [], False
+
+    rest = s[pos:].strip()
+    if not rest:
+        return [], False
+
+    if rest.startswith("("):
+        end_p = _find_matching_delim(rest, 0, "(", ")", "cmd")
+        if end_p == -1:
+            return [], False
+        true_body = rest[1:end_p].strip()
+        after = rest[end_p + 1 :].strip()
+        branches: list[str] = []
+        if true_body:
+            branches.append(true_body)
+        if not after:
+            return branches, True
+        else_kw, _, else_pos, _ = _scan_cmd_raw_token(after, 0)
+        if else_kw.lower() != "else":
+            return [], False
+        else_rest = after[else_pos:].strip()
+        if not else_rest:
+            return [], False
+        if else_rest.startswith("("):
+            end_e = _find_matching_delim(else_rest, 0, "(", ")", "cmd")
+            if end_e == -1 or else_rest[end_e + 1 :].strip():
+                return [], False
+            else_body = else_rest[1:end_e].strip()
+            if else_body:
+                branches.append(else_body)
+        else:
+            branches.append(else_rest)
+        return branches, True
+
+    return [rest], True
+
+
+def _is_cmd_for_var(tok: str) -> bool:
+    if len(tok) == 2 and tok[0] == "%" and tok[1].isalpha():
+        return True
+    if len(tok) == 3 and tok.startswith("%%") and tok[2].isalpha():
+        return True
+    return False
+
+
+def _parse_cmd_for_body(
+    raw_seg: str,
+) -> tuple[str | None, str | None, list[str], str | None, str | None, bool]:
+    """Parse cmd.exe FOR loop.
+
+    Returns (body, loop_var, static_items, r_root_cwd, f_inner_cmd, ok).
+    When ok is False, the FOR statement cannot be reliably parsed (A-UNCHK).
+    """
+    s = raw_seg.strip()
+    while s.startswith("@"):
+        s = s[1:].lstrip()
+    kw, _, pos, _ = _scan_cmd_raw_token(s, 0)
+    if kw.lower() != "for":
+        return None, None, [], None, None, False
+
+    is_f = False
+    is_l = False
+    is_r = False
+    usebackq = False
+    r_root: str | None = None
+
+    # Parse optional FOR flags (/D, /L, /R [path], /F ["options"])
+    for _ in range(4):
+        tok, _, next_pos, _ = _scan_cmd_raw_token(s, pos)
+        if not tok:
+            return None, None, [], None, None, False
+        tl = tok.lower()
+        if tl == "/d":
+            pos = next_pos
+            continue
+        if tl == "/l":
+            is_l = True
+            pos = next_pos
+            continue
+        if tl == "/r":
+            is_r = True
+            pos = next_pos
+            nxt, _, nxt_end, _ = _scan_cmd_raw_token(s, pos)
+            if nxt and not _is_cmd_for_var(nxt) and not nxt.startswith("/"):
+                r_root = _strip_outer_quotes(nxt)
+                pos = nxt_end
+            continue
+        if tl == "/f":
+            is_f = True
+            pos = next_pos
+            nxt, _, nxt_end, _ = _scan_cmd_raw_token(s, pos)
+            if nxt and nxt.startswith('"'):
+                if "usebackq" in nxt.lower():
+                    usebackq = True
+                pos = nxt_end
+            continue
+        break
+
+    var_tok, _, pos, _ = _scan_cmd_raw_token(s, pos)
+    if not _is_cmd_for_var(var_tok):
+        return None, None, [], None, None, False
+
+    in_kw, _, pos, _ = _scan_cmd_raw_token(s, pos)
+    if in_kw.lower() != "in":
+        return None, None, [], None, None, False
+
+    n = len(s)
+    while pos < n and s[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or s[pos] != "(":
+        return None, None, [], None, None, False
+    end_set = _find_matching_delim(s, pos, "(", ")", "cmd")
+    if end_set == -1:
+        return None, None, [], None, None, False
+    in_set = s[pos + 1 : end_set].strip()
+    pos = end_set + 1
+
+    do_kw, _, pos, _ = _scan_cmd_raw_token(s, pos)
+    if do_kw.lower() != "do":
+        return None, None, [], None, None, False
+
+    body = s[pos:].strip()
+    if not body:
+        return None, None, [], None, None, False
+    if body.startswith("("):
+        end_b = _find_matching_delim(body, 0, "(", ")", "cmd")
+        if end_b == -1 or body[end_b + 1 :].strip():
+            return None, None, [], None, None, False
+        body = body[1:end_b].strip()
+        if not body:
+            return None, None, [], None, None, False
+
+    f_inner_cmd: str | None = None
+    static_items: list[str] = []
+    if is_f:
+        if len(in_set) >= 2 and in_set[0] == "'" and in_set[-1] == "'" and not usebackq:
+            f_inner_cmd = in_set[1:-1].strip()
+        elif len(in_set) >= 2 and in_set[0] == "`" and in_set[-1] == "`" and usebackq:
+            f_inner_cmd = in_set[1:-1].strip()
+    elif not is_l and not is_r and in_set:
+        set_toks, _ = tokenize_cmd(in_set.replace(",", " ").replace(";", " "))
+        for st in set_toks[:16]:
+            if st.value.strip():
+                static_items.append(st.value.strip())
+
+    return body, var_tok, static_items, r_root, f_inner_cmd, True
+
+
+def _subst_cmd_for_var(body: str, loop_var: str, item: str) -> str:
+    """Substitute cmd FOR loop variable occurrences (%i / %%i / %~fi) with item."""
+    vchar = loop_var[-1]
+    pat = re.compile(r"%%?(?:~[A-Za-z$]+)?" + re.escape(vchar))
+    rep = _quote_for_shell(item, "cmd")
+    return pat.sub(lambda _: rep, body)
 
 
 def _split_cmd_compact_switches(tokens: list[Token]) -> list[Token]:
@@ -1663,7 +2145,7 @@ def _extract_first_str_literal(code: str, open_paren_pos: int, lang: str) -> tup
     return "".join(buf), True
 
 
-def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> None:
+def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> bool:
     global _PY_DELETE_CALL_RE, _PY_PATHLIB_DEL_RE
     if _PY_DELETE_CALL_RE is None:
         _PY_DELETE_CALL_RE = re.compile(
@@ -1697,9 +2179,10 @@ def _inspect_inline_python(code: str, after_cd: bool, cwd_override: str | None, 
 
     if found:
         plan.inline_deletes.append(InlineDelete(targets, unresolved, after_cd, "ps", cwd_override))
+    return found
 
 
-def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> None:
+def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, plan: ExpandedPlan) -> bool:
     global _NODE_DELETE_CALL_RE
     if _NODE_DELETE_CALL_RE is None:
         _NODE_DELETE_CALL_RE = re.compile(
@@ -1721,6 +2204,7 @@ def _inspect_inline_node(code: str, after_cd: bool, cwd_override: str | None, pl
 
     if found:
         plan.inline_deletes.append(InlineDelete(targets, unresolved, after_cd, "ps", cwd_override))
+    return found
 
 
 def _record_depth_exceeded(text: str, plan: ExpandedPlan) -> None:
@@ -1783,6 +2267,8 @@ def _extract_cli_json_commands(
     raw_str: str,
     *,
     allow_raw_cmd: bool = True,
+    remaining_depth: int = MAX_NEST_DEPTH,
+    max_commands: int = MAX_CLI_COMMANDS,
 ) -> tuple[list[tuple[str, str | None]], str | None, bool]:
     """Extract ((cmd, item_cwd) pairs, json_top_cwd, saw_uncheckable) from an agy-fast CLI arg."""
     s = raw_str.strip()
@@ -1790,56 +2276,102 @@ def _extract_cli_json_commands(
         return [], None, False
     import json
 
-    try:
-        parsed = json.loads(s)
-    except ValueError:
-        if allow_raw_cmd:
-            return [(s, None)], None, False
-        if winpath.has_unexpanded_vars(s):
+    cur: object = s
+    depth_used = 0
+    while isinstance(cur, str):
+        cs = cur.strip()
+        if not cs:
+            return [], None, False
+        if depth_used >= remaining_depth:
+            if depth_used == 0 and allow_raw_cmd:
+                if len(cs.encode("utf-8", "replace")) > MAX_CLI_CMD_BYTES:
+                    return [], None, True
+                return [(cs, None)], None, False
             return [], None, True
-        return [], None, True
+        try:
+            nxt = json.loads(cs)
+        except ValueError:
+            if depth_used == 0 and allow_raw_cmd:
+                if len(cs.encode("utf-8", "replace")) > MAX_CLI_CMD_BYTES:
+                    return [], None, True
+                return [(cs, None)], None, False
+            return [], None, True
+        cur = nxt
+        depth_used += 1
+        if isinstance(cur, str) and allow_raw_cmd and depth_used == 1:
+            # JSON string value like '"gc .env"' as single command unless it unwraps further
+            inner_s = cur.strip()
+            if not inner_s:
+                return [], None, False
+            if not (inner_s.startswith(("{", "[", '"'))):
+                if len(inner_s.encode("utf-8", "replace")) > MAX_CLI_CMD_BYTES:
+                    return [], None, True
+                return [(inner_s, None)], None, False
 
+    parsed = cur
+    rem_after = max(remaining_depth - depth_used, 0)
     out: list[tuple[str, str | None]] = []
-    if isinstance(parsed, str):
-        if parsed.strip():
-            out.append((parsed, None))
-        return out, None, False
+    saw_unchk = False
+
+    def _append_cmd(cmd_str: str, item_cw: str | None) -> bool:
+        nonlocal saw_unchk
+        if len(out) >= max_commands:
+            saw_unchk = True
+            return False
+        if len(cmd_str.encode("utf-8", "replace")) > MAX_CLI_CMD_BYTES:
+            saw_unchk = True
+            return True
+        out.append((cmd_str, item_cw))
+        return True
+
     if isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, str) and item.strip():
-                out.append((item, None))
+        for idx, item in enumerate(parsed, 1):
+            if idx > max_commands:
+                saw_unchk = True
+                break
+            if isinstance(item, str):
+                if item.strip():
+                    _append_cmd(item, None)
             elif isinstance(item, dict):
                 c = item.get("command")
                 if isinstance(c, str) and c.strip():
                     cw = item.get("cwd") or item.get("Cwd")
-                    out.append((c, cw.strip() if isinstance(cw, str) and cw.strip() else None))
+                    _append_cmd(c, cw.strip() if isinstance(cw, str) and cw.strip() else None)
                 elif c is not None and not isinstance(c, bool):
-                    return out, None, True
+                    saw_unchk = True
             elif item is not None and not isinstance(item, bool):
-                return out, None, True
-        return out, None, False
+                saw_unchk = True
+        return out, None, saw_unchk
     if isinstance(parsed, dict):
         base_cwd = parsed.get("cwd") or parsed.get("Cwd")
         base_cwd_s = base_cwd.strip() if isinstance(base_cwd, str) and base_cwd.strip() else None
-        saw_unchk = False
         if "commands" in parsed:
             cmds_val = parsed["commands"]
             if isinstance(cmds_val, str):
-                sub, sub_top, unchk = _extract_cli_json_commands(cmds_val, allow_raw_cmd=False)
+                sub, sub_top, unchk = _extract_cli_json_commands(
+                    cmds_val,
+                    allow_raw_cmd=False,
+                    remaining_depth=rem_after,
+                    max_commands=max(max_commands - len(out), 0),
+                )
                 for c, cw in sub:
-                    out.append((c, _combine_cwd(sub_top, cw)))
+                    _append_cmd(c, _combine_cwd(sub_top, cw))
                 if unchk:
                     saw_unchk = True
             elif isinstance(cmds_val, list):
-                for item in cmds_val:
-                    if isinstance(item, str) and item.strip():
-                        out.append((item, None))
+                for idx, item in enumerate(cmds_val, 1):
+                    if idx > max_commands:
+                        saw_unchk = True
+                        break
+                    if isinstance(item, str):
+                        if item.strip():
+                            _append_cmd(item, None)
                     elif isinstance(item, dict):
                         c = item.get("command")
                         if isinstance(c, str) and c.strip():
                             cw = item.get("cwd") or item.get("Cwd")
                             item_cw = cw.strip() if isinstance(cw, str) and cw.strip() else None
-                            out.append((c, item_cw))
+                            _append_cmd(c, item_cw)
                         elif c is not None and not isinstance(c, bool):
                             saw_unchk = True
                     elif item is not None and not isinstance(item, bool):
@@ -1849,19 +2381,19 @@ def _extract_cli_json_commands(
         if "verify" in parsed:
             v = parsed["verify"]
             if isinstance(v, str) and v.strip():
-                out.append((v, None))
+                _append_cmd(v, None)
             elif isinstance(v, dict):
                 c = v.get("command")
                 if isinstance(c, str) and c.strip():
                     cw = v.get("cwd") or v.get("Cwd")
                     item_cw = cw.strip() if isinstance(cw, str) and cw.strip() else None
-                    out.append((c, item_cw))
+                    _append_cmd(c, item_cw)
                 elif c is not None and not isinstance(c, bool):
                     saw_unchk = True
             elif v is not None and not isinstance(v, bool):
                 saw_unchk = True
         if "command" in parsed and isinstance(parsed["command"], str) and parsed["command"].strip():
-            out.append((parsed["command"], None))
+            _append_cmd(parsed["command"], None)
         return out, base_cwd_s, saw_unchk
     return [], None, True
 
@@ -1886,12 +2418,13 @@ def _try_expand_agy_fast_cli(
     if not has_mcp_script or cli_idx == -1 or cli_idx + 1 >= len(tokens):
         return False
 
-    subcmd = tokens[cli_idx + 1].value.lower()
+    subcmd = tokens[cli_idx + 1].value.strip().lower()
     is_check = subcmd in ("check", "checks", "run_checks")
     is_edit = subcmd in ("edit", "apply_edits")
     if not (is_check or is_edit):
         return False
 
+    rem_json_depth = max(MAX_NEST_DEPTH - depth, 0)
     rest = tokens[cli_idx + 2 :]
     cli_cwd: str | None = None
     json_top_cwd: str | None = None
@@ -1902,6 +2435,20 @@ def _try_expand_agy_fast_cli(
     saw_help = False
     saw_uncheckable = False
     has_positionals = False
+
+    def _remaining_cmd_budget() -> int:
+        return max(MAX_CLI_COMMANDS - plan.cli_cmd_count - len(extracted), 0)
+
+    def _add_extracted(items: list[tuple[str, str | None]]) -> None:
+        nonlocal saw_uncheckable
+        for c, cw in items:
+            if plan.cli_cmd_count + len(extracted) >= MAX_CLI_COMMANDS:
+                saw_uncheckable = True
+                break
+            if len(c.encode("utf-8", "replace")) > MAX_CLI_CMD_BYTES:
+                saw_uncheckable = True
+                continue
+            extracted.append((c, cw))
 
     i = 0
     positional_only = False
@@ -1942,24 +2489,34 @@ def _try_expand_agy_fast_cli(
                     vval = rest[i + 1].value.strip()
                     if vval:
                         if vval.startswith("{"):
-                            items, _, unchk = _extract_cli_json_commands(vval, allow_raw_cmd=True)
-                            extracted.extend(items)
+                            items, _, unchk = _extract_cli_json_commands(
+                                vval,
+                                allow_raw_cmd=True,
+                                remaining_depth=rem_json_depth,
+                                max_commands=_remaining_cmd_budget(),
+                            )
+                            _add_extracted(items)
                             if unchk:
                                 saw_uncheckable = True
                         else:
-                            extracted.append((vval, None))
+                            _add_extracted([(vval, None)])
                     i += 2
                     continue
             if tl.startswith("--verify="):
                 vval = tv.split("=", 1)[1].strip()
                 if vval:
                     if vval.startswith("{"):
-                        items, _, unchk = _extract_cli_json_commands(vval, allow_raw_cmd=True)
-                        extracted.extend(items)
+                        items, _, unchk = _extract_cli_json_commands(
+                            vval,
+                            allow_raw_cmd=True,
+                            remaining_depth=rem_json_depth,
+                            max_commands=_remaining_cmd_budget(),
+                        )
+                        _add_extracted(items)
                         if unchk:
                             saw_uncheckable = True
                     else:
-                        extracted.append((vval, None))
+                        _add_extracted([(vval, None)])
                 i += 1
                 continue
             if tl in ("--json", "--input", "--args", "--commands", "--command", "--cmd"):
@@ -1968,11 +2525,14 @@ def _try_expand_agy_fast_cli(
                     if tl in ("--json", "--input", "--args"):
                         saw_json = True
                     items, j_cwd, unchk = _extract_cli_json_commands(
-                        rest[i + 1].value, allow_raw_cmd=allow_raw
+                        rest[i + 1].value,
+                        allow_raw_cmd=allow_raw,
+                        remaining_depth=rem_json_depth,
+                        max_commands=_remaining_cmd_budget(),
                     )
                     if j_cwd:
                         json_top_cwd = j_cwd
-                    extracted.extend(items)
+                    _add_extracted(items)
                     if unchk:
                         saw_uncheckable = True
                     i += 2
@@ -1985,10 +2545,15 @@ def _try_expand_agy_fast_cli(
                 allow_raw = tl.startswith(("--command=", "--cmd="))
                 if tl.startswith(("--json=", "--input=", "--args=")):
                     saw_json = True
-                items, j_cwd, unchk = _extract_cli_json_commands(val, allow_raw_cmd=allow_raw)
+                items, j_cwd, unchk = _extract_cli_json_commands(
+                    val,
+                    allow_raw_cmd=allow_raw,
+                    remaining_depth=rem_json_depth,
+                    max_commands=_remaining_cmd_budget(),
+                )
                 if j_cwd:
                     json_top_cwd = j_cwd
-                extracted.extend(items)
+                _add_extracted(items)
                 if unchk:
                     saw_uncheckable = True
                 i += 1
@@ -2011,15 +2576,21 @@ def _try_expand_agy_fast_cli(
 
         if is_check:
             has_positionals = True
-            items, j_cwd, unchk = _extract_cli_json_commands(tv, allow_raw_cmd=True)
+            items, j_cwd, unchk = _extract_cli_json_commands(
+                tv,
+                allow_raw_cmd=True,
+                remaining_depth=rem_json_depth,
+                max_commands=_remaining_cmd_budget(),
+            )
             if j_cwd:
                 json_top_cwd = j_cwd
-            extracted.extend(items)
+            _add_extracted(items)
             if unchk:
                 saw_uncheckable = True
         i += 1
 
     if saw_help:
+        seg.expanded_wrapper = True
         return True
 
     if saw_from_file:
@@ -2035,12 +2606,14 @@ def _try_expand_agy_fast_cli(
     ):
         plan.uncheckable_notes.append("agy-fast CLI reads executable payload from implicit stdin")
     if saw_uncheckable:
-        plan.uncheckable_notes.append("agy-fast CLI contains uninspectable command entry")
+        plan.uncheckable_notes.append("agy-fast CLI contains uninspectable or oversized command batch")
 
     # Priority matching mcp-server.mjs: CLI --cwd overrides JSON top-level cwd;
     # relative top/item cwds resolve hierarchically against their parent cwd.
     raw_top = cli_cwd if cli_cwd is not None else json_top_cwd
     top_cwd = _combine_cwd(parent_cwd, raw_top)
+    plan.cli_cmd_count += len(extracted)
+    seg.expanded_wrapper = True
 
     for cmd_text, item_cwd in extracted:
         eff_cwd = _combine_cwd(top_cwd, item_cwd)
@@ -2080,9 +2653,9 @@ def _collapse_static_ps_concat(text: str) -> str:
         ch = s[i]
         if in_sq:
             cur.append(ch)
-            if ch == "'":
-                if i + 1 < n and s[i + 1] == "'":
-                    cur.append("'")
+            if ch in PS_SINGLE_QUOTES:
+                if i + 1 < n and s[i + 1] in PS_SINGLE_QUOTES:
+                    cur.append(s[i + 1])
                     i += 2
                     continue
                 in_sq = False
@@ -2095,16 +2668,20 @@ def _collapse_static_ps_concat(text: str) -> str:
                 i += 2
                 continue
             cur.append(ch)
-            if ch == '"':
+            if ch in PS_DOUBLE_QUOTES:
+                if i + 1 < n and s[i + 1] in PS_DOUBLE_QUOTES:
+                    cur.append(s[i + 1])
+                    i += 2
+                    continue
                 in_dq = False
             i += 1
             continue
-        if ch == "'":
+        if ch in PS_SINGLE_QUOTES:
             in_sq = True
             cur.append(ch)
             i += 1
             continue
-        if ch == '"':
+        if ch in PS_DOUBLE_QUOTES:
             in_dq = True
             cur.append(ch)
             i += 1
@@ -2121,7 +2698,10 @@ def _collapse_static_ps_concat(text: str) -> str:
         return text
     out: list[str] = []
     for p in parts:
-        if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+        if len(p) >= 2 and (
+            (p[0] in PS_SINGLE_QUOTES and p[-1] in PS_SINGLE_QUOTES)
+            or (p[0] in PS_DOUBLE_QUOTES and p[-1] in PS_DOUBLE_QUOTES)
+        ):
             val, _, _, _ = _read_ps_token(p, 0)
             out.append(val)
         else:
@@ -2160,6 +2740,44 @@ def _expand_wrapper_segment(
     cmd = normalize_cmd_name(seg.tokens[0].value)
     args = seg.tokens[1:]
 
+    # 0. cmd IF / FOR control-flow branches
+    if seg.shell == "cmd" and cmd == "if":
+        branches, ok = _parse_cmd_if_branches(seg.raw)
+        if not ok:
+            plan.uncheckable_notes.append("cmd IF control-flow statement could not be reliably parsed")
+            return
+        seg.expanded_wrapper = True
+        for branch in branches:
+            if depth >= MAX_NEST_DEPTH:
+                _record_depth_exceeded(branch, plan)
+            else:
+                _expand_into(branch, "cmd", depth + 1, seg.cwd_override, plan, after_cd=seg.after_cd)
+        return
+
+    if seg.shell == "cmd" and cmd == "for":
+        body, loop_var, static_items, r_root, f_inner_cmd, ok = _parse_cmd_for_body(seg.raw)
+        if not ok or not body:
+            plan.uncheckable_notes.append("cmd FOR control-flow statement could not be reliably parsed")
+            return
+        seg.expanded_wrapper = True
+        eff_cwd = _combine_cwd(seg.cwd_override, r_root) if r_root else seg.cwd_override
+        child_after_cd = False if (r_root and _is_abs_cwd(r_root)) else seg.after_cd
+        if f_inner_cmd:
+            if depth >= MAX_NEST_DEPTH:
+                _record_depth_exceeded(f_inner_cmd, plan)
+            else:
+                _expand_into(f_inner_cmd, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+        if depth >= MAX_NEST_DEPTH:
+            _record_depth_exceeded(body, plan)
+        else:
+            _expand_into(body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+            if loop_var and static_items:
+                for item in static_items:
+                    sub_body = _subst_cmd_for_var(body, loop_var, item)
+                    if sub_body != body:
+                        _expand_into(sub_body, "cmd", depth + 1, eff_cwd, plan, after_cd=child_after_cd)
+        return
+
     # 1. cmd /c or cmd /k
     if cmd == "cmd":
         for idx, tok in enumerate(args):
@@ -2177,6 +2795,7 @@ def _expand_wrapper_segment(
                     else:
                         inner = " ".join(t.raw for t in rem)
                 if inner.strip():
+                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner, plan)
                     else:
@@ -2217,6 +2836,7 @@ def _expand_wrapper_segment(
                 if decoded is None:
                     plan.uncheckable_notes.append("encoded PowerShell command failed Base64/UTF-16LE decode")
                     return
+                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(decoded, plan)
                 else:
@@ -2236,6 +2856,7 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell -Command variable payload cannot be inspected")
                         return
+                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
@@ -2284,6 +2905,7 @@ def _expand_wrapper_segment(
                     if len(rem) == 1 and not rem[0].quoted and inner_s.startswith("$") and _get_ps_pure_var_re().match(inner_s):
                         plan.uncheckable_notes.append("PowerShell variable payload cannot be inspected")
                         return
+                    seg.expanded_wrapper = True
                     if depth >= MAX_NEST_DEPTH:
                         _record_depth_exceeded(inner_s, plan)
                     else:
@@ -2305,6 +2927,7 @@ def _expand_wrapper_segment(
                 if i + 1 < len(args):
                     inner = args[i + 1].value
                     if inner.strip():
+                        seg.expanded_wrapper = True
                         if depth >= MAX_NEST_DEPTH:
                             _record_depth_exceeded(inner, plan)
                         else:
@@ -2347,6 +2970,7 @@ def _expand_wrapper_segment(
             inner = " ".join(t.raw for t in rem)
             eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
             child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+            seg.expanded_wrapper = True
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
@@ -2377,6 +3001,7 @@ def _expand_wrapper_segment(
             plan.uncheckable_notes.append("Invoke-Expression variable payload cannot be statically inspected")
             return
         if inner:
+            seg.expanded_wrapper = True
             if depth >= MAX_NEST_DEPTH:
                 _record_depth_exceeded(inner, plan)
             else:
@@ -2479,19 +3104,15 @@ def _expand_wrapper_segment(
                     if fp_norm == "cmd"
                     else ("posix" if fp_norm in ("bash", "sh", "wsl") else "ps")
                 )
-                # Win32 Start-Process passes a single ArgumentList string directly as the child
-                # command-line arguments (not as one quoted argv[1] token).
-                if len(arg_vals) == 1:
-                    joined = _quote_for_shell(fp, sub_sh) + (
-                        " " + arg_vals[0] if arg_vals[0].strip() else ""
-                    )
-                else:
-                    quoted_args = [_quote_for_shell(a, sub_sh) for a in arg_vals]
-                    joined = _quote_for_shell(fp, sub_sh) + (
-                        " " + " ".join(quoted_args) if quoted_args else ""
-                    )
+                # Win32 Start-Process joins ArgumentList array items with single spaces verbatim
+                # (it does NOT re-quote each array element as a single argv token).
+                raw_arg_str = " ".join(a for a in arg_vals if a.strip())
+                joined = _quote_for_shell(fp, sub_sh) + (
+                    " " + raw_arg_str if raw_arg_str else ""
+                )
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
@@ -2521,6 +3142,7 @@ def _expand_wrapper_segment(
                 joined = " ".join(t.raw for t in rem)
                 eff_cwd = _combine_cwd(seg.cwd_override, wd_override)
                 child_after_cd = False if (wd_override and _is_abs_cwd(wd_override)) else seg.after_cd
+                seg.expanded_wrapper = True
                 if depth >= MAX_NEST_DEPTH:
                     _record_depth_exceeded(joined, plan)
                 else:
@@ -2535,10 +3157,12 @@ def _expand_wrapper_segment(
         while i < len(args):
             tl = args[i].value.lower()
             if tl in ("-e", "--eval", "-p", "--print") and i + 1 < len(args):
-                _inspect_inline_node(args[i + 1].value, seg.after_cd, seg.cwd_override, plan)
+                if _inspect_inline_node(args[i + 1].value, seg.after_cd, seg.cwd_override, plan):
+                    seg.verified_inline_delete = True
                 return
             if tl.startswith(("--eval=", "--print=")):
-                _inspect_inline_node(args[i].value.split("=", 1)[1], seg.after_cd, seg.cwd_override, plan)
+                if _inspect_inline_node(args[i].value.split("=", 1)[1], seg.after_cd, seg.cwd_override, plan):
+                    seg.verified_inline_delete = True
                 return
             i += 1
         return
@@ -2549,10 +3173,12 @@ def _expand_wrapper_segment(
         while i < len(args):
             tv = args[i].value
             if tv == "-c" and i + 1 < len(args):
-                _inspect_inline_python(args[i + 1].value, seg.after_cd, seg.cwd_override, plan)
+                if _inspect_inline_python(args[i + 1].value, seg.after_cd, seg.cwd_override, plan):
+                    seg.verified_inline_delete = True
                 return
             if tv.startswith("-c") and len(tv) > 2:
-                _inspect_inline_python(tv[2:], seg.after_cd, seg.cwd_override, plan)
+                if _inspect_inline_python(tv[2:], seg.after_cd, seg.cwd_override, plan):
+                    seg.verified_inline_delete = True
                 return
             i += 1
         return
@@ -2569,7 +3195,16 @@ def _expand_into(
     if not text or not text.strip():
         return after_cd
 
-    work_text = _strip_ps_outer_parens(text) if shell == "ps" else text
+    if shell == "ps":
+        work_text = _strip_ps_outer_parens(_strip_ps_block_comments(text))
+    elif shell == "cmd":
+        work_text = _strip_cmd_outer_parens(text)
+    else:
+        work_text = text
+
+    if not work_text or not work_text.strip():
+        return after_cd
+
     plan.raw_texts.append((work_text, shell, cwd_override))
 
     if shell == "ps":
@@ -2582,6 +3217,26 @@ def _expand_into(
     cd_seen = after_cd
     prev_raw = ""
     for raw_seg, has_pipe_in in raw_segs:
+        # Handle parenthesized compound cmd group like `(a & b) & c`
+        if (
+            shell == "cmd"
+            and raw_seg.startswith("(")
+            and raw_seg.endswith(")")
+            and _find_matching_delim(raw_seg, 0, "(", ")", "cmd") == len(raw_seg) - 1
+        ):
+            inner_cmd = raw_seg[1:-1].strip()
+            if inner_cmd:
+                if depth >= MAX_NEST_DEPTH:
+                    _record_depth_exceeded(inner_cmd, plan)
+                else:
+                    sub_cd = _expand_into(
+                        inner_cmd, "cmd", depth + 1, cwd_override, plan, after_cd=cd_seen
+                    )
+                    if sub_cd:
+                        cd_seen = True
+            prev_raw = raw_seg
+            continue
+
         # Extract embedded subexpressions/groupings/script blocks per segment so after_cd propagates accurately
         if shell == "ps":
             embedded = _extract_ps_embedded_exprs(raw_seg)
@@ -2601,8 +3256,10 @@ def _expand_into(
                 if shell == "ps" and sub_cd:
                     cd_seen = True
 
+        seg_raw = raw_seg
         if shell == "ps":
-            eff_seg = _strip_ps_assignment_prefix(raw_seg)
+            eff_seg = _strip_ps_assignment_prefix(_strip_ps_return_prefix(raw_seg))
+            seg_raw = eff_seg
             toks, redirs_in = tokenize_ps(eff_seg)
             # Strip leading PowerShell call (&) and dot-source (.) operators
             had_call_op = False
@@ -2639,7 +3296,7 @@ def _expand_into(
         seg = CommandSegment(
             shell=shell,
             tokens=toks,
-            raw=raw_seg,
+            raw=seg_raw,
             has_pipe_in=has_pipe_in,
             after_cd=cd_seen,
             has_splat=has_splat,

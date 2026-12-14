@@ -193,7 +193,8 @@ def _eval_ps_delete(
     positional_only = False
     while i < len(args):
         tok = args[i]
-        if not positional_only and not tok.quoted and tok.value == "--":
+        tv = lexer.normalize_ps_param_dashes(tok.value) if not tok.quoted else tok.value
+        if not positional_only and not tok.quoted and tv == "--":
             positional_only = True
             i += 1
             continue
@@ -204,22 +205,22 @@ def _eval_ps_delete(
             is_cmd_alias
             and not positional_only
             and not tok.quoted
-            and tok.value.startswith("/")
-            and len(tok.value) >= 2
+            and tv.startswith("/")
+            and len(tv) >= 2
         ):
-            is_sw, has_s = _parse_cmd_style_delete_switches(tok.value)
+            is_sw, has_s = _parse_cmd_style_delete_switches(tv)
             if is_sw:
                 if has_s:
                     is_recurse = True
                 i += 1
                 continue
-        if not positional_only and not tok.quoted and tok.value.startswith("-") and len(tok.value) > 1:
-            if tok.value.startswith("--"):
-                if tok.value.lower() == "--recursive":
+        if not positional_only and not tok.quoted and tv.startswith("-") and len(tv) > 1:
+            if tv.startswith("--"):
+                if tv.lower() == "--recursive":
                     is_recurse = True
                 i += 1
                 continue
-            body = tok.value[1:]
+            body = tv[1:]
             name, sep, val = body.partition(":")
             name_l = name.lower()
             has_colon = bool(sep)

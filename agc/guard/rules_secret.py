@@ -174,14 +174,18 @@ _PS_NON_FILE_PREFIXES = (
     "workflow:",
 )
 _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_QUOTED_STR_CLEAN_RE = re.compile(r"""'([^']*)'|"([^"]*)"|([^\s,)]+)""")
+_QUOTED_STR_CLEAN_RE = re.compile(
+    r"""['\u2018\u2019\u201a\u201b]([^'\u2018\u2019\u201a\u201b]*)['\u2018\u2019\u201a\u201b]"""
+    r"""|["\u201c\u201d\u201e\u201f]([^"\u201c\u201d\u201e\u201f]*)["\u201c\u201d\u201e\u201f]"""
+    r"""|([^\s,)]+)"""
+)
 _CON_DEVICE_RE = re.compile(r"^(?:\\\\\.\\)?con:?$", re.IGNORECASE)
 
 
 def _check_path_components(p: str, user_home: str | None) -> bool:
     if not p:
         return False
-    s = p.strip().strip("\"'")
+    s = p.strip().strip("\"'`\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f")
     if not s:
         return False
     # Strip Windows/PS provider prefixes like FileSystem::
@@ -701,7 +705,7 @@ def _match_ps_readall_at(
         if ch == "(":
             paren_pos = j
             break
-        if ch in ("\n", "\r", ";", "'", '"'):
+        if ch in ("\n", "\r", ";") or ch in lexer.PS_QUOTE_CHARS:
             break
         j += 1
 
@@ -740,8 +744,8 @@ def _check_ps_expression_readers(
     while i < n:
         ch = raw_text[i]
         if in_sq:
-            if ch == "'":
-                if i + 1 < n and raw_text[i + 1] == "'":
+            if ch in lexer.PS_SINGLE_QUOTES:
+                if i + 1 < n and raw_text[i + 1] in lexer.PS_SINGLE_QUOTES:
                     i += 2
                     continue
                 in_sq = False
@@ -759,8 +763,8 @@ def _check_ps_expression_readers(
                         return True
                     i = end_b + 1
                     continue
-            if ch == '"':
-                if i + 1 < n and raw_text[i + 1] == '"':
+            if ch in lexer.PS_DOUBLE_QUOTES:
+                if i + 1 < n and raw_text[i + 1] in lexer.PS_DOUBLE_QUOTES:
                     i += 2
                     continue
                 in_dq = False
@@ -788,11 +792,11 @@ def _check_ps_expression_readers(
         if ch == "`" and i + 1 < n:
             i += 2
             continue
-        if ch == "'":
+        if ch in lexer.PS_SINGLE_QUOTES:
             in_sq = True
             i += 1
             continue
-        if ch == '"':
+        if ch in lexer.PS_DOUBLE_QUOTES:
             in_dq = True
             i += 1
             continue

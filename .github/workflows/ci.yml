@@ -7,32 +7,60 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  windows-test:
+    runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
-      - name: Syntax checks
+      - name: G1 Python compileall
+        shell: pwsh
         run: |
-          bash -n install.sh
-          python3 -m py_compile bin/agy-hook bin/agy-idle-compact bin/t3-antigravity-idle-compact bin/t3-antigravity-sync-instances
-          python3 -m json.tool examples/hooks.json > /dev/null
-          python3 -m json.tool examples/hooks-t3.json > /dev/null
+          python -B -m compileall -q agc hooks bin
+          if ($LASTEXITCODE) { throw "G1 compileall failed" }
 
-      - name: Unit tests
-        run: python3 -W error::ResourceWarning -m unittest discover -s tests -t . -v
-
-      - name: Installer end-to-end smoke test
+      - name: G3 Manifest JSON check
+        shell: pwsh
         run: |
-          TMP_HOME="$(mktemp -d)"
-          HOME="$TMP_HOME" ./install.sh --no-scheduler
-          HOME="$TMP_HOME" ./install.sh --status
-          HOME="$TMP_HOME" ./install.sh --uninstall --no-scheduler
-          rm -rf "$TMP_HOME"
+          python -B -c 'import json;[json.load(open(f,encoding="utf-8-sig")) for f in ("plugin.json","hooks.json")];print("manifest ok")'
+          if ($LASTEXITCODE) { throw "G3 manifest check failed" }
+
+      - name: G2 Unit tests (ResourceWarning as error)
+        shell: pwsh
+        run: |
+          python -B -W error::ResourceWarning -m unittest discover -s tests -t . -v
+          if ($LASTEXITCODE) { throw "G2 unit tests failed" }
+
+      - name: G5 PowerShell 7 and 5.1 AST syntax check
+        shell: pwsh
+        run: |
+          $ps = @(Get-ChildItem scripts\*.ps1)
+          if ($ps.Count -lt 4) { throw "G5 missing scripts" }
+          pwsh -NoProfile -Command 'foreach($f in Get-ChildItem scripts\*.ps1){$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$null,[ref]$e);if($e){throw $f.Name}};"ps7 ok"'
+          if ($LASTEXITCODE) { throw "G5a pwsh syntax failed" }
+          powershell -NoProfile -Command 'foreach($f in Get-ChildItem scripts\*.ps1){$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$null,[ref]$e);if($e){throw $f.Name}};"ps5 ok"'
+          if ($LASTEXITCODE) { throw "G5b powershell 5.1 syntax failed" }
+
+      - name: G6 PowerShell DryRun check (PS 7 and 5.1)
+        shell: pwsh
+        run: |
+          foreach ($sh in 'pwsh','powershell') {
+            foreach ($s in 'Register-AgcIdleTask','Unregister-AgcIdleTask') {
+              & $sh -NoProfile -File "scripts\$s.ps1" -DryRun
+              if ($LASTEXITCODE) { throw "G6 $sh $s failed" }
+            }
+          }
+
+      - name: G7 Production residue scan
+        shell: pwsh
+        run: |
+          git grep -nE 'fcntl|systemd|launchd|caveman|session-start|t3 thread|/usr/bin|\.local/bin|immutable=1' -- agc hooks bin scripts plugin.json hooks.json
+          if ($LASTEXITCODE -eq 0) { throw "G7 forbidden residue found" }
+          elseif ($LASTEXITCODE -ne 1) { throw "G7 git grep error" }

@@ -110,6 +110,11 @@
      ```powershell
      .\scripts\Set-AgcChannel.ps1 -Resolve <cid> -AppDir antigravity-cli -ReEnableHealth
      ```
+   - 若 `state.json` 发生结构或字段损坏（`StateCorruptError`），所有通道会被立即停用并拒绝静默重建。人工确认后可使用 `-ResetCorrupt` 执行受控重置：
+     ```powershell
+     .\scripts\Set-AgcChannel.ps1 -ResetCorrupt
+     ```
+     > **重要**：`-ResetCorrupt` 会先为损坏的 `state.json` 创建备份文件，随后重置状态并**清空既有去重与冷却历史**，且操作完成后**通道仍保持禁用状态**（不会自动恢复启用）；重置后必须重新执行完整的 M1 基线核验流程（`-RecordBaseline` → 手动 M1 → `-Enable`）方可重新启用通道。
    - 如需临时停用某个存储的自动压缩：
      ```powershell
      .\scripts\Set-AgcChannel.ps1 -Disable -AppDir antigravity-cli

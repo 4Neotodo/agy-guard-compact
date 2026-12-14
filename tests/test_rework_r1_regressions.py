@@ -873,6 +873,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             tx_path = self._write_transcript("antigravity-cli", cid, base_steps)
             base_size = os.path.getsize(tx_path)
             st = state_mod.default_state()
+            state_mod.save_state(st, self.test_env)
             ch = self._make_enabled_channels("antigravity-cli", agy_ver="1.5.30")
             state_mod.save_channels(ch, self.test_env)
             self._create_sqlite_row("antigravity-cli", cid, modified_ts=time.time() - 1200.0)
@@ -885,7 +886,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
                 AGC_VERIFY_TIMEOUT_SEC="0.5",
                 AGC_VERIFY_STABLE_SEC="0.05",
             )
-            res = channels.execute_compaction_transaction(
+            res = channels._execute_compaction_transaction(
                 state=st,
                 channels_data=ch,
                 app_dir="antigravity-cli",
@@ -1197,6 +1198,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             AGC_VERIFY_TIMEOUT_SEC="0.5",
         )
         st = state_mod.default_state()
+        state_mod.save_state(st, self.test_env)
         ch = self._make_enabled_channels("antigravity-cli", agy_ver="1.5.30")
         state_mod.save_channels(ch, self.test_env)
         self._create_sqlite_row("antigravity-cli", "cid-deadline-pre", modified_ts=time.time() - 1200.0)
@@ -1208,7 +1210,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             return res_load
 
         with mock.patch.object(channels.AcpClient, "session_load", autospec=True, side_effect=slow_after_load):
-            tx_res = channels.execute_compaction_transaction(
+            tx_res = channels._execute_compaction_transaction(
                 state=st,
                 channels_data=ch,
                 app_dir="antigravity-cli",
@@ -1300,6 +1302,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
         tx_load = self._write_transcript("antigravity-cli", "cid-err-load", base_steps)
         self._create_sqlite_row("antigravity-cli", "cid-err-load", modified_ts=time.time() - 1200.0)
         st = state_mod.default_state()
+        state_mod.save_state(st, self.test_env)
         env_load = self.make_env(
             PLUGIN_ROOT=self.plugin_dir,
             STUB_MODE="load_error_sentinel",
@@ -1307,7 +1310,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             STUB_BASE_STEP="1",
             AGC_COMPACT_TIMEOUT_SEC="5.0",
         )
-        channels.execute_compaction_transaction(
+        channels._execute_compaction_transaction(
             state=st,
             channels_data=ch,
             app_dir="antigravity-cli",
@@ -1335,7 +1338,7 @@ class TestReworkR1CompactAndInfraRegressions(IsolatedTestCase):
             STUB_BASE_STEP="1",
             AGC_COMPACT_TIMEOUT_SEC="5.0",
         )
-        channels.execute_compaction_transaction(
+        channels._execute_compaction_transaction(
             state=st,
             channels_data=ch,
             app_dir="antigravity-cli",

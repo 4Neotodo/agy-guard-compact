@@ -322,8 +322,22 @@ class TestReworkR3GuardRegressions(IsolatedTestCase):
             (("force_ask", "A-SQL"),),
         )
 
-        # Escaped SQL single-quoted literal and safe SELECT must stay strict 0-byte passthrough
-        for safe_sql in ("'SELECT ''DROP TABLE t;''' | psql", "'SELECT 1;' | psql"):
+        # Per R4F/R4H: unverified piped SQL containing DROP/TRUNCATE hits unmasked A-TRIP,
+        # while safe piped SELECT without DROP/TRUNCATE stays strict 0-byte passthrough.
+        unverified_drop_pipe = "'SELECT ''DROP TABLE t;''' | psql"
+        self._check_hit_any(
+            failures,
+            f"R4F run_command: {unverified_drop_pipe}",
+            self._eval_cmd(unverified_drop_pipe),
+            (("force_ask", "A-TRIP"),),
+        )
+        self._check_hit_any(
+            failures,
+            f"R4F apply_edits.verify: {unverified_drop_pipe}",
+            self._eval_apply_edits_verify(unverified_drop_pipe),
+            (("force_ask", "A-TRIP"),),
+        )
+        for safe_sql in ("'SELECT 1;' | psql",):
             res_rc = self._eval_cmd(safe_sql)
             if res_rc is not None:
                 failures.append(f"safe run_command {safe_sql!r}: expected 0B passthrough, got {res_rc!r}")
@@ -568,10 +582,19 @@ class TestReworkR3GuardRegressions(IsolatedTestCase):
             self._eval_cmd("@'\nTRUNCATE TABLE t;\n'@ | xrun psql"),
             (("force_ask", "A-TRIP"),),
         )
-        for safe_sql in (
+        # Per R4F/R4H: unverified piped SQL containing DROP/TRUNCATE hits unmasked A-TRIP;
+        # safe piped SELECT without DROP/TRUNCATE stays strict 0-byte passthrough.
+        for unverified_sql in (
             "'SELECT ''DROP TABLE t;''', 'SELECT 1;' | psql",
             "@'\nSELECT 'DROP TABLE t;';\n'@ | psql",
         ):
+            self._check_hit_any(
+                failures,
+                f"R3-ADV-G1/R4F {unverified_sql!r}",
+                self._eval_cmd(unverified_sql),
+                (("force_ask", "A-TRIP"),),
+            )
+        for safe_sql in ("@'\nSELECT 1;\n'@ | psql",):
             res_s = self._eval_cmd(safe_sql)
             if res_s is not None:
                 failures.append(f"R3-ADV-G1 safe {safe_sql!r}: expected 0B passthrough, got {res_s!r}")
@@ -1568,7 +1591,7 @@ class TestReworkR3CompactRegressions(IsolatedTestCase):
                 )
 
         with mock.patch.object(channels.AcpClient, "start", autospec=True, side_effect=wrapped_start):
-            res = channels.execute_compaction_transaction(
+            res = channels._execute_compaction_transaction(
                 state=st,
                 channels_data=ch,
                 app_dir="antigravity-cli",

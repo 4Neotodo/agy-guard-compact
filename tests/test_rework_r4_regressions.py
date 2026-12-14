@@ -326,11 +326,15 @@ class TestReworkR4GuardRegressions(IsolatedTestCase):
             (("force_ask", "A-TRIP"),),
         )
 
-        # Safe SQL subexpression controls must remain strict 0-byte passthrough
-        for safe_cmd in (
-            "psql -c (Write-Output 'SELECT 1;')",
-            """psql -c (Write-Output "SELECT 'DROP TABLE t;'")""",
-        ):
+        # Per R4F/R4H: unverified subexpression containing DROP/TRUNCATE hits unmasked A-TRIP;
+        # safe subexpression without DROP/TRUNCATE stays strict 0-byte passthrough.
+        self._check_hit_any(
+            failures,
+            """R4F run_command: psql -c (Write-Output "SELECT 'DROP TABLE t;'")""",
+            self._eval_cmd("""psql -c (Write-Output "SELECT 'DROP TABLE t;'")"""),
+            (("force_ask", "A-TRIP"),),
+        )
+        for safe_cmd in ("psql -c (Write-Output 'SELECT 1;')",):
             res_rc = self._eval_cmd(safe_cmd)
             if res_rc is not None:
                 failures.append(
@@ -844,21 +848,21 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
                 client.initialize(deadline)
                 client.session_load("cid-r3b-direct", self.workspace_dir, deadline)
 
-                # 1a. Direct session_prompt_compact without valid gate MUST be refused (0 stdin writes, 0 prompts)
+                # 1a. Direct _session_prompt_compact without valid gate MUST be refused (0 stdin writes, 0 prompts)
                 direct_blocked = False
                 try:
-                    client.session_prompt_compact("cid-r3b-direct", deadline)
+                    client._session_prompt_compact("cid-r3b-direct", deadline)
                 except Exception:
                     direct_blocked = True
                 if not direct_blocked:
                     failures.append(
-                        "R3B.1a: direct AcpClient.session_prompt_compact bypassed gate while plugin disabled & no valid channel"
+                        "R3B.1a: direct AcpClient._session_prompt_compact bypassed gate while plugin disabled & no valid channel"
                     )
 
                 # 1b. Forged pre_write_gate kwarg MUST NOT bypass gate
                 forged_blocked = False
                 try:
-                    client.session_prompt_compact(  # type: ignore[call-arg]
+                    client._session_prompt_compact(  # type: ignore[call-arg]
                         "cid-r3b-direct",
                         deadline,
                         pre_write_gate=lambda: channels.GateResult(
@@ -869,7 +873,7 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
                     forged_blocked = True
                 if not forged_blocked:
                     failures.append(
-                        "R3B.1b: forged pre_write_gate bypassed AcpClient.session_prompt_compact"
+                        "R3B.1b: forged pre_write_gate bypassed AcpClient._session_prompt_compact"
                     )
 
                 # 1c. Public request("session/prompt", ...) MUST NOT exist as an unguarded skip hatch
@@ -981,7 +985,7 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
         ):
             res_m = None
             try:
-                res_m = channels.execute_compaction_transaction(
+                res_m = channels._execute_compaction_transaction(
                     state=st_m,
                     channels_data=ch_valid,
                     app_dir="antigravity-cli",
@@ -1047,7 +1051,7 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
         ):
             res_nc = None
             try:
-                res_nc = channels.execute_compaction_transaction(
+                res_nc = channels._execute_compaction_transaction(
                     state=st_nc,
                     channels_data=ch_valid,  # stale enabled record; disk channels.json is disabled!
                     app_dir="antigravity-cli",
@@ -1106,7 +1110,7 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
         ):
             res_ns = None
             try:
-                res_ns = channels.execute_compaction_transaction(
+                res_ns = channels._execute_compaction_transaction(
                     state=st_ns,
                     channels_data=ch_fresh,
                     app_dir="antigravity-cli",
@@ -1405,9 +1409,9 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
         cli_sr = os.path.join(self.gemini_dir, "antigravity-cli")
         failures: list[str] = []
 
-        # 1. R3B public API surface check: AcpClient must expose ZERO raw write/request bypasses
+        # 1. R3B/R4A public API surface check: AcpClient must expose ZERO raw write/request or prompt bypasses
         pub_attrs = sorted(m for m in dir(channels.AcpClient) if not m.startswith("_"))
-        expected_pub = ["close", "initialize", "session_load", "session_prompt_compact", "start"]
+        expected_pub = ["close", "initialize", "session_load", "start"]
         if pub_attrs != expected_pub:
             failures.append(f"R3B AcpClient public surface drift: expected {expected_pub}, got {pub_attrs}")
 
@@ -1497,7 +1501,7 @@ class TestReworkR4CompactAndProcessRegressions(IsolatedTestCase):
                 cli.session_load(cid_b, self.workspace_dir, dl)
                 blocked_mm = False
                 try:
-                    cli.session_prompt_compact(
+                    cli._session_prompt_compact(
                         cid_b,
                         dl,
                         gate_job=gate_job_io,

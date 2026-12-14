@@ -534,10 +534,14 @@ class TestReworkR2GuardRegressions(IsolatedTestCase):
             "force_ask",
             "A-TRIP",
         )
-        for safe_pipe in (
-            'echo "SELECT 1" | xrun psql',
-            """echo "SELECT 'DROP TABLE users'" | xrun psql""",
-        ):
+        self._check_hit(
+            failures,
+            """R2-D3/R4F:echo "SELECT 'DROP TABLE users'" | xrun psql""",
+            self._eval_cmd("""echo "SELECT 'DROP TABLE users'" | xrun psql"""),
+            "force_ask",
+            "A-TRIP",
+        )
+        for safe_pipe in ('echo "SELECT 1" | xrun psql',):
             res_pipe = self._eval_cmd(safe_pipe)
             if res_pipe is not None:
                 failures.append(f"R2-D3 safe:{safe_pipe}: expected 0-byte passthrough, got {res_pipe!r}")
@@ -897,6 +901,7 @@ class TestReworkR2CompactRegressions(IsolatedTestCase):
             base_size = os.path.getsize(tx_path)
             base_sha = store.compute_file_prefix_sha256(tx_path, base_size)
             st = state_mod.default_state()
+            state_mod.save_state(st, self.test_env)
             env = self.make_env(
                 PLUGIN_ROOT=self.plugin_dir,
                 STUB_MODE=stub_mode,
@@ -906,7 +911,7 @@ class TestReworkR2CompactRegressions(IsolatedTestCase):
                 AGC_VERIFY_TIMEOUT_SEC="0.5",
                 AGC_VERIFY_STABLE_SEC="0.05",
             )
-            res = channels.execute_compaction_transaction(
+            res = channels._execute_compaction_transaction(
                 state=st,
                 channels_data=ch,
                 app_dir="antigravity-cli",
@@ -1430,7 +1435,7 @@ class TestReworkR2CompactRegressions(IsolatedTestCase):
         )
         reloaded_for_3 = copy.deepcopy(reloaded)
         reloaded_for_36 = copy.deepcopy(reloaded)
-        res_3 = channels.execute_compaction_transaction(
+        res_3 = channels._execute_compaction_transaction(
             state=reloaded_for_3,
             channels_data=ch,
             app_dir="antigravity-cli",
@@ -1468,7 +1473,7 @@ class TestReworkR2CompactRegressions(IsolatedTestCase):
             AGC_VERIFY_STABLE_SEC="0.05",
             AGC_VERIFY_TIMEOUT_SEC="1.0",
         )
-        res_36 = channels.execute_compaction_transaction(
+        res_36 = channels._execute_compaction_transaction(
             state=reloaded_for_36,
             channels_data=ch,
             app_dir="antigravity-cli",

@@ -896,14 +896,14 @@ def _extract_direct_reader_targets(
         tok = args[i]
         v = tok.value
         vl = v.lower()
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             i += 1
             continue
         if not positional_only and not tok.quoted and seg.shell == "ps" and tok.raw.strip() == ",":
             i += 1
             continue
-        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+        if not positional_only and v.startswith("-") and len(v) > 1:
             name, sep, val = v[1:].partition(":")
             nl = name.lower()
             flag_key = "-" + nl
@@ -938,7 +938,9 @@ def _extract_direct_reader_targets(
                     head, _, rhs = v.partition("=")
                     hl = head.lower()
                     raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
-                    rhs_tok = lexer.Token(rhs, raw_rhs, False, "")
+                    rhs_tok = lexer.Token(
+                        rhs, raw_rhs, tok.quoted, tok.quote_char if tok.quoted else ""
+                    )
                     if hl in _COMMON_EXTRA_FILE_VAL_LONG or hl in _PATTERN_FILE_VAL_LONG:
                         if rhs:
                             targets.append(rhs_tok)
@@ -1039,13 +1041,14 @@ def _extract_direct_reader_targets(
             args_ok = False
             i += 1
             continue
-        if not positional_only and not tok.quoted and seg.shell == "cmd" and v.startswith("/"):
+        if not positional_only and seg.shell == "cmd" and v.startswith("/") and "/" not in v[1:]:
             if cmd == "more" and (vl in ("/e", "/c", "/p", "/s") or vl.startswith("/t")):
                 i += 1
                 continue
-            args_ok = False
-            i += 1
-            continue
+            if not is_secret_path(v, base_cwd, environ):
+                args_ok = False
+                i += 1
+                continue
         targets.extend(_expand_target_tokens(tok, seg.shell))
         i += 1
     return targets, args_ok
@@ -1076,12 +1079,14 @@ def _extract_grep_targets(
         tok = args[i]
         v = tok.value
         vl = v.lower()
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             i += 1
             continue
-        if not positional_only and not tok.quoted:
-            if cmd in ("findstr", "find") and v.startswith("/"):
+        if not positional_only:
+            if cmd in ("findstr", "find") and v.startswith("/") and (
+                "/" not in v[1:] or vl.startswith(("/c:", "/g:", "/f:", "/d:", "/a:"))
+            ):
                 if cmd == "find":
                     if vl not in _FIND_BOOL_SWITCHES:
                         args_ok = False
@@ -1152,7 +1157,9 @@ def _extract_grep_targets(
                         has_explicit_pattern = True
                         rhs = v.split("=", 1)[1]
                         if rhs and not _is_secret_target_resolved(
-                            lexer.Token(rhs, rhs, False, ""), seg.shell, environ
+                            lexer.Token(rhs, rhs, tok.quoted, tok.quote_char if tok.quoted else ""),
+                            seg.shell,
+                            environ,
                         ):
                             args_ok = False
                         i += 1
@@ -1171,7 +1178,11 @@ def _extract_grep_targets(
                         rhs = v.split("=", 1)[1]
                         raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
                         if rhs:
-                            targets.append(lexer.Token(rhs, raw_rhs, False, ""))
+                            targets.append(
+                                lexer.Token(
+                                    rhs, raw_rhs, tok.quoted, tok.quote_char if tok.quoted else ""
+                                )
+                            )
                         else:
                             args_ok = False
                         i += 1
@@ -1190,7 +1201,9 @@ def _extract_grep_targets(
                         head, _, rhs = v.partition("=")
                         hl = head.lower()
                         raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
-                        rhs_tok = lexer.Token(rhs, raw_rhs, False, "")
+                        rhs_tok = lexer.Token(
+                            rhs, raw_rhs, tok.quoted, tok.quote_char if tok.quoted else ""
+                        )
                         if hl in known_file_val_long or hl in _COMMON_EXTRA_FILE_VAL_LONG:
                             if hl not in known_file_val_long:
                                 args_ok = False
@@ -1331,7 +1344,7 @@ def _extract_sls_targets(
         if not tok.quoted and tok.raw.strip() == ",":
             i += 1
             continue
-        if not tok.quoted and v.startswith("-") and len(v) > 1:
+        if v.startswith("-") and len(v) > 1:
             name, sep, val = v[1:].partition(":")
             nl = name.lower()
             if len(nl) >= 4 and "pattern".startswith(nl):
@@ -1424,11 +1437,11 @@ def _extract_sed_awk_targets(
         tok = args[i]
         v = tok.value
         vl = v.lower()
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             i += 1
             continue
-        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+        if not positional_only and v.startswith("-") and len(v) > 1:
             if v.startswith("--"):
                 if (is_sed and vl == "--expression") or (not is_sed and vl == "--source"):
                     has_explicit_prog = True
@@ -1570,7 +1583,7 @@ def _extract_certutil_targets(
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and vl.startswith(("-", "/")):
+        if vl.startswith("-") or (vl.startswith("/") and "/" not in vl[1:]):
             sw = vl[1:]
             if sw in ("dump", "encode", "encodehex"):
                 is_read_mode = True
@@ -1604,7 +1617,7 @@ def _extract_copy_to_con_targets(
         if not tok.quoted and seg.shell == "ps" and tok.raw.strip() == ",":
             i += 1
             continue
-        if not tok.quoted and seg.shell == "ps" and v.startswith("-") and len(v) > 1:
+        if seg.shell == "ps" and v.startswith("-") and len(v) > 1:
             name, sep, val = v[1:].partition(":")
             nl = name.lower()
             if nl in ("p", "pa", "pat", "path", "lp", "pspath") or (
@@ -1645,12 +1658,12 @@ def _extract_copy_to_con_targets(
             args_ok = False
             i += 1
             continue
-        if not tok.quoted and seg.shell == "cmd" and v.startswith("/"):
+        if seg.shell == "cmd" and v.startswith("/") and "/" not in v[1:]:
             if vl not in _COPY_CMD_SWITCHES:
                 args_ok = False
             i += 1
             continue
-        if not tok.quoted and seg.shell == "posix" and v.startswith("-") and len(v) > 1:
+        if seg.shell == "posix" and v.startswith("-") and len(v) > 1:
             if not v.startswith("--") and all(ch in _COPY_POSIX_SHORT_BOOL for ch in v[1:]):
                 i += 1
                 continue
@@ -1714,14 +1727,14 @@ def _extract_pipe_producer_targets(
     while i < len(args):
         tok = args[i]
         v = tok.value
-        if not positional_only and not tok.quoted and v == "--":
+        if not positional_only and v == "--":
             positional_only = True
             i += 1
             continue
         if not positional_only and not tok.quoted and shell == "ps" and tok.raw.strip() == ",":
             i += 1
             continue
-        if not positional_only and not tok.quoted and v.startswith("-") and len(v) > 1:
+        if not positional_only and v.startswith("-") and len(v) > 1:
             name, sep, _ = v[1:].partition(":")
             nl = name.lower()
             if shell == "ps" and (
@@ -1737,7 +1750,7 @@ def _extract_pipe_producer_targets(
                 continue
             i += 1
             continue
-        if not positional_only and not tok.quoted and shell == "cmd" and v.startswith("/"):
+        if not positional_only and shell == "cmd" and v.startswith("/") and "/" not in v[1:]:
             i += 1
             continue
         out.extend(_expand_target_tokens(tok, shell))

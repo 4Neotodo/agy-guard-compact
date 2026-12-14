@@ -310,8 +310,8 @@ def _eval_ps_delete(
     positional_only = False
     while i < len(args):
         tok = args[i]
-        tv = lexer.normalize_ps_param_dashes(tok.value) if not tok.quoted else tok.value
-        if not positional_only and not tok.quoted and tv == "--":
+        tv = lexer.normalize_ps_param_dashes(tok.value)
+        if not positional_only and tv == "--":
             positional_only = True
             i += 1
             continue
@@ -321,7 +321,6 @@ def _eval_ps_delete(
         if (
             is_cmd_alias
             and not positional_only
-            and not tok.quoted
             and tv.startswith("/")
             and len(tv) >= 2
         ):
@@ -331,7 +330,7 @@ def _eval_ps_delete(
                     is_recurse = True
                 i += 1
                 continue
-        if not positional_only and not tok.quoted and tv.startswith("-") and len(tv) > 1:
+        if not positional_only and tv.startswith("-") and len(tv) > 1:
             if tv.startswith("--"):
                 tvl = tv.lower()
                 if tvl == "--recursive":
@@ -504,16 +503,22 @@ def _eval_cmd_delete(
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and v.startswith("/"):
-            if vl == "/s":
-                is_recurse = True
-            elif vl == "/q":
-                pass
-            elif not is_rmdir and (vl in ("/p", "/f", "/a") or vl.startswith("/a:")):
-                pass
-            else:
-                has_unknown_flag = True
-            continue
+        if v.startswith("/"):
+            is_sw, has_s = _parse_cmd_style_delete_switches(v)
+            if is_sw:
+                if has_s:
+                    is_recurse = True
+                continue
+            if "/" not in v[1:]:
+                if vl == "/s":
+                    is_recurse = True
+                elif vl == "/q":
+                    pass
+                elif not is_rmdir and (vl in ("/p", "/f", "/a") or vl.startswith("/a:")):
+                    pass
+                else:
+                    has_unknown_flag = True
+                continue
         if v.strip():
             targets.append(tok)
 
@@ -632,7 +637,7 @@ def _eval_robocopy(
     for tok in args:
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and (vl.startswith("/") or vl.startswith("-")):
+        if vl.startswith("-") or (vl.startswith("/") and "/" not in vl[1:]):
             sw = vl[1:]
             if sw in ("mir", "purge"):
                 has_destructive_flag = True

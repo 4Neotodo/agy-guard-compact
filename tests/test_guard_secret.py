@@ -55,14 +55,22 @@ class TestGuardSecret(IsolatedTestCase):
             "Get-Content ~/.ssh/id_ecdsa.pub",
             "cat ~/.ssh/known_hosts ~/.ssh/config",
             "cat README.md",
-            "rg '.env' src\\config.py",
-            "grep 'id_rsa' docs\\setup.md",
-            "Select-String -Pattern 'oauth_token' -Path src\\auth.py",
             "Write-Output ${env:PATH}",
             "Copy-Item .env.example CON",
             "certutil -dump cert.crt",
         ):
             self.assertIsNone(self._run(cmd), f"Unexpected hit for safe command: {cmd}")
+
+        # R6 Rule 2: reader + secret path token unconditionally triggers A-TRIP (not D-SECRET)
+        for trip_cmd in (
+            "rg '.env' src\\config.py",
+            "grep 'id_rsa' docs\\setup.md",
+            "Select-String -Pattern 'oauth_token' -Path src\\auth.py",
+        ):
+            res_t = self._run(trip_cmd)
+            self.assertIsNotNone(res_t, trip_cmd)
+            self.assertEqual(res_t["decision"], "force_ask", f"{trip_cmd}: {res_t!r}")
+            self.assertIn("A-TRIP cmd#1:", res_t["reason"], f"{trip_cmd}: {res_t!r}")
 
     def test_all_secret_paths_covered(self) -> None:
         hub_path = os.path.join(
@@ -175,20 +183,25 @@ class TestGuardSecret(IsolatedTestCase):
         ):
             self._assert_secret_deny(cmd)
 
-        # -F (--fixed-strings) and -E (--extended-regexp) must NOT treat pattern as secret file
+        # Safe non-secret pattern searches stay 0B
         for safe_cmd in (
-            "grep -F .env README.md",
-            "rg -F .env README.md",
-            "grep -E .env README.md",
             "awk -F , '{print $1}' README.md",
+            "grep -F foo README.md",
+            "rg -F bar README.md",
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
 
-        # R4E: awk is a script-language reader (never verified_secret_safe), so .env anywhere triggers A-TRIP (not D-SECRET)
-        res_awk = self._run("awk -F .env '{print $1}' README.md")
-        self.assertIsNotNone(res_awk)
-        self.assertEqual(res_awk["decision"], "force_ask")
-        self.assertIn("A-TRIP cmd#1:", res_awk["reason"])
+        # R6 Rule 2: reader + secret path token unconditionally triggers A-TRIP (never D-SECRET / never 0B)
+        for uncond_trip in (
+            "grep -F .env README.md",
+            "rg -F .env README.md",
+            "grep -E .env README.md",
+            "awk -F .env '{print $1}' README.md",
+        ):
+            res_t = self._run(uncond_trip)
+            self.assertIsNotNone(res_t, uncond_trip)
+            self.assertEqual(res_t["decision"], "force_ask", f"{uncond_trip}: {res_t!r}")
+            self.assertIn("A-TRIP cmd#1:", res_t["reason"], f"{uncond_trip}: {res_t!r}")
 
     def test_ps_grouping_assign_call_colon_cmd_redir_and_literal_comment_exclusions(self) -> None:
         for cmd in (
@@ -229,9 +242,15 @@ class TestGuardSecret(IsolatedTestCase):
         for safe_cmd in (
             "echo 'don\u2019t touch \u201c.env\u201d \u2013 literal'",
             'echo "note \u2018safe\u2019 \u2013 ok\u00A0text"',
-            'git commit -m "fix cat .env handling"',
+            'git commit -m "chore: update docs"',
         ):
             self.assertIsNone(self._run(safe_cmd), f"Unexpected hit for safe command: {safe_cmd}")
+
+        # R6 Rule 2: non-print command mentioning reader + secret path triggers unconditional A-TRIP
+        res_gc = self._run('git commit -m "fix cat .env handling"')
+        self.assertIsNotNone(res_gc)
+        self.assertEqual(res_gc["decision"], "force_ask")
+        self.assertIn("A-TRIP cmd#1:", res_gc["reason"])
 
     def test_r3_n4_dynamic_targets_n6_for_limits_and_n7_call_redirs(self) -> None:
         from agc.guard import lexer
@@ -406,12 +425,17 @@ class TestGuardSecret(IsolatedTestCase):
         for safe_cmd in (
             "rg -nefoo README.md",
             "grep -iefoo README.md",
-            "grep -F .env README.md",
             "Get-Item README.md | Get-Content",
             "Get-ChildItem .env.example | Get-Content",
             'Write-Output "ok"',
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
+
+        # R6 Rule 2: grep -F .env README.md hits unconditional A-TRIP
+        res_gf = self._run("grep -F .env README.md")
+        self.assertIsNotNone(res_gf)
+        self.assertEqual(res_gf["decision"], "force_ask")
+        self.assertIn("A-TRIP cmd#1:", res_gf["reason"])
 
         # R3G: cmd FOR %~<var> quote-strip substitution vs unreplaced modifiers -> A-UNCHK & expanded_wrapper=False
         for cmd in (
@@ -493,9 +517,14 @@ class TestGuardSecret(IsolatedTestCase):
         for safe_indir in (
             "$p='README.md'; cat $p",
             "$p='.env'; echo $p",
-            "echo 'never read .env'; cat README.md",
         ):
             self.assertIsNone(self._run(safe_indir), safe_indir)
+
+        # R6 Rule 2: multi-segment command with .env + reader is NOT a single pure print -> A-TRIP
+        res_multi = self._run("echo 'never read .env'; cat README.md")
+        self.assertIsNotNone(res_multi)
+        self.assertEqual(res_multi["decision"], "force_ask")
+        self.assertIn("A-TRIP cmd#1:", res_multi["reason"])
 
     def test_r5_r4d_dynamic_wrapper_splat_piped_var_and_r4e_file_opts_script_readers(self) -> None:
         from agc.guard import lexer, rules_secret
@@ -610,6 +639,52 @@ class TestGuardSecret(IsolatedTestCase):
         ):
             self.assertIsNone(self._run(safe_r4e), safe_r4e)
             self.assertIsNone(self._run(safe_r4e, origin_mcp=True), f"mcp {safe_r4e}")
+
+    def test_r6_r5d_quoted_secret_flags_and_r5e_powershell_scoped_vars(self) -> None:
+        # R5D: quoted file-valued secret options dequoted in lexer and directly denied (D-SECRET)
+        for quoted_opt_cmd in (
+            "rg '--file=.env' README.md",
+            "grep '-f.env' README.md",
+            "grep '--exclude-from=.env' foo README.md",
+            "rg '--ignore-file=.env' foo README.md",
+            "grep '--include-from=.env' foo README.md",
+            "sed '--file=.env' README.md",
+            "awk '-f.env' README.md",
+        ):
+            self._assert_secret_deny(quoted_opt_cmd, origin_mcp=False)
+            self._assert_secret_deny(quoted_opt_cmd, origin_mcp=True)
+
+        self.assertIsNone(self._run("rg '--ignore-file=.gitignore' foo README.md"))
+        self.assertIsNone(self._run("rg '--ignore-file=.gitignore' foo README.md", origin_mcp=True))
+
+        # R5E: PowerShell scoped variable prefixes normalized in lexer & tripwire
+        for scoped_cmd in (
+            "$local:p='.env'; Get-Content $p",
+            "$script:p='.env'; Get-Content $p",
+            "$global:p='.env'; Get-Content $p",
+            "$private:p='.env'; Get-Content $p",
+            "$using:p='.env'; Get-Content $p",
+            "$env:p='.env'; Get-Content $env:p",
+            "$env:p='.env'; Get-Content $p",
+            "$local:p='.env'; cat $local:p",
+            "$local:p='.env'; Get-Content $script:p",
+            "Set-Variable -Scope Global p '.env'; Get-Content $p",
+        ):
+            for mcp in (False, True):
+                res = self._run(scoped_cmd, origin_mcp=mcp)
+                self.assertIsNotNone(res, f"Expected hit ({mcp=}) for {scoped_cmd}")
+                self.assertTrue(
+                    "A-TRIP cmd#1:" in res["reason"] or "D-SECRET cmd#1:" in res["reason"],
+                    f"Unexpected hit ({mcp=}) for {scoped_cmd}: {res!r}",
+                )
+
+        for safe_scoped in (
+            "$local:p='README.md'; Get-Content $p",
+            "$script:p='README.md'; cat $script:p",
+            "$global:p='README.md'; Get-Content $p",
+        ):
+            self.assertIsNone(self._run(safe_scoped), safe_scoped)
+            self.assertIsNone(self._run(safe_scoped, origin_mcp=True), f"mcp {safe_scoped}")
 
 
 if __name__ == "__main__":

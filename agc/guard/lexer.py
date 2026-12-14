@@ -19,7 +19,29 @@ PS_SINGLE_QUOTES = frozenset({"'", "\u2018", "\u2019", "\u201a", "\u201b"})
 PS_DOUBLE_QUOTES = frozenset({'"', "\u201c", "\u201d", "\u201e", "\u201f"})
 PS_QUOTE_CHARS = PS_SINGLE_QUOTES | PS_DOUBLE_QUOTES
 PS_DASH_CHARS = frozenset({"-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212"})
+PS_VAR_SCOPE_PREFIXES = ("local:", "script:", "global:", "private:", "using:", "variable:")
 _PS_LINE_BREAKS = frozenset({"\n", "\r", "\u0085", "\u2028", "\u2029"})
+
+
+def normalize_ps_var_name(name: str, *, strip_env: bool = False) -> str:
+    """Normalize a PowerShell variable name by stripping leading scope qualifiers.
+
+    Normalizes $local:p, $script:p, $global:p, $private:p, $using:p, $variable:p (and
+    optionally $env:p when strip_env=True) to the canonical lowercase variable name so
+    assignments and references match uniformly across scopes.
+    """
+    s = name.strip()
+    if s.startswith("$"):
+        s = s[1:]
+    if s.startswith("{") and s.endswith("}"):
+        s = s[1:-1].strip()
+    low = s.lower()
+    for pref in PS_VAR_SCOPE_PREFIXES:
+        if low.startswith(pref) and len(low) > len(pref):
+            return low[len(pref) :]
+    if strip_env and low.startswith("env:") and len(low) > 4:
+        return low[4:]
+    return low
 
 
 def is_ps_hspace(ch: str) -> bool:
@@ -492,7 +514,7 @@ def _is_ps_splat_token(tok: Token) -> bool:
         return False
     v = tok.value
     return len(v) >= 2 and v[0] == "@" and (v[1].isalpha() or v[1] == "_") and all(
-        ch.isalnum() or ch == "_" for ch in v[1:]
+        ch.isalnum() or ch in ("_", ":") for ch in v[1:]
     )
 
 
@@ -858,7 +880,7 @@ def _extract_ps_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, 
             lhs = s[: m.end()]
             rhs = s[m.end() :].strip()
             names = [
-                (g1 or g2).lower()
+                normalize_ps_var_name(g1 or g2)
                 for g1, g2 in re.findall(r"\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_:]*))", lhs)
                 if (g1 or g2)
             ]
@@ -884,7 +906,7 @@ def _extract_ps_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, 
                 t = args[i]
                 v = t.value
                 vl = v.lower()
-                if not t.quoted and vl.startswith("-"):
+                if vl.startswith("-"):
                     nm, sep, _ = vl[1:].partition(":")
                     if nm in ("n", "name") or (len(nm) >= 2 and "name".startswith(nm)):
                         if sep:
@@ -910,6 +932,14 @@ def _extract_ps_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, 
                         else:
                             i += 1
                         continue
+                    if nm in ("sc", "scope", "visibility", "option", "desc", "description") or (
+                        len(nm) >= 2 and "scope".startswith(nm)
+                    ):
+                        if not sep and i + 1 < len(args):
+                            i += 2
+                        else:
+                            i += 1
+                        continue
                     i += 1
                     continue
                 positionals.append(t)
@@ -921,7 +951,7 @@ def _extract_ps_assignments(raw_seg: str, toks: list[Token]) -> list[tuple[str, 
             elif vname and not vval and positionals:
                 vval = positionals[0].raw
             if vname and vval:
-                out.append((vname.lower(), vval))
+                out.append((normalize_ps_var_name(vname), vval))
     return out
 
 

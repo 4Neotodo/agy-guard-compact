@@ -187,12 +187,13 @@ class TestGuardVcsSql(IsolatedTestCase):
         self._assert_hit("psql -c 'DROP /*comment*/ TABLE tmp'", "force_ask", "A-SQL")
         self._assert_hit("psql -c 'DROP -- comment\nTABLE tmp'", "force_ask", "A-SQL")
 
-        for safe_cmd in (
+        # R6 Rule 2: unconditional tripwire catches git+push+--force and SQL client+DROP even after '--' or in SQL comments
+        for uncond_trip in (
             "git push origin -- --force",
             "psql -c 'SELECT /* DROP TABLE tmp */ 1'",
             "psql -c 'SELECT 1 -- DROP TABLE tmp'",
         ):
-            self.assertIsNone(self._run(safe_cmd), safe_cmd)
+            self._assert_hit(uncond_trip, "force_ask", "A-TRIP")
 
     def test_r2_return_bg_ampersand_signed_start_process_and_sql_string_masking(self) -> None:
         self._assert_hit("return git reset --hard", "force_ask", "A-GITD")
@@ -218,17 +219,17 @@ class TestGuardVcsSql(IsolatedTestCase):
         )
         self._assert_hit(r'''psql -c "SELECT E'a\''; DROP TABLE users -- '"''', "force_ask", "A-SQL")
 
-        for safe_cmd in (
+        self.assertIsNone(self._run('git commit -m "fix \u2013 formatting"'))
+
+        # R6 Rule 2: SQL client + DROP anywhere (even inside SQL single-quoted literal) hits unconditional A-TRIP
+        for uncond_sql in (
             'psql -c "SELECT \'DROP TABLE users\'"',
             'psql -c "SELECT \'it\'\'s not DROP TABLE users\'"',
             'mysql -e "SELECT \'DROP TABLE users\'"',
             'sqlite3 db.sqlite "SELECT \'DROP TABLE users\'"',
-            'git commit -m "fix \u2013 formatting"',
+            'echo "SELECT \'DROP TABLE users\'" | psql -d app',
         ):
-            self.assertIsNone(self._run(safe_cmd), safe_cmd)
-
-        # R4F: piped SQL client holds no verified_sql_safe proof -> unmasked tripwire hits A-TRIP
-        self._assert_hit('echo "SELECT \'DROP TABLE users\'" | psql -d app', "force_ask", "A-TRIP")
+            self._assert_hit(uncond_sql, "force_ask", "A-TRIP")
 
     def test_r3_n5_shared_piped_sql_unwrap_and_n7_call_git_redirs(self) -> None:
         from agc.guard import rules_vcs_sql, tripwire
@@ -292,11 +293,9 @@ class TestGuardVcsSql(IsolatedTestCase):
         self._assert_hit('@"\nDROP TABLE t;\n"@ | psql', "force_ask", "A-SQL")
         self._assert_hit("@'\nTRUNCATE TABLE t;\n'@ | xrun psql", "force_ask", "A-TRIP")
 
-        # Direct static concat collapses to verified_sql_safe=True -> stays 0B
-        self.assertIsNone(self._run('psql -c ("SELECT " + "\'DROP TABLE t;\'")'))
-
-        # R4F: unverified piped / wrapped SQL containing DROP hits A-TRIP
+        # R6 Rule 2: SQL client + DROP anywhere (including static concat or piped/wrapped) hits unconditional A-TRIP
         for unverified_adv in (
+            'psql -c ("SELECT " + "\'DROP TABLE t;\'")',
             "'SELECT ''DROP TABLE t;''', 'SELECT 1;' | psql",
             "@'\nSELECT 'DROP TABLE t;';\n'@ | psql",
             'xrun psql -c ("SELECT " + "\'DROP TABLE t;\'")',
@@ -413,23 +412,29 @@ class TestGuardVcsSql(IsolatedTestCase):
             res_wo,
         )
 
-        # Pure print commands and verified_sql_safe direct static SQL stay strict 0B
+        # Standalone pure print commands and safe SQL without DROP/TRUNCATE stay strict 0B
         for safe_cmd in (
             "echo 'DROP TABLE is only a doc example'",
             "echo 'never read .env'",
-            "psql -c \"SELECT 'DROP TABLE users'\"",
             'psql -c "SELECT 1;"',
             "'SELECT 1;' | psql",
             "psql -f init.sql",
+            "psql '-f' init.sql",
+            'psql "--file=init.sql"',
         ):
             self.assertIsNone(self._run(safe_cmd), safe_cmd)
 
-        # R5-ADV-G1: external SQL file-execution flags & meta-commands NEVER sign verified_sql_safe
+        # R6 Rule 2: SQL client + DROP anywhere hits unconditional A-TRIP
+        self._assert_hit("psql -c \"SELECT 'DROP TABLE users'\"", "force_ask", "A-TRIP")
+
+        # R5-ADV-G1 & R6 R5C: quoted/unquoted external SQL file flags & inline directives NEVER sign verified_sql_safe
         from agc.guard import lexer, rules_vcs_sql
 
         for file_sql_cmd in (
             "echo 'DROP TABLE t;' > init.sql; psql -f init.sql",
+            "echo 'DROP TABLE t;' > init.sql; psql '-f' init.sql",
             "Set-Content init.sql 'DROP TABLE t;'; psql --file=init.sql",
+            'echo \'DROP TABLE t;\' > init.sql; psql "--file=init.sql"',
             "echo 'DROP TABLE t;' > init.sql; psql -finit.sql",
             "Set-Content init.sql 'DROP TABLE t;'; sqlcmd -i init.sql",
             "Set-Content init.sql 'DROP TABLE t;'; osql -i init.sql",
@@ -440,7 +445,10 @@ class TestGuardVcsSql(IsolatedTestCase):
             "echo 'DROP TABLE t;' > init.sql; mongosh -f init.sql",
             "echo 'DROP TABLE t;' > init.sql; clickhouse-client --queries-file init.sql",
             "echo 'DROP TABLE t;' > init.sql; psql -c '\\i init.sql'",
+            "echo 'DROP TABLE t;' > init.sql; psql --command='\\i init.sql'",
+            'echo \'DROP TABLE t;\' > init.sql; psql --command="\\include init.sql"',
             "echo 'DROP TABLE t;' > init.sql; mysql -e 'source init.sql'",
+            "echo 'DROP TABLE t;' > init.sql; mysql --execute='source init.sql'",
         ):
             pl = lexer.expand_command(file_sql_cmd, "ps")
             rules_vcs_sql.evaluate(pl)

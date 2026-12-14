@@ -548,7 +548,7 @@ _SQL_KNOWN_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
 }
 _SQL_EXTERNAL_EXEC_RE = re.compile(
-    r"(?:^|[\s;])(?:\.(?:read|import|open|shell|system|once)\b|\\(?:i|ir|include|include_relative|!)\b|\\\.\s|source\s+\S|:r\s+\S|\bload\s*\()",
+    r"(?:^|[\s;])(?:\.(?:read|import|open|shell|system|once)\b|\\(?:i|ir|include|include_relative|!)\b|\\\.\s|source(?:\s+\S|$)|:r(?:\s+\S|$)|\bload\s*\()",
     re.IGNORECASE,
 )
 _DANGEROUS_SQL_RE = re.compile(
@@ -1395,14 +1395,19 @@ def eval_sql_arg_tokens(args: list[lexer.Token], shell: str = "ps") -> bool:
         v = tok.value
         if not v:
             continue
-        if v.startswith("-") and not tok.quoted:
+        if v.startswith("-"):
             if _PURE_CLI_FLAG_RE.match(v):
                 continue
             if "=" in v:
                 _, _, rhs = v.partition("=")
                 raw_rhs = tok.raw.partition("=")[2] if "=" in tok.raw else rhs
                 if rhs:
-                    rhs_tok = lexer.Token(rhs, raw_rhs, False, "")
+                    rhs_tok = lexer.Token(
+                        rhs,
+                        raw_rhs,
+                        tok.quoted,
+                        tok.quote_char if tok.quoted else "",
+                    )
                     for sql_text in extract_sql_arg_payloads(rhs_tok, shell):
                         if sql_text and has_dangerous_sql(sql_text):
                             return True
@@ -1419,8 +1424,13 @@ def eval_sql_arg_tokens(args: list[lexer.Token], shell: str = "ps") -> bool:
                         return True
             # Compact short option with inline SQL payload: -e"DROP ...", -c"DROP ...", -Q"DROP ..."
             if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
-                raw_tail = tok.raw[2:] if len(tok.raw) > 2 else v[2:]
-                tail_tok = lexer.Token(v[2:], raw_tail, False, "")
+                raw_tail = tok.raw[2:] if (not tok.quoted and len(tok.raw) > 2) else v[2:]
+                tail_tok = lexer.Token(
+                    v[2:],
+                    raw_tail,
+                    tok.quoted,
+                    tok.quote_char if tok.quoted else "",
+                )
                 for sql_text in extract_sql_arg_payloads(tail_tok, shell):
                     if sql_text and has_dangerous_sql(sql_text):
                         return True
@@ -1435,7 +1445,11 @@ def eval_sql_arg_tokens(args: list[lexer.Token], shell: str = "ps") -> bool:
 
 
 def _sql_flags_all_known(cmd: str, args: list[lexer.Token]) -> bool:
-    """Return True iff every CLI flag token before '--' is in cmd's closed known-option table."""
+    """Return True iff every CLI flag token before '--' is in cmd's closed known-option table.
+
+    Matches uniformly on dequoted `tok.value` so quoted flags (e.g. `'-f'`, `"--file=init.sql"`)
+    behave identically to unquoted flags.
+    """
     spec = _SQL_KNOWN_FLAGS.get(cmd)
     if spec is None:
         return False
@@ -1445,9 +1459,9 @@ def _sql_flags_all_known(cmd: str, args: list[lexer.Token]) -> bool:
         tok = args[i]
         v = tok.value
         vl = v.lower()
-        if not tok.quoted and v == "--":
+        if v == "--":
             return True
-        if not tok.quoted and v.startswith("-") and len(v) > 1:
+        if v.startswith("-") and len(v) > 1:
             if "=" in vl:
                 head = vl.split("=", 1)[0]
                 if head not in val_flags:
@@ -1492,13 +1506,45 @@ def _has_dynamic_arg(args: list[lexer.Token], shell: str) -> bool:
 
 
 def _has_external_sql_directive(args: list[lexer.Token], shell: str) -> bool:
-    """Return True if any SQL arg contains a meta-command executing an external file/shell (.read, \\i, source, :r, load())."""
+    """Return True if any SQL arg contains a meta-command executing an external file/shell (.read, \\i, \\include, source, :r, load())."""
     for tok in args:
+        v = tok.value
+        if v and _SQL_EXTERNAL_EXEC_RE.search(v):
+            return True
         for payload in extract_sql_arg_payloads(tok, shell):
             if payload and _SQL_EXTERNAL_EXEC_RE.search(payload):
                 return True
-        if tok.value and _SQL_EXTERNAL_EXEC_RE.search(tok.value):
-            return True
+        if v.startswith("-"):
+            candidates: list[str] = []
+            if "=" in v:
+                _, _, rhs = v.partition("=")
+                if rhs:
+                    candidates.append(rhs)
+                    stripped = rhs.strip("\"'")
+                    if stripped and stripped != rhs:
+                        candidates.append(stripped)
+            if ":" in v:
+                if shell == "ps":
+                    val_tok = lexer.split_ps_colon_value(tok)
+                    if val_tok is not None and val_tok.value:
+                        candidates.append(val_tok.value)
+                else:
+                    _, _, rhs = v.partition(":")
+                    if rhs:
+                        candidates.append(rhs)
+                        stripped = rhs.strip("\"'")
+                        if stripped and stripped != rhs:
+                            candidates.append(stripped)
+            if not v.startswith("--") and len(v) > 2 and v[1] in ("c", "e", "Q", "q", "E"):
+                tail = v[2:]
+                if tail:
+                    candidates.append(tail)
+                    stripped = tail.strip("\"'")
+                    if stripped and stripped != tail:
+                        candidates.append(stripped)
+            for cand in candidates:
+                if _SQL_EXTERNAL_EXEC_RE.search(cand):
+                    return True
     return False
 
 
